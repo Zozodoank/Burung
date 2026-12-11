@@ -324,8 +324,8 @@ def test_whisper_aligner_ass_generator_and_audio_first_shot_planner(tmp_path: Pa
     ass_content = ass_path.read_text(encoding="utf-8")
     assert "PlayResX: 1440" in ass_content
     assert "PlayResY: 2560" in ass_content
-    assert ",68,&H00FFFFFF," in ass_content
-    assert ",1,3,2,2,90,90,430,1" in ass_content
+    assert ",54,&H00F5F5F5," in ass_content
+    assert ",1,2.5,1.5,2,110,110,430,1" in ass_content
 
     # Verify shot splitting stays within 3.8-5.5s (<= 6.0s) and matches exact duration
     for seg in aligned:
