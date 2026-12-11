@@ -60,7 +60,7 @@ ENCODER_CANDIDATES: list[EncoderProfile] = [
     EncoderProfile(
         codec="libx264",
         badge="CPU",
-        ffmpeg_args=("-c:v", "libx264", "-preset", "medium", "-crf", "19", "-threads", "0"),
+        ffmpeg_args=("-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-threads", "0"),
     ),
 ]
 
@@ -548,9 +548,19 @@ class VideoRenderer:
             f"format=yuv420p"
         )
 
+        # Fast near-lossless intermediate preset for Pass 1 shots (final Pass 2 applies target encoder)
+        intermediate_args_map: dict[str, tuple[str, ...]] = {
+            "h264_nvenc": ("-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "17", "-b:v", "0"),
+            "h264_amf": ("-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "17", "-qp_p", "18"),
+            "h264_qsv": ("-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "18"),
+            "libx264": ("-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-threads", "0"),
+        }
+        shot_enc_args = intermediate_args_map.get(self.encoder.codec, self.encoder.ffmpeg_args)
+
         rendered_shot_paths: list[Path] = []
         hook_shot_path: Optional[Path] = None
         hook_shot_dur: float = 4.0
+        total_shots = len(planned_shots)
 
         for idx, shot in enumerate(planned_shots):
             if cancel_event is not None and cancel_event.is_set():
@@ -578,7 +588,7 @@ class VideoRenderer:
                 "-an",  # 100% strip original YouTube audio
                 "-vf",
                 vf_standardize,
-                *self.encoder.ffmpeg_args,
+                *shot_enc_args,
                 "-pix_fmt",
                 "yuv420p",
                 "-r",
@@ -595,6 +605,13 @@ class VideoRenderer:
                     f"Shot {idx + 1} standardization failed ({self.encoder.codec}): {stderr.strip()[:220]}"
                 )
             rendered_shot_paths.append(shot_out)
+
+            if (idx + 1) == 1 or (idx + 1) % 3 == 0 or (idx + 1) == total_shots:
+                self.db.add_log(
+                    "INFO",
+                    "RENDER",
+                    f"Prepared shot {idx + 1}/{total_shots} ({shot.action_tag}, {shot.duration:.1f}s)...",
+                )
 
             if hook_shot_path is None and shot.action_tag == "hook_behavior":
                 hook_shot_path = shot_out

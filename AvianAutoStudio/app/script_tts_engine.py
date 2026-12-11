@@ -345,9 +345,9 @@ class ScriptTTSEngine:
 
         joined_narration = "\n\n".join(seg.text for seg in script.segments)
         tts_prompt = (
-            f"Narrate the following wildlife documentary script aloud verbatim. "
-            f"Do not add extra words or commentary.\n"
-            f"Style instruction: {GEMINI_TTS_STYLE_INSTRUCTION}\n\n"
+            f"# AUDIO PROFILE\n"
+            f"Style: {GEMINI_TTS_STYLE_INSTRUCTION}\n\n"
+            f"#### TRANSCRIPT\n"
             f"{joined_narration}"
         )
         voice_name = str(self.quota_guard.tts_config.get("gemini_voice", "Despina"))

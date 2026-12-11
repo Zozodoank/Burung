@@ -459,11 +459,17 @@ class StudioWorker:
             cancel_event=self._cancel_event,
         )
 
+        effective_audio_dur = (
+            sub_result.trimmed_duration_sec
+            if sub_result.trimmed_duration_sec > 0
+            else narration.duration_sec
+        )
+
         # 6. Audio-First Step D: 1440x2560 GPU Render synced to Whisper durations + Ducking + Cover
         self._set_status(
             state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
             stage="RENDERING 1440P",
-            banner=f"Rendering 1440x2560 QHD Short ({narration.duration_sec:.1f}s) for {name} via {self.video_renderer.encoder.badge}...",
+            banner=f"Rendering 1440x2560 QHD Short ({effective_audio_dur:.1f}s) for {name} via {self.video_renderer.encoder.badge}...",
         )
         vision_models_str = ", ".join(acc_result.vision_models_used) or "vision-pool"
         source_ids = [c.video_id for c in acc_result.accepted_candidates]
@@ -475,7 +481,7 @@ class StudioWorker:
             downloaded_clips=downloaded_clips,
             master_wav_path=narration.master_wav_path,
             ass_path=sub_result.ass_path,
-            audio_duration_sec=narration.duration_sec,
+            audio_duration_sec=effective_audio_dur,
             job_dir=job_dir,
             clean_score_avg=acc_result.weighted_clean_percent,
             candidates_used=len(acc_result.accepted_candidates),

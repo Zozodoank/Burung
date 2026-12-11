@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+from app import run_tracked_subprocess
 from app.db import DatabaseManager
 from app.script_tts_engine import ScriptSegment
 
@@ -40,12 +41,53 @@ class SubtitleBuildResult:
     aligned_segments: list[AlignedSegment]
     words: list[WordTiming]
     whisper_device: str
+    trimmed_duration_sec: float = 0.0
 
 
 def _normalize_token(word: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (word or "").lower())
 
 
+def detect_accidental_tts_preamble_end(
+    segments: Sequence[ScriptSegment],
+    words: Sequence[WordTiming],
+) -> float:
+    """Return trim offset in seconds if TTS accidentally spoke prompt preamble before segment 1."""
+    if not segments or not words:
+        return 0.0
+
+    first_seg_tokens = [_normalize_token(w) for w in segments[0].text.split()]
+    first_seg_tokens = [t for t in first_seg_tokens if t]
+    if len(first_seg_tokens) < 4:
+        return 0.0
+
+    whisper_tokens: list[str] = []
+    whisper_words: list[WordTiming] = []
+    for wt in words:
+        nt = _normalize_token(wt.word)
+        if nt:
+            whisper_tokens.append(nt)
+            whisper_words.append(wt)
+
+    if len(whisper_tokens) < 10:
+        return 0.0
+
+    matcher = difflib.SequenceMatcher(None, first_seg_tokens, whisper_tokens, autojunk=False)
+    matched_w_indices: list[int] = []
+    for block in matcher.get_matching_blocks():
+        if block.size >= 2:
+            for offset in range(block.size):
+                matched_w_indices.append(block.b + offset)
+
+    if not matched_w_indices:
+        return 0.0
+
+    first_match_idx = min(matched_w_indices)
+    first_match_start = whisper_words[first_match_idx].start
+    # Trigger trim ONLY when >=5 stray words AND >=2.5s precede the first real script match
+    if first_match_idx >= 5 and first_match_start >= 2.5:
+        return max(0.0, round(first_match_start - 0.15, 3))
+    return 0.0
 def align_segments_to_words(
     segments: Sequence[ScriptSegment],
     words: Sequence[WordTiming],
@@ -457,10 +499,51 @@ class SubtitleEngine:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Whisper transcription cancelled")
 
+        effective_duration = float(total_audio_duration)
+        preamble_trim = detect_accidental_tts_preamble_end(script_segments, words)
+        if preamble_trim > 0.0 and preamble_trim < effective_duration - 10.0:
+            trimmed_tmp = master_wav_path.with_name(f"{master_wav_path.stem}_trimmed.wav")
+            rc, _, stderr = await run_tracked_subprocess(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{preamble_trim:.3f}",
+                    "-i",
+                    str(master_wav_path),
+                    "-c:a",
+                    "pcm_s16le",
+                    str(trimmed_tmp),
+                ],
+                timeout=30.0,
+                cancel_event=cancel_event,
+            )
+            if rc == 0 and trimmed_tmp.exists() and trimmed_tmp.stat().st_size > 10_000:
+                os.replace(trimmed_tmp, master_wav_path)
+                effective_duration = round(effective_duration - preamble_trim, 3)
+                words = [
+                    WordTiming(
+                        word=w.word,
+                        start=round(max(0.0, w.start - preamble_trim), 3),
+                        end=round(max(0.0, w.end - preamble_trim), 3),
+                    )
+                    for w in words
+                    if w.end > preamble_trim + 0.05
+                ]
+                self.db.add_log(
+                    "WARNING",
+                    "WHISPER",
+                    f"Auto-trimmed {preamble_trim:.2f}s of accidental TTS prompt preamble -> clean narration is {effective_duration:.2f}s.",
+                )
+
         aligned = align_segments_to_words(
             segments=script_segments,
             words=words,
-            total_audio_duration=total_audio_duration,
+            total_audio_duration=effective_duration,
         )
         ass_path = await asyncio.to_thread(
             generate_ass_subtitles,
@@ -481,4 +564,5 @@ class SubtitleEngine:
             aligned_segments=aligned,
             words=words,
             whisper_device=device_label,
+            trimmed_duration_sec=effective_duration,
         )
