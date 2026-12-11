@@ -1,0 +1,79 @@
+{
+  "model_pools": {
+    "vision": [
+      {
+        "id": "gemini-3.5-flash-lite",
+        "rpm_limit": 15,
+        "min_interval_sec": 4.5
+      },
+      {
+        "id": "gemini-3.1-flash-lite",
+        "rpm_limit": 15,
+        "min_interval_sec": 4.5
+      }
+    ],
+    "script": [
+      {
+        "id": "gemini-3.8-flash",
+        "rpm_limit": 5,
+        "min_interval_sec": 13.0
+      },
+      {
+        "id": "gemini-3.6-flash",
+        "rpm_limit": 5,
+        "min_interval_sec": 13.0
+      },
+      {
+        "id": "gemini-3.5-flash-lite",
+        "rpm_limit": 15,
+        "min_interval_sec": 4.5
+      },
+      {
+        "id": "gemini-3.1-flash-lite",
+        "rpm_limit": 15,
+        "min_interval_sec": 4.5
+      }
+    ],
+    "tts": [
+      {
+        "id": "gemini-3.8-flash-tts",
+        "rpm_limit": 3,
+        "min_interval_sec": 21.0
+      }
+    ]
+  },
+  "tts_config": {
+    "fallback_mode": "auto_local",
+    "local_priority": [
+      "kokoro",
+      "edge_tts"
+    ],
+    "gemini_voice": "Charon",
+    "kokoro_voice": "bm_george",
+    "kokoro_fallback_voice": "am_michael",
+    "kokoro_speed": 0.86,
+    "edge_voice": "en-GB-RyanNeural",
+    "edge_fallback_voice": "en-US-AndrewMultilingualNeural",
+    "edge_rate": "-12%",
+    "edge_pitch": "-2Hz",
+    "kokoro_model_url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
+    "kokoro_voices_url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
+  },
+  "cooldown_seconds": 65,
+  "min_clean_percent": 50,
+  "min_continuous_clip_sec": 3.5,
+  "min_candidate_contribution_sec": 15.0,
+  "target_clean_duration_sec": 75,
+  "max_candidates_per_species": 4,
+  "target_resolution": [
+    1440,
+    2560
+  ],
+  "fps": 30,
+  "encoder_preference": [
+    "h264_nvenc",
+    "h264_amf",
+    "h264_qsv",
+    "libx264"
+  ]
+}

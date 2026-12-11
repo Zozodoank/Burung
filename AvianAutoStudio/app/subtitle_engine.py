@@ -1,0 +1,475 @@
+"""Local faster-whisper word-level transcription, 6-segment Audio-First aligner, & .ass generator."""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import os
+import re
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+from app.db import DatabaseManager
+from app.script_tts_engine import ScriptSegment
+
+
+@dataclass
+class WordTiming:
+    word: str
+    start: float
+    end: float
+
+
+@dataclass
+class AlignedSegment:
+    action_tag: str
+    text: str
+    seg_start: float
+    seg_end: float
+
+    @property
+    def seg_duration(self) -> float:
+        return max(0.0, self.seg_end - self.seg_start)
+
+
+@dataclass
+class SubtitleBuildResult:
+    ass_path: Path
+    aligned_segments: list[AlignedSegment]
+    words: list[WordTiming]
+    whisper_device: str
+
+
+def _normalize_token(word: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (word or "").lower())
+
+
+def align_segments_to_words(
+    segments: Sequence[ScriptSegment],
+    words: Sequence[WordTiming],
+    total_audio_duration: float,
+) -> list[AlignedSegment]:
+    """Sequentially align Whisper word timestamps to the 6 script segments with proportional fallback."""
+    if not segments:
+        return []
+
+    total_dur = max(1.0, float(total_audio_duration))
+
+    # Build normalized script token stream and remember each segment's token span
+    script_tokens: list[str] = []
+    seg_token_spans: list[tuple[int, int]] = []
+    seg_word_counts: list[int] = []
+
+    for seg in segments:
+        toks = [_normalize_token(w) for w in seg.text.split()]
+        toks = [t for t in toks if t]
+        start_idx = len(script_tokens)
+        script_tokens.extend(toks)
+        end_idx = len(script_tokens)
+        seg_token_spans.append((start_idx, end_idx))
+        seg_word_counts.append(max(1, len(toks)))
+
+    # Map Whisper word timings to normalized tokens
+    whisper_tokens: list[str] = []
+    whisper_token_words: list[WordTiming] = []
+    for wt in words:
+        nt = _normalize_token(wt.word)
+        if nt:
+            whisper_tokens.append(nt)
+            whisper_token_words.append(wt)
+
+    # Pure proportional fallback if Whisper yielded no usable tokens
+    if not whisper_tokens or not script_tokens:
+        return _proportional_segments(segments, seg_word_counts, total_dur)
+
+    # SequenceMatcher aligns script_tokens -> whisper_tokens monotonically even with minor splits/typos
+    matcher = difflib.SequenceMatcher(None, script_tokens, whisper_tokens, autojunk=False)
+    script_to_whisper: dict[int, int] = {}
+    for block in matcher.get_matching_blocks():
+        for offset in range(block.size):
+            script_to_whisper[block.a + offset] = block.b + offset
+
+    # Determine raw [first_word_start, last_word_end] anchor for each segment
+    raw_spans: list[Optional[tuple[float, float]]] = []
+    for s_start, s_end in seg_token_spans:
+        matched_w_indices = [
+            script_to_whisper[idx]
+            for idx in range(s_start, s_end)
+            if idx in script_to_whisper
+        ]
+        if matched_w_indices:
+            w_first = whisper_token_words[min(matched_w_indices)]
+            w_last = whisper_token_words[max(matched_w_indices)]
+            raw_spans.append((max(0.0, w_first.start), min(total_dur, w_last.end)))
+        else:
+            raw_spans.append(None)
+
+    # Compute exact monotonic boundary timestamps: boundaries[0]=0.0 ... boundaries[N]=total_dur
+    n = len(segments)
+    boundaries: list[Optional[float]] = [None] * (n + 1)
+    boundaries[0] = 0.0
+    boundaries[n] = total_dur
+
+    for i in range(1, n):
+        left_span = raw_spans[i - 1]
+        right_span = raw_spans[i]
+        if left_span is not None and right_span is not None:
+            # Place cut right in the natural breath pause midpoint between segments
+            mid = (left_span[1] + right_span[0]) / 2.0
+            boundaries[i] = max(0.0, min(total_dur, mid))
+        elif right_span is not None:
+            boundaries[i] = max(0.0, min(total_dur, right_span[0] - 0.15))
+        elif left_span is not None:
+            boundaries[i] = max(0.0, min(total_dur, left_span[1] + 0.15))
+
+    # Fill any missing or non-monotonic internal boundaries via word-count proportional interpolation
+    # First clear any non-monotonic outliers so interpolation produces strictly increasing times
+    last_valid_time = 0.0
+    for i in range(1, n):
+        val = boundaries[i]
+        if val is not None and val > last_valid_time + 1.0 and val < total_dur - 1.0 * (n - i):
+            last_valid_time = val
+        else:
+            boundaries[i] = None
+
+    # Interpolate gaps between consecutive non-None anchors using segment word counts
+    i = 0
+    while i < n:
+        if boundaries[i] is not None:
+            j = i + 1
+            while j <= n and boundaries[j] is None:
+                j += 1
+            if j <= n and j > i + 1:
+                t_start = float(boundaries[i])
+                t_end = float(boundaries[j])
+                gap_words = sum(seg_word_counts[i:j])
+                acc = 0
+                for k in range(i + 1, j):
+                    acc += seg_word_counts[k - 1]
+                    boundaries[k] = t_start + (t_end - t_start) * (acc / max(1, gap_words))
+            i = j
+        else:
+            i += 1
+
+    # Final monotonic safety enforcement
+    final_bounds: list[float] = [float(b if b is not None else 0.0) for b in boundaries]
+    final_bounds[0] = 0.0
+    final_bounds[-1] = total_dur
+    for i in range(1, n):
+        min_t = final_bounds[i - 1] + 1.5
+        max_t = total_dur - 1.5 * (n - i)
+        if min_t <= max_t:
+            final_bounds[i] = max(min_t, min(max_t, final_bounds[i]))
+        else:
+            final_bounds[i] = final_bounds[i - 1] + (total_dur - final_bounds[i - 1]) / (n - i + 1)
+
+    aligned: list[AlignedSegment] = []
+    for idx, seg in enumerate(segments):
+        aligned.append(
+            AlignedSegment(
+                action_tag=seg.action_tag,
+                text=seg.text,
+                seg_start=round(final_bounds[idx], 3),
+                seg_end=round(final_bounds[idx + 1], 3),
+            )
+        )
+    return aligned
+
+
+def _proportional_segments(
+    segments: Sequence[ScriptSegment],
+    word_counts: Sequence[int],
+    total_dur: float,
+) -> list[AlignedSegment]:
+    total_words = max(1, sum(word_counts))
+    cursor = 0.0
+    aligned: list[AlignedSegment] = []
+    for idx, (seg, wc) in enumerate(zip(segments, word_counts)):
+        if idx == len(segments) - 1:
+            end_t = total_dur
+        else:
+            end_t = cursor + total_dur * (wc / total_words)
+        aligned.append(
+            AlignedSegment(
+                action_tag=seg.action_tag,
+                text=seg.text,
+                seg_start=round(cursor, 3),
+                seg_end=round(end_t, 3),
+            )
+        )
+        cursor = end_t
+    return aligned
+
+
+def group_words_into_phrases(
+    words: Sequence[WordTiming],
+    min_words: int = 3,
+    max_words: int = 5,
+) -> list[tuple[float, float, str]]:
+    """Group Whisper words into clean 3-5 word subtitle cards respecting punctuation & pauses."""
+    phrases: list[tuple[float, float, str]] = []
+    buf: list[WordTiming] = []
+
+    def _flush() -> None:
+        if not buf:
+            return
+        start = max(0.0, buf[0].start)
+        end = max(start + 0.18, buf[-1].end)
+        text = " ".join(w.word.strip() for w in buf if w.word.strip())
+        if text:
+            phrases.append((start, end, text))
+        buf.clear()
+
+    for idx, wt in enumerate(words):
+        token = wt.word.strip()
+        if not token:
+            continue
+        if buf:
+            gap = wt.start - buf[-1].end
+            if gap >= 0.45 and len(buf) >= min_words:
+                _flush()
+        buf.append(wt)
+
+        ends_sentence = token.endswith((".", "!", "?"))
+        ends_clause = token.endswith((",", ";", ":", "—"))
+        remaining_words = len(words) - idx - 1
+
+        if len(buf) >= max_words:
+            _flush()
+        elif ends_sentence and len(buf) >= 2:
+            _flush()
+        elif ends_clause and len(buf) >= min_words and remaining_words >= 2:
+            _flush()
+
+    _flush()
+
+    # Prevent tiny 1-2 word orphan trailing phrase by merging with previous if <= 5 words total
+    if len(phrases) >= 2:
+        last_start, last_end, last_text = phrases[-1]
+        prev_start, prev_end, prev_text = phrases[-2]
+        if len(last_text.split()) <= 2 and len(prev_text.split()) + len(last_text.split()) <= 5:
+            phrases[-2] = (prev_start, last_end, f"{prev_text} {last_text}")
+            phrases.pop()
+
+    # Eliminate timestamp overlaps between consecutive subtitle events
+    cleaned: list[tuple[float, float, str]] = []
+    for i, (st, en, txt) in enumerate(phrases):
+        if i + 1 < len(phrases):
+            next_st = phrases[i + 1][0]
+            if en > next_st - 0.02:
+                en = max(st + 0.12, next_st - 0.02)
+        cleaned.append((st, en, txt))
+
+    return cleaned
+
+
+def _format_ass_time(seconds: float) -> str:
+    total_cs = max(0, int(round(seconds * 100)))
+    hours, rem = divmod(total_cs, 360000)
+    minutes, rem = divmod(rem, 6000)
+    secs, cs = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
+
+
+def _escape_ass_text(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace("{", "(")
+        .replace("}", ")")
+        .replace("\n", " ")
+        .strip()
+    )
+
+
+def _select_windows_subtitle_font() -> tuple[str, int]:
+    """Return ('Montserrat SemiBold', 0) if installed on Windows, else ('Segoe UI', -1) (Bold)."""
+    font_dirs = [Path("C:/Windows/Fonts")]
+    local_app = os.getenv("LOCALAPPDATA", "").strip()
+    if local_app:
+        font_dirs.append(Path(local_app) / "Microsoft" / "Windows" / "Fonts")
+    for fdir in font_dirs:
+        if not fdir.exists():
+            continue
+        try:
+            for item in fdir.iterdir():
+                if "montserrat" in item.name.lower() and "semibold" in item.name.lower():
+                    return ("Montserrat SemiBold", 0)
+        except OSError:
+            continue
+    return ("Segoe UI", -1)
+
+
+def generate_ass_subtitles(
+    words: Sequence[WordTiming],
+    output_ass_path: Path,
+    *,
+    fallback_segments: Optional[Sequence[AlignedSegment]] = None,
+) -> Path:
+    """Write clean 1440x2560 .ass subtitles (3-5 words/screen, no solid box, Outline=3, Shadow=2)."""
+    output_ass_path = Path(output_ass_path)
+    output_ass_path.parent.mkdir(parents=True, exist_ok=True)
+
+    phrases = group_words_into_phrases(words, min_words=3, max_words=5)
+    if not phrases and fallback_segments:
+        # Synthesize clean 4-word cards proportionally if Whisper produced zero word timestamps
+        for seg in fallback_segments:
+            tokens = seg.text.split()
+            if not tokens:
+                continue
+            chunks = [" ".join(tokens[i : i + 4]) for i in range(0, len(tokens), 4)]
+            step = seg.seg_duration / max(1, len(chunks))
+            for idx, chunk in enumerate(chunks):
+                st = seg.seg_start + idx * step
+                en = seg.seg_start + (idx + 1) * step - 0.03
+                phrases.append((st, max(st + 0.2, en), chunk))
+
+    font_name, bold_flag = _select_windows_subtitle_font()
+
+    header = f"""[Script Info]
+Title: AvianAutoStudio Documentary Subtitles
+ScriptType: v4.00+
+PlayResX: 1440
+PlayResY: 2560
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,{font_name},68,&H00FFFFFF,&H0000F5D4,&H00000000,&H80000000,{bold_flag},0,0,0,100,100,0.5,0,1,3,2,2,90,90,430,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    lines = [header]
+    for st, en, text in phrases:
+        lines.append(
+            f"Dialogue: 0,{_format_ass_time(st)},{_format_ass_time(en)},Default,,0,0,0,,{_escape_ass_text(text)}\n"
+        )
+
+    output_ass_path.write_text("".join(lines), encoding="utf-8")
+    return output_ass_path
+
+
+class SubtitleEngine:
+    """Local faster-whisper transcription engine with Audio-First 6-segment aligner."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self.db = db
+        self._model_lock = threading.Lock()
+        self._model: Any = None
+        self._device_label: str = "cpu/int8"
+
+    def _load_whisper_model(self) -> tuple[Any, str]:
+        with self._model_lock:
+            if self._model is not None:
+                return self._model, self._device_label
+
+            from faster_whisper import WhisperModel
+
+            model_name = os.getenv("WHISPER_MODEL", "small.en").strip() or "small.en"
+            use_cuda = False
+            try:
+                import ctranslate2
+
+                use_cuda = ctranslate2.get_cuda_device_count() > 0
+            except Exception:
+                use_cuda = False
+
+            if use_cuda:
+                try:
+                    self._model = WhisperModel(model_name, device="cuda", compute_type="float16")
+                    self._device_label = f"{model_name} (cuda/float16)"
+                    self.db.add_log("INFO", "WHISPER", f"Loaded faster-whisper {self._device_label}.")
+                    return self._model, self._device_label
+                except Exception as exc:
+                    self.db.add_log(
+                        "WARNING",
+                        "WHISPER",
+                        f"CUDA init failed ({str(exc)[:100]}); falling back to CPU/int8.",
+                    )
+
+            self._model = WhisperModel(model_name, device="cpu", compute_type="int8")
+            self._device_label = f"{model_name} (cpu/int8)"
+            self.db.add_log("INFO", "WHISPER", f"Loaded faster-whisper {self._device_label}.")
+            return self._model, self._device_label
+
+    async def transcribe_and_align(
+        self,
+        *,
+        master_wav_path: Path,
+        total_audio_duration: float,
+        script_segments: Sequence[ScriptSegment],
+        output_ass_path: Path,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> SubtitleBuildResult:
+        """Run local faster-whisper word-level transcription, align 6 segments, and build .ass."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Whisper alignment cancelled")
+
+        self.db.add_log(
+            "INFO",
+            "WHISPER",
+            f"Transcribing master narration ({total_audio_duration:.2f}s) for word timestamps...",
+        )
+
+        def _transcribe_sync() -> tuple[list[WordTiming], str]:
+            model, device_label = self._load_whisper_model()
+            segments_iter, _ = model.transcribe(
+                str(master_wav_path),
+                language="en",
+                word_timestamps=True,
+                vad_filter=False,
+            )
+            extracted: list[WordTiming] = []
+            for seg in segments_iter:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("Whisper transcription cancelled")
+                if seg.words:
+                    for w in seg.words:
+                        txt = (w.word or "").strip()
+                        if txt:
+                            extracted.append(
+                                WordTiming(
+                                    word=txt,
+                                    start=float(w.start),
+                                    end=float(w.end),
+                                )
+                            )
+            return extracted, device_label
+
+        try:
+            words, device_label = await asyncio.to_thread(_transcribe_sync)
+        except RuntimeError:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Whisper transcription cancelled")
+            raise
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Whisper transcription cancelled")
+
+        aligned = align_segments_to_words(
+            segments=script_segments,
+            words=words,
+            total_audio_duration=total_audio_duration,
+        )
+        ass_path = await asyncio.to_thread(
+            generate_ass_subtitles,
+            words,
+            output_ass_path,
+            fallback_segments=aligned,
+        )
+
+        summary = ", ".join(f"{a.action_tag}={a.seg_duration:.1f}s" for a in aligned)
+        self.db.add_log(
+            "INFO",
+            "WHISPER",
+            f"Aligned {len(words)} words across 6 segments ({summary}) -> {ass_path.name}.",
+        )
+
+        return SubtitleBuildResult(
+            ass_path=ass_path,
+            aligned_segments=aligned,
+            words=words,
+            whisper_device=device_label,
+        )

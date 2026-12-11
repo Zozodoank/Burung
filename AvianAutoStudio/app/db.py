@@ -1,0 +1,586 @@
+"""SQLite database manager (WAL mode), schema migrations, crash recovery, and atomic queues."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+from app import DB_PATH, OUTPUT_DIR, TEMP_DIR, local_today_str, safe_cleanup, utc_now_iso
+from data.seed_species import insert_species_rows, seed_species_if_empty
+
+
+class DatabaseManager:
+    """Thread-safe SQLite WAL manager for AvianAutoStudio."""
+
+    def __init__(self, db_path: Path = DB_PATH) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._log_hook: Optional[Callable[[dict[str, Any]], None]] = None
+
+    def set_log_hook(self, hook: Optional[Callable[[dict[str, Any]], None]]) -> None:
+        """Register an optional callback invoked whenever a log entry is stored."""
+        self._log_hook = hook
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
+    def initialize(self) -> None:
+        """Create required tables, indexes, and run lightweight schema migrations."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS species (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        common_name TEXT NOT NULL UNIQUE,
+                        scientific_name TEXT NOT NULL UNIQUE,
+                        category TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        last_attempt_at TEXT,
+                        output_dir TEXT,
+                        error_note TEXT
+                    );
+
+                    CREATE TABLE IF NOT EXISTS processed_videos (
+                        video_id TEXT PRIMARY KEY,
+                        species_id INTEGER,
+                        title TEXT,
+                        clean_ratio REAL DEFAULT 0.0,
+                        usable_seconds REAL DEFAULT 0.0,
+                        verdict TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (species_id) REFERENCES species(id) ON DELETE SET NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS render_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        species_id INTEGER,
+                        mp4_path TEXT NOT NULL,
+                        metadata_path TEXT NOT NULL,
+                        cover_path TEXT NOT NULL,
+                        duration_sec REAL NOT NULL,
+                        clean_score_avg REAL NOT NULL,
+                        candidates_used INTEGER NOT NULL,
+                        vision_model_used TEXT,
+                        script_model_used TEXT,
+                        tts_engine_used TEXT,
+                        encoder_used TEXT,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (species_id) REFERENCES species(id) ON DELETE SET NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS system_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        level TEXT NOT NULL,
+                        module TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_species_status_cat
+                        ON species(status, category, id);
+                    CREATE INDEX IF NOT EXISTS idx_processed_videos_species
+                        ON processed_videos(species_id);
+                    CREATE INDEX IF NOT EXISTS idx_render_history_created
+                        ON render_history(created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_system_logs_created
+                        ON system_logs(id DESC);
+                    """
+                )
+                self._run_migrations(conn)
+            finally:
+                conn.close()
+
+    def _run_migrations(self, conn: sqlite3.Connection) -> None:
+        """Ensure newer columns exist if upgrading an older studio.db file."""
+        migrations: dict[str, list[tuple[str, str]]] = {
+            "species": [
+                ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_attempt_at", "TEXT"),
+                ("output_dir", "TEXT"),
+                ("error_note", "TEXT"),
+            ],
+            "render_history": [
+                ("vision_model_used", "TEXT"),
+                ("script_model_used", "TEXT"),
+                ("tts_engine_used", "TEXT"),
+                ("encoder_used", "TEXT"),
+            ],
+        }
+        for table, cols in migrations.items():
+            existing = {
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_def in cols:
+                if col_name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+    def seed_initial_species(self) -> int:
+        """Seed 160 initial authentic bird/fowl species if the species table is empty."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                added = seed_species_if_empty(conn)
+                return added
+            finally:
+                conn.close()
+
+    def add_species_batch(self, rows: Sequence[tuple[str, str, str]]) -> int:
+        """Insert additional species via INSERT OR IGNORE and return inserted count."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                return insert_species_rows(conn, rows)
+            finally:
+                conn.close()
+
+    def recover_from_crash(self, temp_dir: Path = TEMP_DIR) -> dict[str, int]:
+        """Reset interrupted 'processing' rows to 'pending' and purge orphan temp folders."""
+        recovered_rows = 0
+        cleaned_dirs = 0
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cursor = conn.execute(
+                    """
+                    UPDATE species
+                    SET status = 'pending',
+                        error_note = COALESCE(NULLIF(error_note, ''), 'Recovered after unclean shutdown')
+                    WHERE status = 'processing'
+                    """
+                )
+                recovered_rows = cursor.rowcount
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        if temp_dir.exists():
+            for child in temp_dir.iterdir():
+                if child.name == ".gitkeep":
+                    continue
+                if safe_cleanup(child):
+                    cleaned_dirs += 1
+
+        if recovered_rows > 0 or cleaned_dirs > 0:
+            self.add_log(
+                "WARNING",
+                "SYSTEM",
+                f"Startup crash recovery: reset {recovered_rows} interrupted species, "
+                f"cleaned {cleaned_dirs} orphan temp item(s).",
+            )
+        return {"recovered_species": recovered_rows, "cleaned_temp_items": cleaned_dirs}
+
+    def get_last_processed_category(self) -> Optional[str]:
+        """Return category of the most recently attempted/completed species."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT category
+                    FROM species
+                    WHERE last_attempt_at IS NOT NULL
+                    ORDER BY last_attempt_at DESC, id DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                return str(row["category"]) if row else None
+            finally:
+                conn.close()
+
+    def claim_next_species(self, category_order: Sequence[str]) -> Optional[dict[str, Any]]:
+        """Atomically claim the next pending species respecting category rotation."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                chosen = None
+                for cat in category_order:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM species
+                        WHERE status = 'pending' AND category = ?
+                        ORDER BY attempts ASC, id ASC
+                        LIMIT 1
+                        """,
+                        (cat,),
+                    ).fetchone()
+                    if row is not None:
+                        chosen = row
+                        break
+
+                if chosen is None:
+                    chosen = conn.execute(
+                        """
+                        SELECT * FROM species
+                        WHERE status = 'pending'
+                        ORDER BY attempts ASC, id ASC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+
+                if chosen is None:
+                    conn.execute("COMMIT")
+                    return None
+
+                now_iso = utc_now_iso()
+                conn.execute(
+                    """
+                    UPDATE species
+                    SET status = 'processing',
+                        attempts = attempts + 1,
+                        last_attempt_at = ?,
+                        error_note = NULL
+                    WHERE id = ?
+                    """,
+                    (now_iso, chosen["id"]),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM species WHERE id = ?",
+                    (chosen["id"],),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return dict(updated) if updated else None
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def mark_species_completed(self, species_id: int, output_dir: Path) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE species
+                    SET status = 'completed',
+                        output_dir = ?,
+                        error_note = NULL
+                    WHERE id = ?
+                    """,
+                    (str(output_dir), species_id),
+                )
+            finally:
+                conn.close()
+
+    def mark_species_skipped(self, species_id: int, reason: str) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE species
+                    SET status = 'skipped_low_footage',
+                        error_note = ?
+                    WHERE id = ?
+                    """,
+                    (reason[:500], species_id),
+                )
+            finally:
+                conn.close()
+
+    def mark_species_failed(self, species_id: int, error_note: str) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE species
+                    SET status = 'failed',
+                        error_note = ?
+                    WHERE id = ?
+                    """,
+                    (error_note[:500], species_id),
+                )
+            finally:
+                conn.close()
+
+    def reset_species_to_pending(self, species_id: int, note: str = "") -> None:
+        """Restore a species back to pending (e.g., on quota auto-stop or force stop)."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE species
+                    SET status = 'pending',
+                        error_note = ?
+                    WHERE id = ?
+                    """,
+                    (note[:500] if note else None, species_id),
+                )
+            finally:
+                conn.close()
+
+    def get_all_species_names(self) -> list[str]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT common_name FROM species ORDER BY id ASC").fetchall()
+                return [str(r["common_name"]) for r in rows]
+            finally:
+                conn.close()
+
+    def get_species_count(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                return int(conn.execute("SELECT COUNT(*) FROM species").fetchone()[0])
+            finally:
+                conn.close()
+
+    def is_video_processed(self, video_id: str) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM processed_videos WHERE video_id = ? LIMIT 1",
+                    (video_id,),
+                ).fetchone()
+                return row is not None
+            finally:
+                conn.close()
+
+    def record_processed_video(
+        self,
+        video_id: str,
+        species_id: Optional[int],
+        title: str,
+        clean_ratio: float,
+        usable_seconds: float,
+        verdict: str,
+    ) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO processed_videos
+                        (video_id, species_id, title, clean_ratio, usable_seconds, verdict, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        video_id,
+                        species_id,
+                        title[:300],
+                        round(float(clean_ratio), 2),
+                        round(float(usable_seconds), 2),
+                        verdict,
+                        utc_now_iso(),
+                    ),
+                )
+            finally:
+                conn.close()
+
+    def record_render_history(
+        self,
+        *,
+        species_id: int,
+        mp4_path: Path,
+        metadata_path: Path,
+        cover_path: Path,
+        duration_sec: float,
+        clean_score_avg: float,
+        candidates_used: int,
+        vision_model_used: str,
+        script_model_used: str,
+        tts_engine_used: str,
+        encoder_used: str,
+    ) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO render_history (
+                        species_id, mp4_path, metadata_path, cover_path,
+                        duration_sec, clean_score_avg, candidates_used,
+                        vision_model_used, script_model_used, tts_engine_used,
+                        encoder_used, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        species_id,
+                        str(mp4_path),
+                        str(metadata_path),
+                        str(cover_path),
+                        round(float(duration_sec), 2),
+                        round(float(clean_score_avg), 2),
+                        int(candidates_used),
+                        vision_model_used,
+                        script_model_used,
+                        tts_engine_used,
+                        encoder_used,
+                        utc_now_iso(),
+                    ),
+                )
+                return int(cursor.lastrowid)
+            finally:
+                conn.close()
+
+    def get_render_by_id(self, render_id: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT rh.*, s.common_name, s.scientific_name, s.category
+                    FROM render_history rh
+                    LEFT JOIN species s ON s.id = rh.species_id
+                    WHERE rh.id = ?
+                    """,
+                    (render_id,),
+                ).fetchone()
+                return dict(row) if row else None
+            finally:
+                conn.close()
+
+    def get_recent_outputs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT rh.*, s.common_name, s.scientific_name, s.category
+                    FROM render_history rh
+                    LEFT JOIN species s ON s.id = rh.species_id
+                    ORDER BY rh.id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                enriched: list[dict[str, Any]] = []
+                out_root = OUTPUT_DIR.resolve()
+                for r in rows:
+                    row = dict(r)
+                    cover_web_url = None
+                    try:
+                        cover_p = Path(str(row.get("cover_path", "")))
+                        if cover_p.exists():
+                            rel = cover_p.resolve().relative_to(out_root)
+                            cover_web_url = f"/output/{rel.as_posix()}"
+                    except Exception:
+                        cover_web_url = None
+                    row["cover_web_url"] = cover_web_url
+                    enriched.append(row)
+                return enriched
+            finally:
+                conn.close()
+
+    def get_kpis(self) -> dict[str, int]:
+        """Compute dashboard KPI metrics accurately aligned to local calendar day."""
+        today_prefix_local = local_today_str()
+        with self._lock:
+            conn = self._connect()
+            try:
+                counts_rows = conn.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM species GROUP BY status"
+                ).fetchall()
+                status_map = {str(r["status"]): int(r["cnt"]) for r in counts_rows}
+
+                completed_today = int(
+                    conn.execute(
+                        """
+                        SELECT COUNT(*) FROM render_history
+                        WHERE date(created_at, 'localtime') = ?
+                        """,
+                        (today_prefix_local,),
+                    ).fetchone()[0]
+                )
+                total_renders = int(
+                    conn.execute("SELECT COUNT(*) FROM render_history").fetchone()[0]
+                )
+                total_species = sum(status_map.values())
+
+                return {
+                    "completed_today": completed_today,
+                    "total_completed": max(total_renders, status_map.get("completed", 0)),
+                    "skipped_low_footage": status_map.get("skipped_low_footage", 0),
+                    "pending_species": status_map.get("pending", 0),
+                    "processing_species": status_map.get("processing", 0),
+                    "failed_species": status_map.get("failed", 0),
+                    "total_species": total_species,
+                }
+            finally:
+                conn.close()
+
+    def add_log(self, level: str, module: str, message: str) -> dict[str, Any]:
+        """Insert a structured log into SQLite and trigger real-time broadcast hook."""
+        entry = {
+            "level": level.upper(),
+            "module": module.upper(),
+            "message": str(message),
+            "created_at": utc_now_iso(),
+        }
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO system_logs (level, module, message, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (entry["level"], entry["module"], entry["message"], entry["created_at"]),
+                )
+                entry["id"] = int(cur.lastrowid)
+                # Keep table compact on long-running overnight batches
+                if entry["id"] % 500 == 0:
+                    conn.execute(
+                        """
+                        DELETE FROM system_logs
+                        WHERE id NOT IN (
+                            SELECT id FROM system_logs ORDER BY id DESC LIMIT 4000
+                        )
+                        """
+                    )
+            finally:
+                conn.close()
+
+        if self._log_hook is not None:
+            try:
+                self._log_hook(entry)
+            except Exception:
+                pass
+        return entry
+
+    def get_recent_logs(self, limit: int = 120) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, level, module, message, created_at
+                    FROM system_logs
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                return [dict(r) for r in reversed(rows)]
+            finally:
+                conn.close()

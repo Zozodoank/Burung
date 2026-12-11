@@ -1,0 +1,876 @@
+"""Anti-bot YouTube scout, low-res stream frame sampler, phash dedup, and partial HD downloader."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+import imagehash
+
+from app import run_tracked_subprocess, safe_cleanup
+from app.db import DatabaseManager
+from app.vision_judge import (
+    AccumulationResult,
+    EvaluatedCandidate,
+    UsableClip,
+    VisionJudge,
+    build_contact_sheet_9x16,
+    is_perceptual_duplicate,
+)
+
+FORBIDDEN_TITLE_KEYWORDS: tuple[str, ...] = (
+    "compilation",
+    "meme",
+    "funny",
+    "cartoon",
+    "animation",
+    "ai generated",
+    "minecraft",
+    "game",
+    "hunting",
+    "cooking",
+    "recipe",
+    "mukbang",
+    "pet shop",
+    "in cage",
+    "for sale",
+    "#shorts",
+)
+
+
+@dataclass
+class ScoutCandidateMeta:
+    video_id: str
+    url: str
+    title: str
+    duration_sec: float
+    max_height: int
+    lowres_stream_url: Optional[str] = None
+
+
+@dataclass
+class DownloadedClipSegment:
+    file_path: Path
+    video_id: str
+    action_tag: str
+    visual_quality_score: float
+    local_start_sec: float
+    local_end_sec: float
+    source_start_sec: float
+    source_end_sec: float
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.local_end_sec - self.local_start_sec)
+
+
+class YouTubeScout:
+    """2-stage bandwidth-saving YouTube scout: low-res 9:16 sampling -> partial HD download."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self.db = db
+        self._last_search_ts: float = 0.0
+        self._warned_missing_js_runtime: bool = False
+
+    def _detect_js_runtime(self) -> Optional[str]:
+        """Locate Deno or Node.js on Windows so yt-dlp can unlock YouTube 1080p/4K EJS streams."""
+        deno_candidates = [
+            shutil.which("deno"),
+            str(Path.home() / ".deno" / "bin" / "deno.exe"),
+            str(Path(os.getenv("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "deno.exe"),
+        ]
+        for cand in deno_candidates:
+            if cand and Path(cand).exists():
+                return f"deno:{Path(cand).resolve()}"
+
+        node_candidates = [
+            shutil.which("node"),
+            str(Path(os.getenv("ProgramFiles", "C:/Program Files")) / "nodejs" / "node.exe"),
+        ]
+        for cand in node_candidates:
+            if cand and Path(cand).exists():
+                return f"node:{Path(cand).resolve()}"
+
+        return None
+
+    def _ytdlp_base_cmd(self) -> list[str]:
+        cmd = [sys.executable, "-m", "yt_dlp", "--no-warnings", "--socket-timeout", "30"]
+        cookies_file = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+        cookies_browser = os.getenv("YTDLP_COOKIES_BROWSER", "").strip()
+        player_client = os.getenv("YTDLP_PLAYER_CLIENT", "").strip()
+
+        js_runtime = self._detect_js_runtime()
+        if js_runtime:
+            cmd.extend(["--js-runtimes", js_runtime, "--remote-components", "ejs:github"])
+        elif not self._warned_missing_js_runtime:
+            self._warned_missing_js_runtime = True
+            self.db.add_log(
+                "WARNING",
+                "SCOUT",
+                "Neither Deno nor Node.js detected in PATH: yt-dlp may only see <=720p YouTube streams. "
+                "Run install_prerequisites.bat (or: winget install --source winget --id DenoLand.Deno) to unlock 1080p/4K.",
+            )
+
+        if player_client:
+            cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
+
+        if cookies_file:
+            cookie_path = Path(cookies_file)
+            if cookie_path.exists():
+                cmd.extend(["--cookies", str(cookie_path)])
+            else:
+                self.db.add_log(
+                    "WARNING",
+                    "SCOUT",
+                    f"YTDLP_COOKIES_FILE configured but not found: {cookie_path}",
+                )
+        elif cookies_browser:
+            cmd.extend(["--cookies-from-browser", cookies_browser])
+
+        return cmd
+
+    async def _anti_bot_jitter(
+        self, cancel_event: Optional[asyncio.Event] = None
+    ) -> None:
+        """Enforce random 5-12 second jitter between yt-dlp search calls."""
+        if self._last_search_ts > 0:
+            delay = random.uniform(5.0, 12.0)
+            elapsed = time.monotonic() - self._last_search_ts
+            remaining = delay - elapsed
+            if remaining > 0:
+                self.db.add_log(
+                    "INFO",
+                    "SCOUT",
+                    f"Anti-bot pacing jitter: waiting {remaining:.1f}s before next search...",
+                )
+                while remaining > 0:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError("Cancelled during scout jitter")
+                    step = min(0.5, remaining)
+                    await asyncio.sleep(step)
+                    remaining -= step
+        self._last_search_ts = time.monotonic()
+
+    @staticmethod
+    def is_title_allowed(title: str) -> bool:
+        lower = (title or "").lower()
+        return not any(word in lower for word in FORBIDDEN_TITLE_KEYWORDS)
+
+    @staticmethod
+    def build_queries(species: dict[str, Any]) -> list[str]:
+        common = str(species["common_name"]).strip()
+        scientific = str(species["scientific_name"]).strip()
+        return [
+            f"{common} wildlife documentary 4k",
+            f"{common} wild behavior nature",
+            f"{scientific} in the wild",
+        ]
+
+    async def _search_flat_metadata(
+        self,
+        query: str,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> list[dict[str, Any]]:
+        """Run yt-dlp --flat-playlist --dump-json ytsearch10:<query> without downloading."""
+        await self._anti_bot_jitter(cancel_event)
+        cmd = self._ytdlp_base_cmd() + [
+            "--flat-playlist",
+            "--dump-json",
+            "--ignore-errors",
+            f"ytsearch10:{query}",
+        ]
+        rc, stdout, stderr = await run_tracked_subprocess(
+            cmd,
+            timeout=60.0,
+            cancel_event=cancel_event,
+        )
+        entries: list[dict[str, Any]] = []
+        for line in stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+
+        if rc != 0 and not entries and stderr.strip():
+            self.db.add_log(
+                "WARNING",
+                "SCOUT",
+                f"yt-dlp search warning for '{query}': {stderr.strip()[:200]}",
+            )
+        self._last_search_ts = time.monotonic()
+        return entries
+
+    async def _inspect_video_streams(
+        self,
+        video_id: str,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> Optional[ScoutCandidateMeta]:
+        """Verify >=1080p availability (preferring 1440p/2160p) and locate <=480p stream URL."""
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        cmd = self._ytdlp_base_cmd() + [
+            "--dump-json",
+            "--no-playlist",
+            "--skip-download",
+            url,
+        ]
+        try:
+            rc, stdout, stderr = await run_tracked_subprocess(
+                cmd,
+                timeout=45.0,
+                cancel_event=cancel_event,
+            )
+        except TimeoutError:
+            self.db.add_log("WARNING", "SCOUT", f"Metadata probe timed out for {video_id}.")
+            return None
+
+        if rc != 0 or not stdout.strip():
+            err_snippet = stderr.strip().splitlines()[-1][:200] if stderr.strip() else f"exit code {rc}"
+            self.db.add_log(
+                "WARNING",
+                "SCOUT",
+                f"Metadata probe failed for {video_id}: {err_snippet}",
+            )
+            return None
+
+        try:
+            info = json.loads(stdout.splitlines()[0])
+        except (json.JSONDecodeError, IndexError):
+            return None
+
+        if info.get("is_live") or info.get("was_live"):
+            return None
+
+        duration = float(info.get("duration") or 0.0)
+        title = str(info.get("title") or "").strip()
+        if duration < 50.0 or duration > 900.0 or not self.is_title_allowed(title):
+            return None
+
+        formats = info.get("formats") or []
+        max_height = 0
+        best_lowres_url: Optional[str] = None
+        best_lowres_height = 0
+
+        for fmt in formats:
+            vcodec = fmt.get("vcodec")
+            if not vcodec or vcodec == "none":
+                continue
+            height = int(fmt.get("height") or 0)
+            if height > max_height:
+                max_height = height
+
+            proto = str(fmt.get("protocol") or "")
+            fmt_url = fmt.get("url")
+            if (
+                fmt_url
+                and height > 0
+                and height <= 480
+                and proto in ("https", "http")
+                and height >= best_lowres_height
+            ):
+                best_lowres_height = height
+                best_lowres_url = str(fmt_url)
+
+        if max_height < 1080:
+            self.db.add_log(
+                "INFO",
+                "SCOUT",
+                f"Rejected {video_id}: max resolution {max_height}p (< 1080p).",
+            )
+            return None
+
+        return ScoutCandidateMeta(
+            video_id=video_id,
+            url=url,
+            title=title,
+            duration_sec=duration,
+            max_height=max_height,
+            lowres_stream_url=best_lowres_url,
+        )
+
+    async def _resolve_lowres_stream_url(
+        self,
+        video_url: str,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> Optional[str]:
+        """Retrieve a direct <=480p stream URL via yt-dlp -g."""
+        cmd = self._ytdlp_base_cmd() + [
+            "-g",
+            "--no-playlist",
+            "-f",
+            "bestvideo[height<=480][protocol^=http]/bestvideo[height<=480]/best[height<=480]",
+            video_url,
+        ]
+        try:
+            rc, stdout, _ = await run_tracked_subprocess(
+                cmd,
+                timeout=35.0,
+                cancel_event=cancel_event,
+            )
+        except TimeoutError:
+            return None
+        if rc != 0:
+            return None
+        lines = [ln.strip() for ln in stdout.splitlines() if ln.strip().startswith("http")]
+        return lines[0] if lines else None
+
+    async def _extract_16_frames_lowres(
+        self,
+        candidate: ScoutCandidateMeta,
+        job_dir: Path,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> list[tuple[float, Path]]:
+        """Extract 16 evenly spaced frames (5%-95%) from low-res stream URL, with 360p temp fallback."""
+        frames_dir = job_dir / f"frames_{candidate.video_id}"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        timestamps = [
+            round(candidate.duration_sec * (0.05 + (0.90 * idx / 15.0)), 2)
+            for idx in range(16)
+        ]
+
+        stream_url = candidate.lowres_stream_url or await self._resolve_lowres_stream_url(
+            candidate.url, cancel_event=cancel_event
+        )
+        extracted: list[tuple[float, Path]] = []
+
+        if stream_url:
+            sem = asyncio.Semaphore(4)
+
+            async def _grab_remote(idx: int, ts: float) -> Optional[tuple[float, Path]]:
+                out_jpg = frames_dir / f"f_{idx:02d}.jpg"
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-reconnect",
+                    "1",
+                    "-reconnect_streamed",
+                    "1",
+                    "-ss",
+                    f"{ts:.2f}",
+                    "-i",
+                    stream_url,
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "3",
+                    str(out_jpg),
+                ]
+                async with sem:
+                    try:
+                        rc, _, _ = await run_tracked_subprocess(
+                            cmd,
+                            timeout=20.0,
+                            cancel_event=cancel_event,
+                        )
+                    except TimeoutError:
+                        return None
+                if rc == 0 and out_jpg.exists() and out_jpg.stat().st_size > 1024:
+                    return (ts, out_jpg)
+                return None
+
+            results = await asyncio.gather(
+                *[_grab_remote(i, ts) for i, ts in enumerate(timestamps)]
+            )
+            extracted = [r for r in results if r is not None]
+
+        # Fallback ONLY if direct stream seeking was blocked/failed (< 12 frames extracted)
+        if len(extracted) < 12:
+            self.db.add_log(
+                "INFO",
+                "SCOUT",
+                f"Direct low-res stream seek yielded {len(extracted)}/16 frames for {candidate.video_id}; "
+                f"using temporary 360p fallback...",
+            )
+            temp_360_tpl = job_dir / f"lowres_{candidate.video_id}.%(ext)s"
+            dl_cmd = self._ytdlp_base_cmd() + [
+                "--no-playlist",
+                "--no-part",
+                "-f",
+                "bestvideo[height<=360][ext=mp4]/bestvideo[height<=360]/worst[height>=240]/worst",
+                "-o",
+                str(temp_360_tpl),
+                candidate.url,
+            ]
+            try:
+                try:
+                    rc, _, stderr = await run_tracked_subprocess(
+                        dl_cmd,
+                        timeout=120.0,
+                        cancel_event=cancel_event,
+                    )
+                except TimeoutError:
+                    self.db.add_log(
+                        "WARNING",
+                        "SCOUT",
+                        f"Temporary 360p fallback timed out for {candidate.video_id}; skipping candidate.",
+                    )
+                    rc, stderr = -1, "timeout"
+
+                temp_files = sorted(job_dir.glob(f"lowres_{candidate.video_id}.*"))
+                if rc == 0 and temp_files:
+                    local_src = temp_files[0]
+                    extracted = []
+                    for idx, ts in enumerate(timestamps):
+                        out_jpg = frames_dir / f"f_{idx:02d}.jpg"
+                        cmd = [
+                            "ffmpeg",
+                            "-y",
+                            "-nostdin",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-ss",
+                            f"{ts:.2f}",
+                            "-i",
+                            str(local_src),
+                            "-frames:v",
+                            "1",
+                            "-q:v",
+                            "3",
+                            str(out_jpg),
+                        ]
+                        try:
+                            f_rc, _, _ = await run_tracked_subprocess(
+                                cmd,
+                                timeout=15.0,
+                                cancel_event=cancel_event,
+                            )
+                            if f_rc == 0 and out_jpg.exists() and out_jpg.stat().st_size > 1024:
+                                extracted.append((ts, out_jpg))
+                        except TimeoutError:
+                            continue
+                elif rc != -1:
+                    self.db.add_log(
+                        "WARNING",
+                        "SCOUT",
+                        f"Temporary 360p fallback failed for {candidate.video_id}: {stderr.strip()[:160]}",
+                    )
+            finally:
+                for tmp in sorted(job_dir.glob(f"lowres_{candidate.video_id}.*")):
+                    safe_cleanup(tmp)
+
+        return extracted
+
+    async def scout_and_judge_species(
+        self,
+        *,
+        species: dict[str, Any],
+        job_id: str,
+        job_dir: Path,
+        vision_judge: VisionJudge,
+        cancel_event: Optional[asyncio.Event] = None,
+        on_inspector_update: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+    ) -> AccumulationResult:
+        """Stage 1: Search YouTube, sample 9:16 grids, phash dedup, and accumulate up to 4 candidates."""
+        queries = self.build_queries(species)
+        seen_ids: set[str] = set()
+        raw_candidates: list[dict[str, Any]] = []
+
+        # Collect leads across rotated queries and verify >=1080p stream availability
+        hd_candidates: list[ScoutCandidateMeta] = []
+        target_hd_pool = vision_judge.max_candidates_per_species * 2
+
+        for q_idx, query in enumerate(queries, start=1):
+            self.db.add_log(
+                "INFO",
+                "SCOUT",
+                f"Query {q_idx}/{len(queries)} for {species['common_name']}: \"{query}\"",
+            )
+            results = await self._search_flat_metadata(query, cancel_event=cancel_event)
+            query_leads: list[dict[str, Any]] = []
+            for item in results:
+                vid = str(item.get("id") or "").strip()
+                title = str(item.get("title") or "").strip()
+                duration = item.get("duration")
+
+                if not vid or vid in seen_ids:
+                    continue
+                seen_ids.add(vid)
+
+                if self.db.is_video_processed(vid):
+                    continue
+                if not self.is_title_allowed(title):
+                    continue
+                if duration is not None:
+                    try:
+                        dur_f = float(duration)
+                        if dur_f < 50.0 or dur_f > 900.0:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+
+                query_leads.append(item)
+                raw_candidates.append(item)
+
+            for lead_idx, lead in enumerate(query_leads):
+                if len(hd_candidates) >= target_hd_pool:
+                    break
+                if lead_idx > 0:
+                    await asyncio.sleep(random.uniform(0.4, 0.9))
+                meta = await self._inspect_video_streams(
+                    str(lead["id"]), cancel_event=cancel_event
+                )
+                if meta is not None:
+                    hd_candidates.append(meta)
+
+            if len(hd_candidates) >= target_hd_pool:
+                break
+
+        if not raw_candidates:
+            self.db.add_log(
+                "WARNING",
+                "SCOUT",
+                f"No eligible YouTube candidates found for {species['common_name']}.",
+            )
+            return AccumulationResult(
+                passed=False,
+                weighted_clean_percent=0.0,
+                total_usable_seconds=0.0,
+                summary_reason="No eligible YouTube videos passed metadata filters.",
+            )
+
+        hd_candidates.sort(key=lambda c: c.max_height, reverse=True)
+
+        if not hd_candidates:
+            return AccumulationResult(
+                passed=False,
+                weighted_clean_percent=0.0,
+                total_usable_seconds=0.0,
+                summary_reason="No candidates offered >=1080p video streams.",
+            )
+
+        evaluated: list[EvaluatedCandidate] = []
+        prior_hash_sets: list[list[imagehash.ImageHash]] = []
+        max_candidates = vision_judge.max_candidates_per_species
+        latest_result = AccumulationResult(
+            passed=False,
+            weighted_clean_percent=0.0,
+            total_usable_seconds=0.0,
+            summary_reason="All HD candidates failed frame sampling or were perceptual duplicates.",
+        )
+
+        for cand in hd_candidates:
+            if len(evaluated) >= max_candidates:
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Scout cancelled")
+
+            self.db.add_log(
+                "INFO",
+                "SCOUT",
+                f"Sampling 16 low-res frames ({cand.max_height}p HD available): "
+                f"[{cand.video_id}] {cand.title[:70]}",
+            )
+            frames = await self._extract_16_frames_lowres(
+                cand, job_dir, cancel_event=cancel_event
+            )
+            if len(frames) < 8:
+                self.db.add_log(
+                    "WARNING",
+                    "SCOUT",
+                    f"Skipping {cand.video_id}: extracted only {len(frames)}/16 frames.",
+                )
+                continue
+
+            grid_path = job_dir / f"grid_{cand.video_id}.jpg"
+            grid_web_url = f"/temp/{job_id}/grid_{cand.video_id}.jpg"
+            _, frame_hashes = await asyncio.to_thread(
+                build_contact_sheet_9x16,
+                frames,
+                grid_path,
+            )
+            # Clean raw single-frame JPEGs immediately; contact sheet is preserved for preview
+            safe_cleanup(job_dir / f"frames_{cand.video_id}")
+
+            if is_perceptual_duplicate(frame_hashes, prior_hash_sets, max_hamming_distance=8):
+                self.db.add_log(
+                    "WARNING",
+                    "SCOUT",
+                    f"Duplicate/re-upload detected via phash (Hamming <= 8): {cand.video_id} — skipped before Vision call.",
+                )
+                self.db.record_processed_video(
+                    video_id=cand.video_id,
+                    species_id=species["id"],
+                    title=cand.title,
+                    clean_ratio=0.0,
+                    usable_seconds=0.0,
+                    verdict="duplicate",
+                )
+                continue
+
+            prior_hash_sets.append(frame_hashes)
+            cand_idx = len(evaluated) + 1
+
+            # Broadcast preview immediately while Vision Pool evaluates the grid
+            if on_inspector_update is not None:
+                on_inspector_update(
+                    {
+                        "species": species,
+                        "latest_grid_url": grid_web_url,
+                        "evaluating_video_id": cand.video_id,
+                        "evaluating_title": cand.title,
+                        "candidates": [
+                            {
+                                "index": e.index,
+                                "video_id": e.video_id,
+                                "title": e.title,
+                                "clean_percentage": e.clean_percentage,
+                                "usable_seconds": e.usable_seconds,
+                                "accepted": e.accepted,
+                                "verdict": e.verdict,
+                                "vision_model": e.vision_model_used,
+                            }
+                            for e in evaluated
+                        ],
+                        "weighted_clean_percent": latest_result.weighted_clean_percent,
+                        "accumulated_seconds": latest_result.total_usable_seconds,
+                        "min_clean_percent": vision_judge.min_clean_percent,
+                        "target_clean_duration_sec": vision_judge.target_clean_duration_sec,
+                    }
+                )
+
+            sampled_ts = [ts for ts, _ in frames]
+            eval_cand = await vision_judge.evaluate_contact_sheet(
+                species=species,
+                candidate_index=cand_idx,
+                video_id=cand.video_id,
+                video_url=cand.url,
+                video_title=cand.title,
+                video_duration=cand.duration_sec,
+                grid_path=grid_path,
+                grid_web_url=grid_web_url,
+                sampled_timestamps=sampled_ts,
+                cancel_event=cancel_event,
+                on_cooldown_wait=on_cooldown_wait,
+            )
+            evaluated.append(eval_cand)
+            latest_result = vision_judge.evaluate_accumulation(evaluated)
+
+            if on_inspector_update is not None:
+                on_inspector_update(
+                    {
+                        "species": species,
+                        "latest_grid_url": grid_web_url,
+                        "evaluating_video_id": None,
+                        "evaluating_title": cand.title,
+                        "candidates": [
+                            {
+                                "index": e.index,
+                                "video_id": e.video_id,
+                                "title": e.title,
+                                "clean_percentage": e.clean_percentage,
+                                "usable_seconds": e.usable_seconds,
+                                "accepted": e.accepted,
+                                "verdict": e.verdict,
+                                "vision_model": e.vision_model_used,
+                                "reject_reasons": e.reject_reasons[:3],
+                            }
+                            for e in evaluated
+                        ],
+                        "weighted_clean_percent": latest_result.weighted_clean_percent,
+                        "accumulated_seconds": latest_result.total_usable_seconds,
+                        "min_clean_percent": vision_judge.min_clean_percent,
+                        "target_clean_duration_sec": vision_judge.target_clean_duration_sec,
+                    }
+                )
+
+            if latest_result.passed:
+                self.db.add_log("INFO", "VISION", latest_result.summary_reason)
+                break
+
+        # Persist final verdicts for all evaluated videos into SQLite
+        for ev in evaluated:
+            final_verdict = ev.verdict if latest_result.passed else "rejected"
+            self.db.record_processed_video(
+                video_id=ev.video_id,
+                species_id=species["id"],
+                title=ev.title,
+                clean_ratio=ev.clean_percentage,
+                usable_seconds=ev.usable_seconds,
+                verdict=final_verdict,
+            )
+
+        return latest_result
+
+    async def download_approved_sections(
+        self,
+        clips: Sequence[UsableClip],
+        job_dir: Path,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> list[DownloadedClipSegment]:
+        """Stage 2: Download ONLY approved HD timestamp segments (-1.5s / +1.5s margin, video-only)."""
+        dl_dir = job_dir / "hd_clips"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        downloaded: list[DownloadedClipSegment] = []
+
+        for idx, clip in enumerate(clips):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Partial HD download cancelled")
+
+            # Gentle anti-bot pacing between consecutive clip section downloads
+            if idx > 0:
+                await asyncio.sleep(random.uniform(2.5, 5.0))
+
+            pad_start = max(0.0, clip.start_sec - 1.5)
+            pad_end = min(clip.video_duration, clip.end_sec + 1.5)
+            section_dur = pad_end - pad_start
+            if section_dur < 3.5:
+                continue
+
+            out_tpl = dl_dir / f"clip_{idx:02d}_{clip.video_id}.%(ext)s"
+            section_arg = f"*{pad_start:.2f}-{pad_end:.2f}"
+            use_keyframe_cut = section_dur <= 20.0
+            mode_label = "keyframe-cut" if use_keyframe_cut else "fast stream-copy"
+            self.db.add_log(
+                "INFO",
+                "SCOUT",
+                f"Partial HD download [{idx + 1}/{len(clips)}] {clip.video_id} "
+                f"({section_arg}, {section_dur:.1f}s, {mode_label}, tag={clip.action_tag})...",
+            )
+            format_spec = (
+                "bestvideo[height>=1080][height<=2160][vcodec^=avc1][ext=mp4]/"
+                "bestvideo[height>=1080][height<=2160][ext=mp4]/"
+                "bestvideo[height>=1080][height<=2160]/"
+                "bestvideo[height>=1080]"
+            )
+            base_dl_cmd = self._ytdlp_base_cmd() + [
+                "--no-playlist",
+                "--no-part",
+                "-f",
+                format_spec,
+                "--download-sections",
+                section_arg,
+                "-o",
+                str(out_tpl),
+            ]
+
+            rc = -1
+            stderr = ""
+            need_fast_copy = not use_keyframe_cut
+
+            if use_keyframe_cut:
+                cmd_keyframe = base_dl_cmd + ["--force-keyframes-at-cuts", clip.video_url]
+                try:
+                    rc, _, stderr = await run_tracked_subprocess(
+                        cmd_keyframe,
+                        timeout=65.0,
+                        cancel_event=cancel_event,
+                    )
+                except TimeoutError:
+                    need_fast_copy = True
+                    self.db.add_log(
+                        "WARNING",
+                        "SCOUT",
+                        f"Keyframe-cut partial HD timed out for {clip.video_id} ({section_arg}); "
+                        f"retrying fast stream-copy section download...",
+                    )
+                    for stale in dl_dir.glob(f"clip_{idx:02d}_{clip.video_id}.*"):
+                        safe_cleanup(stale)
+
+            if need_fast_copy:
+                cmd_fast = base_dl_cmd + [clip.video_url]
+                fast_timeout = max(180.0, section_dur * 3.5)
+                try:
+                    rc, _, stderr = await run_tracked_subprocess(
+                        cmd_fast,
+                        timeout=fast_timeout,
+                        cancel_event=cancel_event,
+                    )
+                except TimeoutError:
+                    self.db.add_log(
+                        "WARNING",
+                        "SCOUT",
+                        f"Fast partial HD download timed out after {int(fast_timeout)}s for {clip.video_id} ({section_arg}).",
+                    )
+                    continue
+
+            stderr_lower = stderr.lower()
+            if "sign in to confirm" in stderr_lower or "not a bot" in stderr_lower:
+                self.db.add_log(
+                    "ERROR",
+                    "SCOUT",
+                    "YouTube anti-bot gate triggered ('Sign in to confirm you're not a bot'). "
+                    "Set YTDLP_COOKIES_FILE (exported cookies.txt) or YTDLP_COOKIES_BROWSER=firefox in .env, "
+                    "then restart or re-start batch.",
+                )
+                break
+
+            matches = sorted(dl_dir.glob(f"clip_{idx:02d}_{clip.video_id}.*"))
+            if rc != 0 or not matches:
+                self.db.add_log(
+                    "WARNING",
+                    "SCOUT",
+                    f"Partial HD download failed for {clip.video_id} ({section_arg}): {stderr.strip()[:160]}",
+                )
+                continue
+
+            clip_file = matches[0]
+            actual_dur = await self._probe_duration(clip_file, cancel_event=cancel_event)
+            if actual_dur < 3.0:
+                safe_cleanup(clip_file)
+                continue
+
+            # Map the clean interior region inside the padded downloaded file
+            lead_trim = min(max(0.0, clip.start_sec - pad_start), max(0.0, actual_dur - 3.5))
+            desired_len = clip.end_sec - clip.start_sec
+            local_end = min(actual_dur, lead_trim + desired_len)
+            if local_end - lead_trim < 3.0:
+                lead_trim = 0.0
+                local_end = actual_dur
+
+            downloaded.append(
+                DownloadedClipSegment(
+                    file_path=clip_file,
+                    video_id=clip.video_id,
+                    action_tag=clip.action_tag,
+                    visual_quality_score=clip.visual_quality_score,
+                    local_start_sec=round(lead_trim, 3),
+                    local_end_sec=round(local_end, 3),
+                    source_start_sec=clip.start_sec,
+                    source_end_sec=clip.end_sec,
+                )
+            )
+
+        return downloaded
+
+    async def _probe_duration(
+        self,
+        media_path: Path,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> float:
+        cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(media_path),
+        ]
+        try:
+            rc, stdout, _ = await run_tracked_subprocess(
+                cmd,
+                timeout=20.0,
+                cancel_event=cancel_event,
+            )
+            if rc == 0 and stdout.strip():
+                return float(stdout.strip())
+        except Exception:
+            pass
+        return 0.0

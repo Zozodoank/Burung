@@ -1,0 +1,508 @@
+"""Background batch orchestrator with Graceful Stop, Force Stop subprocess kill, and Audio-First flow."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from dotenv import load_dotenv
+
+from app import PROJECT_ROOT, TEMP_DIR, local_compact_date, process_registry, safe_cleanup, slugify
+from app.db import DatabaseManager
+from app.quota_guard import GlobalAutoStopError, QuotaGuard
+from app.script_tts_engine import ScriptTTSEngine
+from app.species_manager import SpeciesManager
+from app.subtitle_engine import SubtitleEngine
+from app.video_renderer import VideoRenderer
+from app.youtube_scout import YouTubeScout
+
+STATE_IDLE = "IDLE"
+STATE_RUNNING = "RUNNING"
+STATE_STOPPING_AFTER_CURRENT = "STOPPING_AFTER_CURRENT"
+STATE_WAITING_COOLDOWN = "WAITING_COOLDOWN"
+STATE_AUTO_STOPPED = "AUTO_STOPPED"
+STATE_FORCE_STOPPED = "FORCE_STOPPED"
+STATE_ERROR = "ERROR"
+
+
+class StudioWorker:
+    """Autonomous background production loop orchestrating the full 1440p documentary pipeline."""
+
+    def __init__(
+        self,
+        *,
+        db: DatabaseManager,
+        quota_guard: QuotaGuard,
+        species_manager: SpeciesManager,
+        youtube_scout: YouTubeScout,
+        vision_judge: Any,
+        script_tts_engine: ScriptTTSEngine,
+        subtitle_engine: SubtitleEngine,
+        video_renderer: VideoRenderer,
+        on_event: Optional[Callable[[str, dict[str, Any]], None]] = None,
+    ) -> None:
+        self.db = db
+        self.quota_guard = quota_guard
+        self.species_manager = species_manager
+        self.youtube_scout = youtube_scout
+        self.vision_judge = vision_judge
+        self.script_tts_engine = script_tts_engine
+        self.subtitle_engine = subtitle_engine
+        self.video_renderer = video_renderer
+        self._on_event = on_event
+
+        self.state: str = STATE_IDLE
+        self.stage: str = "IDLE"
+        self.banner_message: str = "System standby. Ready to launch autonomous batch."
+        self.cooldown_wait_sec: int = 0
+        self.cooldown_pool: Optional[str] = None
+
+        self._task: Optional[asyncio.Task[None]] = None
+        self._stop_after_current_flag: bool = False
+        self._cancel_event: asyncio.Event = asyncio.Event()
+        self._current_species: Optional[dict[str, Any]] = None
+        self._current_job_dir: Optional[Path] = None
+
+        self.inspector: dict[str, Any] = self._empty_inspector()
+
+    def set_event_callback(
+        self, callback: Optional[Callable[[str, dict[str, Any]], None]]
+    ) -> None:
+        self._on_event = callback
+
+    def _empty_inspector(self) -> dict[str, Any]:
+        return {
+            "species": None,
+            "latest_grid_url": None,
+            "evaluating_video_id": None,
+            "evaluating_title": None,
+            "candidates": [],
+            "weighted_clean_percent": 0.0,
+            "accumulated_seconds": 0.0,
+            "min_clean_percent": self.vision_judge.min_clean_percent,
+            "target_clean_duration_sec": self.vision_judge.target_clean_duration_sec,
+        }
+
+    def is_running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def get_worker_snapshot(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "stage": self.stage,
+            "banner_message": self.banner_message,
+            "stop_after_current": self._stop_after_current_flag,
+            "cooldown_wait_sec": self.cooldown_wait_sec,
+            "cooldown_pool": self.cooldown_pool,
+            "active_species": self._current_species,
+            "inspector": self.inspector,
+            "encoder": {
+                "codec": self.video_renderer.encoder.codec,
+                "badge": self.video_renderer.encoder.badge,
+            },
+        }
+
+    def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event(event_type, payload)
+            except Exception:
+                pass
+
+    def _set_status(
+        self,
+        *,
+        state: Optional[str] = None,
+        stage: Optional[str] = None,
+        banner: Optional[str] = None,
+        cooldown_sec: int = 0,
+        cooldown_pool: Optional[str] = None,
+    ) -> None:
+        if state is not None:
+            self.state = state
+        if stage is not None:
+            self.stage = stage
+        if banner is not None:
+            self.banner_message = banner
+        self.cooldown_wait_sec = max(0, int(round(cooldown_sec)))
+        self.cooldown_pool = cooldown_pool
+        self._emit("worker_state", self.get_worker_snapshot())
+
+    def _handle_inspector_update(self, inspector_data: dict[str, Any]) -> None:
+        self.inspector = inspector_data
+        self._emit("inspector_update", inspector_data)
+
+    def _handle_cooldown_wait(self, remaining_sec: float, pool_name: str) -> None:
+        if remaining_sec <= 0:
+            resumed_state = (
+                STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING
+            )
+            species_label = (
+                self._current_species["common_name"] if self._current_species else "active job"
+            )
+            self._set_status(
+                state=resumed_state,
+                stage=f"RESUMING ({pool_name.upper()})",
+                banner=f"Cooldown complete — resuming {pool_name.upper()} pool for {species_label}...",
+                cooldown_sec=0,
+                cooldown_pool=None,
+            )
+            return
+        self._set_status(
+            state=STATE_WAITING_COOLDOWN,
+            stage=f"COOLDOWN ({pool_name.upper()})",
+            banner=f"All active models in {pool_name.upper()} pool are cooling down — resuming in {int(remaining_sec) + 1}s...",
+            cooldown_sec=int(remaining_sec) + 1,
+            cooldown_pool=pool_name,
+        )
+
+    def clear_auto_stop_state(self) -> None:
+        """Return worker from AUTO_STOPPED back to IDLE after operator resets quota state."""
+        if self.state == STATE_AUTO_STOPPED and not self.is_running():
+            self._set_status(
+                state=STATE_IDLE,
+                stage="IDLE",
+                banner="Quota state reset by operator. Ready to launch batch.",
+            )
+
+    async def start_batch(self) -> dict[str, Any]:
+        """Launch autonomous production loop in the background."""
+        if self.is_running():
+            return {"ok": False, "message": "Batch worker is already running.", "state": self.state}
+
+        # Hot-reload .env so updates to GEMINI_API_KEY or YTDLP_COOKIES_* apply immediately
+        load_dotenv(PROJECT_ROOT / ".env", override=True)
+
+        auto_stop = self.quota_guard.check_global_auto_stop()
+        if auto_stop:
+            self._set_status(
+                state=STATE_AUTO_STOPPED,
+                stage="QUOTA EXHAUSTED",
+                banner=auto_stop,
+            )
+            return {"ok": False, "message": auto_stop, "state": self.state}
+
+        self._stop_after_current_flag = False
+        self._cancel_event = asyncio.Event()
+        self._set_status(
+            state=STATE_RUNNING,
+            stage="STARTING",
+            banner="Autonomous batch engine active — picking next species...",
+        )
+        self.db.add_log("INFO", "SYSTEM", "Batch production started by operator.")
+        self._task = asyncio.create_task(self._batch_loop(), name="avian_batch_worker")
+        return {"ok": True, "message": "Batch started.", "state": self.state}
+
+    async def stop_after_current(self) -> dict[str, Any]:
+        """Gracefully finish the currently active species, then stop cleanly."""
+        if not self.is_running():
+            return {"ok": False, "message": "Batch worker is not running.", "state": self.state}
+
+        self._stop_after_current_flag = True
+        species_name = (
+            self._current_species["common_name"] if self._current_species else "current job"
+        )
+        self._set_status(
+            state=STATE_STOPPING_AFTER_CURRENT,
+            banner=f"Graceful stop armed — finishing {species_name}, then halting.",
+        )
+        self.db.add_log(
+            "WARNING",
+            "SYSTEM",
+            f"STOP AFTER CURRENT requested: will halt cleanly after {species_name}.",
+        )
+        return {"ok": True, "message": "Will stop after current species completes.", "state": self.state}
+
+    async def force_stop(self) -> dict[str, Any]:
+        """Immediately terminate active subprocesses, cancel batch task, and clean workspace."""
+        self._stop_after_current_flag = True
+        self._cancel_event.set()
+        killed = process_registry.terminate_all()
+
+        task = self._task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, timeout=6.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+
+        # Restore any interrupted species back to pending so queue integrity is preserved
+        if self._current_species is not None:
+            self.db.reset_species_to_pending(
+                self._current_species["id"],
+                note="Restored to pending after FORCE STOP",
+            )
+            self._current_species = None
+
+        if self._current_job_dir is not None:
+            safe_cleanup(self._current_job_dir)
+            self._current_job_dir = None
+
+        self._set_status(
+            state=STATE_FORCE_STOPPED,
+            stage="IDLE",
+            banner=f"FORCE STOPPED by operator ({killed} subprocess(es) terminated, temp cleaned).",
+        )
+        self.db.add_log(
+            "ERROR",
+            "SYSTEM",
+            f"FORCE STOP executed: killed {killed} active subprocess(es) and cleaned active workspace.",
+        )
+        self._emit("kpi_update", self.db.get_kpis())
+        return {"ok": True, "killed_processes": killed, "state": self.state}
+
+    async def _batch_loop(self) -> None:
+        """Continuous round-robin production loop until stopped, exhausted, or queue depleted."""
+        try:
+            while not self._cancel_event.is_set():
+                auto_stop = self.quota_guard.check_global_auto_stop()
+                if auto_stop:
+                    self._set_status(
+                        state=STATE_AUTO_STOPPED,
+                        stage="QUOTA EXHAUSTED",
+                        banner=auto_stop,
+                    )
+                    self.db.add_log("ERROR", "QUOTA", auto_stop)
+                    break
+
+                species = self.species_manager.pick_next_species()
+                if species is None:
+                    self._set_status(
+                        state=STATE_IDLE,
+                        stage="QUEUE COMPLETE",
+                        banner="All species in queue have been processed. Click + EXPAND SPECIES (+200) to add more.",
+                    )
+                    self.db.add_log("INFO", "SPECIES", "No pending species remaining in queue.")
+                    break
+
+                self._current_species = species
+                self._emit("kpi_update", self.db.get_kpis())
+
+                try:
+                    await self._process_single_species(species)
+                except GlobalAutoStopError as stop_exc:
+                    self.db.reset_species_to_pending(
+                        species["id"],
+                        note=f"Deferred due to quota auto-stop: {stop_exc}",
+                    )
+                    self._set_status(
+                        state=STATE_AUTO_STOPPED,
+                        stage="QUOTA EXHAUSTED",
+                        banner=str(stop_exc),
+                    )
+                    break
+                except asyncio.CancelledError:
+                    self.db.reset_species_to_pending(
+                        species["id"],
+                        note="Interrupted by FORCE STOP",
+                    )
+                    raise
+                except RuntimeError as rt_exc:
+                    msg = str(rt_exc)
+                    if "GEMINI_API_KEY" in msg or "API key invalid" in msg:
+                        self.db.reset_species_to_pending(species["id"], note=msg)
+                        self._set_status(
+                            state=STATE_ERROR,
+                            stage="CONFIG ERROR",
+                            banner=msg,
+                        )
+                        self.db.add_log("ERROR", "SYSTEM", msg)
+                        break
+                    self.db.mark_species_failed(species["id"], msg)
+                    self.db.add_log(
+                        "ERROR",
+                        "SYSTEM",
+                        f"Species failed [{species['common_name']}]: {msg}",
+                    )
+                except Exception as exc:
+                    msg = f"{type(exc).__name__}: {exc}"
+                    self.db.mark_species_failed(species["id"], msg)
+                    self.db.add_log(
+                        "ERROR",
+                        "SYSTEM",
+                        f"Unexpected failure for [{species['common_name']}]: {msg}",
+                    )
+                finally:
+                    if self._current_job_dir is not None:
+                        safe_cleanup(self._current_job_dir)
+                        self._current_job_dir = None
+                    if self.inspector.get("latest_grid_url"):
+                        self.inspector["latest_grid_url"] = None
+                        self._emit("inspector_update", self.inspector)
+                    self._current_species = None
+                    self._emit("kpi_update", self.db.get_kpis())
+                    self._emit("outputs_update", {"outputs": self.db.get_recent_outputs(20)})
+
+                if self._stop_after_current_flag:
+                    self._set_status(
+                        state=STATE_IDLE,
+                        stage="IDLE",
+                        banner="Graceful stop complete. Batch paused cleanly after last species.",
+                    )
+                    self.db.add_log("INFO", "SYSTEM", "Batch halted cleanly after completing current species.")
+                    break
+
+                # Brief breather between species
+                await asyncio.sleep(1.5)
+        except asyncio.CancelledError:
+            self.state = STATE_FORCE_STOPPED
+            raise
+        finally:
+            self._task = None
+
+    async def _process_single_species(self, species: dict[str, Any]) -> None:
+        """Execute strict Audio-First pipeline for a single bird/fowl species."""
+        name = species["common_name"]
+        slug = slugify(name)
+        job_id = f"{local_compact_date()}_{slug}_{uuid.uuid4().hex[:6]}"
+        job_dir = TEMP_DIR / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        self._current_job_dir = job_dir
+
+        # Reset inspector for this species
+        self._handle_inspector_update(
+            {
+                "species": species,
+                "latest_grid_url": None,
+                "evaluating_video_id": None,
+                "evaluating_title": None,
+                "candidates": [],
+                "weighted_clean_percent": 0.0,
+                "accumulated_seconds": 0.0,
+                "min_clean_percent": self.vision_judge.min_clean_percent,
+                "target_clean_duration_sec": self.vision_judge.target_clean_duration_sec,
+            }
+        )
+
+        # 1. Stage 1: Anti-bot YouTube Scout + Low-Res 9:16 Sampling + Vision Judge Accumulation
+        self._set_status(
+            state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
+            stage="SCOUT & VISION 9:16",
+            banner=f"[{species['category'].upper()}] Scouting & evaluating 9:16 footage for {name}...",
+        )
+        acc_result = await self.youtube_scout.scout_and_judge_species(
+            species=species,
+            job_id=job_id,
+            job_dir=job_dir,
+            vision_judge=self.vision_judge,
+            cancel_event=self._cancel_event,
+            on_inspector_update=self._handle_inspector_update,
+            on_cooldown_wait=self._handle_cooldown_wait,
+        )
+
+        if not acc_result.passed:
+            self.db.mark_species_skipped(species["id"], acc_result.summary_reason)
+            self.db.add_log(
+                "WARNING",
+                "VISION",
+                f"Skipped [{name}] (skipped_low_footage): {acc_result.summary_reason}",
+            )
+            return
+
+        # 2. Stage 2: Partial HD Download (ONLY approved clip timestamps, video-only)
+        self._set_status(
+            state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
+            stage="PARTIAL HD DOWNLOAD",
+            banner=f"Downloading {len(acc_result.usable_clips)} clean HD clip section(s) for {name}...",
+        )
+        downloaded_clips = await self.youtube_scout.download_approved_sections(
+            acc_result.usable_clips,
+            job_dir=job_dir,
+            cancel_event=self._cancel_event,
+        )
+        downloaded_total = sum(c.duration for c in downloaded_clips)
+        if not downloaded_clips or downloaded_total < 12.0:
+            reason = f"Partial HD download yielded insufficient footage ({downloaded_total:.1f}s)."
+            self.db.mark_species_skipped(species["id"], reason)
+            self.db.add_log("WARNING", "SCOUT", f"Skipped [{name}]: {reason}")
+            return
+
+        # 3. Audio-First Step A: 6-Segment Documentary Scriptwriter (Script Pool)
+        self._set_status(
+            state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
+            stage="SCRIPTWRITER",
+            banner=f"Crafting 6-segment BBC-style documentary script for {name}...",
+        )
+        script = await self.script_tts_engine.generate_script(
+            species,
+            cancel_event=self._cancel_event,
+            on_cooldown_wait=self._handle_cooldown_wait,
+        )
+
+        # 4. Audio-First Step B: 1-Call Gemini TTS -> Local Kokoro-82M / Edge-TTS Fallback -> -14 LUFS
+        self._set_status(
+            state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
+            stage="TTS NARRATION",
+            banner=f"Generating warm documentary narration (-14 LUFS) for {name}...",
+        )
+        narration = await self.script_tts_engine.synthesize_master_narration(
+            script=script,
+            job_dir=job_dir,
+            cancel_event=self._cancel_event,
+            on_cooldown_wait=self._handle_cooldown_wait,
+        )
+
+        # 5. Audio-First Step C: Local faster-whisper Word Alignment & Clean .ass Subtitles
+        self._set_status(
+            state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
+            stage="WHISPER ALIGNMENT",
+            banner=f"Aligning 6 audio segments & generating clean .ass subtitles for {name}...",
+        )
+        sub_result = await self.subtitle_engine.transcribe_and_align(
+            master_wav_path=narration.master_wav_path,
+            total_audio_duration=narration.duration_sec,
+            script_segments=script.segments,
+            output_ass_path=job_dir / "subtitles.ass",
+            cancel_event=self._cancel_event,
+        )
+
+        # 6. Audio-First Step D: 1440x2560 GPU Render synced to Whisper durations + Ducking + Cover
+        self._set_status(
+            state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
+            stage="RENDERING 1440P",
+            banner=f"Rendering 1440x2560 QHD Short ({narration.duration_sec:.1f}s) for {name} via {self.video_renderer.encoder.badge}...",
+        )
+        vision_models_str = ", ".join(acc_result.vision_models_used) or "vision-pool"
+        source_ids = [c.video_id for c in acc_result.accepted_candidates]
+
+        render_out = await self.video_renderer.render_final_short(
+            species=species,
+            script=script,
+            aligned_segments=sub_result.aligned_segments,
+            downloaded_clips=downloaded_clips,
+            master_wav_path=narration.master_wav_path,
+            ass_path=sub_result.ass_path,
+            audio_duration_sec=narration.duration_sec,
+            job_dir=job_dir,
+            clean_score_avg=acc_result.weighted_clean_percent,
+            candidates_used=len(acc_result.accepted_candidates),
+            source_video_ids=source_ids,
+            vision_model_used=vision_models_str,
+            tts_engine_used=narration.tts_engine_used,
+            cancel_event=self._cancel_event,
+        )
+
+        # 7. Persist completion and render_history to SQLite
+        self.db.record_render_history(
+            species_id=species["id"],
+            mp4_path=render_out.mp4_path,
+            metadata_path=render_out.metadata_path,
+            cover_path=render_out.cover_path,
+            duration_sec=render_out.duration_sec,
+            clean_score_avg=acc_result.weighted_clean_percent,
+            candidates_used=len(acc_result.accepted_candidates),
+            vision_model_used=vision_models_str,
+            script_model_used=script.script_model_used,
+            tts_engine_used=narration.tts_engine_used,
+            encoder_used=render_out.encoder_used,
+        )
+        self.db.mark_species_completed(species["id"], render_out.output_dir)
+        self.db.add_log(
+            "INFO",
+            "SYSTEM",
+            f"DELIVERED [{name}] -> {render_out.mp4_path.name} "
+            f"(Vision: {vision_models_str} | Script: {script.script_model_used} | TTS: {narration.tts_engine_used}).",
+        )

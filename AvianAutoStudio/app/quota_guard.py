@@ -1,0 +1,585 @@
+"""Smart Routing 3-Pool QuotaGuard (vision, script, tts) with shared model state & Global Auto-Stop."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional, TypeVar
+
+from app import CONFIG_PATH, local_today_str
+from app.db import DatabaseManager
+
+T = TypeVar("T")
+
+STATUS_ACTIVE = "ACTIVE"
+STATUS_COOLDOWN = "COOLDOWN"
+STATUS_EXHAUSTED = "EXHAUSTED"
+
+FALLBACK_AUTO_LOCAL = "auto_local"
+FALLBACK_STRICT_GEMINI = "strict_gemini"
+
+DAILY_QUOTA_PATTERNS = (
+    "per day",
+    "per_day",
+    "perday",
+    "daily quota",
+    "daily limit",
+    "requestsperday",
+    "generaterequestsperday",
+    "rpd",
+)
+
+MINUTE_QUOTA_PATTERNS = (
+    "per minute",
+    "per_minute",
+    "perminute",
+    "requestsperminute",
+    "rpm",
+)
+
+
+class GlobalAutoStopError(RuntimeError):
+    """Raised when a mandatory Gemini pool is 100% EXHAUSTED and batch must auto-stop."""
+
+
+class TTSLocalFallbackRequired(RuntimeError):
+    """Raised when Gemini TTS pool is exhausted while fallback_mode == 'auto_local'."""
+
+
+@dataclass
+class PoolModelConfig:
+    model_id: str
+    rpm_limit: int
+    min_interval_sec: float
+
+
+@dataclass
+class SharedModelState:
+    model_id: str
+    status: str = STATUS_ACTIVE
+    cooldown_until: float = 0.0
+    was_in_cooldown: bool = False
+    last_call_ts: float = 0.0
+    calls_today: int = 0
+    last_error: str = ""
+    exhausted_reason: str = ""
+
+
+class QuotaGuard:
+    """3-Pool Smart Router enforcing RPM pacing, 3-state tracking, and TTS-aware Global Auto-Stop."""
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        config_path: Path = CONFIG_PATH,
+        on_state_change: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> None:
+        self.db = db
+        self.config_path = Path(config_path)
+        self._on_state_change = on_state_change
+        self._lock = threading.RLock()
+        self._tracking_date: str = local_today_str()
+
+        self.settings: dict[str, Any] = {}
+        self.pools: dict[str, list[PoolModelConfig]] = {}
+        self.model_states: dict[str, SharedModelState] = {}
+        self.local_tts_fallback_active: bool = False
+        self.auto_stop_reason: Optional[str] = None
+
+        self.reload_settings()
+
+    def set_state_listener(
+        self, listener: Optional[Callable[[dict[str, Any]], None]]
+    ) -> None:
+        self._on_state_change = listener
+
+    def reload_settings(self) -> None:
+        """Load pools, pacing, cooldown, and TTS fallback configuration from config/settings.json."""
+        if not self.config_path.exists():
+            raise FileNotFoundError(f"Missing settings file: {self.config_path}")
+
+        with self.config_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+
+        with self._lock:
+            self.settings = data
+            raw_pools = data.get("model_pools", {})
+            parsed_pools: dict[str, list[PoolModelConfig]] = {}
+
+            for pool_name in ("vision", "script", "tts"):
+                entries: list[PoolModelConfig] = []
+                for item in raw_pools.get(pool_name, []):
+                    model_id = str(item["id"]).strip()
+                    rpm_limit = int(item.get("rpm_limit", 5))
+                    min_interval = float(item.get("min_interval_sec", 60.0 / max(rpm_limit, 1)))
+                    entries.append(
+                        PoolModelConfig(
+                            model_id=model_id,
+                            rpm_limit=rpm_limit,
+                            min_interval_sec=min_interval,
+                        )
+                    )
+                    if model_id not in self.model_states:
+                        self.model_states[model_id] = SharedModelState(model_id=model_id)
+                parsed_pools[pool_name] = entries
+
+            self.pools = parsed_pools
+
+            # Normalize tts_config fallback_mode (honor .env override unless user toggled via dashboard)
+            tts_cfg = self.settings.setdefault("tts_config", {})
+            env_mode = os.getenv("TTS_FALLBACK_MODE", "").strip().lower()
+            if (
+                not tts_cfg.get("user_locked")
+                and env_mode in (FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI)
+            ):
+                tts_cfg["fallback_mode"] = env_mode
+            elif tts_cfg.get("fallback_mode") not in (FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI):
+                tts_cfg["fallback_mode"] = FALLBACK_AUTO_LOCAL
+
+    @property
+    def cooldown_seconds(self) -> float:
+        return float(self.settings.get("cooldown_seconds", 65))
+
+    @property
+    def tts_fallback_mode(self) -> str:
+        mode = str(
+            self.settings.get("tts_config", {}).get("fallback_mode", FALLBACK_AUTO_LOCAL)
+        ).strip().lower()
+        return mode if mode in (FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI) else FALLBACK_AUTO_LOCAL
+
+    @property
+    def tts_config(self) -> dict[str, Any]:
+        return dict(self.settings.get("tts_config", {}))
+
+    def set_tts_fallback_mode(self, mode: str) -> str:
+        """Toggle between 'auto_local' and 'strict_gemini' and persist to config/settings.json."""
+        normalized = mode.strip().lower()
+        if normalized not in (FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI):
+            raise ValueError(f"Unsupported TTS fallback mode: {mode}")
+
+        with self._lock:
+            tts_cfg = self.settings.setdefault("tts_config", {})
+            tts_cfg["fallback_mode"] = normalized
+            tts_cfg["user_locked"] = True
+            if normalized == FALLBACK_STRICT_GEMINI:
+                self.local_tts_fallback_active = False
+            self._persist_settings_locked()
+            self._refresh_auto_stop_locked()
+
+        self.db.add_log("INFO", "QUOTA", f"TTS fallback mode switched to '{normalized}'.")
+        self._notify()
+        return normalized
+
+    def _persist_settings_locked(self) -> None:
+        tmp_path = self.config_path.with_suffix(".json.tmp")
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            json.dump(self.settings, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, self.config_path)
+
+    def reset_daily_quotas(self, reason: str = "Manual reset") -> None:
+        """Reset all model states back to ACTIVE and clear daily call counters."""
+        with self._lock:
+            self._tracking_date = local_today_str()
+            for state in self.model_states.values():
+                state.status = STATUS_ACTIVE
+                state.cooldown_until = 0.0
+                state.was_in_cooldown = False
+                state.calls_today = 0
+                state.last_error = ""
+                state.exhausted_reason = ""
+            self.local_tts_fallback_active = False
+            self.auto_stop_reason = None
+        self.db.add_log("INFO", "QUOTA", f"Quota states reset ({reason}).")
+        self._notify()
+
+    def _check_day_rollover_locked(self) -> None:
+        today = local_today_str()
+        if today != self._tracking_date:
+            self._tracking_date = today
+            for state in self.model_states.values():
+                state.status = STATUS_ACTIVE
+                state.cooldown_until = 0.0
+                state.was_in_cooldown = False
+                state.calls_today = 0
+                state.last_error = ""
+                state.exhausted_reason = ""
+            self.local_tts_fallback_active = False
+            self.auto_stop_reason = None
+            self.db.add_log("INFO", "QUOTA", f"New calendar day ({today}): daily RPD counters reset.")
+
+    def _refresh_cooldowns_locked(self, now: Optional[float] = None) -> None:
+        now_ts = time.monotonic() if now is None else now
+        for state in self.model_states.values():
+            if state.status == STATUS_COOLDOWN and now_ts >= state.cooldown_until:
+                state.status = STATUS_ACTIVE
+                state.cooldown_until = 0.0
+                # Preserve was_in_cooldown=True so immediate 429 on retry escalates to EXHAUSTED
+
+    def _is_pool_exhausted_locked(self, pool_name: str) -> bool:
+        entries = self.pools.get(pool_name, [])
+        if not entries:
+            return True
+        return all(
+            self.model_states[e.model_id].status == STATUS_EXHAUSTED for e in entries
+        )
+
+    def _refresh_auto_stop_locked(self) -> Optional[str]:
+        if self._is_pool_exhausted_locked("vision"):
+            self.auto_stop_reason = "AUTO-STOPPED: VISION POOL QUOTA EXHAUSTED"
+        elif self._is_pool_exhausted_locked("script"):
+            self.auto_stop_reason = "AUTO-STOPPED: SCRIPT POOL QUOTA EXHAUSTED"
+        elif (
+            self.tts_fallback_mode == FALLBACK_STRICT_GEMINI
+            and self._is_pool_exhausted_locked("tts")
+        ):
+            self.auto_stop_reason = "AUTO-STOPPED: GEMINI TTS QUOTA EXHAUSTED"
+        else:
+            self.auto_stop_reason = None
+
+        if (
+            self.tts_fallback_mode == FALLBACK_AUTO_LOCAL
+            and self._is_pool_exhausted_locked("tts")
+        ):
+            self.local_tts_fallback_active = True
+
+        return self.auto_stop_reason
+
+    def check_global_auto_stop(self) -> Optional[str]:
+        """Return Global Auto-Stop reason if a mandatory pool is 100% EXHAUSTED."""
+        with self._lock:
+            self._check_day_rollover_locked()
+            self._refresh_cooldowns_locked()
+            return self._refresh_auto_stop_locked()
+
+    def is_tts_pool_exhausted(self) -> bool:
+        with self._lock:
+            self._check_day_rollover_locked()
+            self._refresh_cooldowns_locked()
+            return self._is_pool_exhausted_locked("tts")
+
+    def mark_local_tts_fallback_active(self, active: bool = True) -> None:
+        with self._lock:
+            self.local_tts_fallback_active = active
+        self._notify()
+
+    def _select_candidate_locked(
+        self, pool_name: str
+    ) -> tuple[Optional[PoolModelConfig], float]:
+        """Return (active_model_config, shortest_cooldown_wait_sec)."""
+        now_ts = time.monotonic()
+        self._check_day_rollover_locked()
+        self._refresh_cooldowns_locked(now_ts)
+
+        entries = self.pools.get(pool_name, [])
+        for entry in entries:
+            state = self.model_states[entry.model_id]
+            if state.status == STATUS_ACTIVE:
+                return entry, 0.0
+
+        cooldown_waits = [
+            max(0.5, self.model_states[e.model_id].cooldown_until - now_ts)
+            for e in entries
+            if self.model_states[e.model_id].status == STATUS_COOLDOWN
+        ]
+        if cooldown_waits:
+            return None, min(cooldown_waits)
+        return None, -1.0
+
+    def _classify_exception(self, exc: Exception) -> dict[str, Any]:
+        """Classify Gemini API error into status code, daily exhaustion, cooldown, or fatal."""
+        code = getattr(exc, "code", None)
+        if code is None:
+            code = getattr(exc, "status_code", None)
+        msg = str(exc)
+        msg_lower = msg.lower()
+
+        if code is None:
+            m = re.search(r"\b(400|401|403|404|429|500|502|503|504)\b", msg)
+            if m:
+                code = int(m.group(1))
+
+        is_auth = code in (401, 403) or "api_key_invalid" in msg_lower or "invalid api key" in msg_lower
+        is_not_found = code == 404 or "not_found" in msg_lower or "is not found for api version" in msg_lower
+        is_429 = code == 429 or "resource_exhausted" in msg_lower or "too many requests" in msg_lower
+        is_503 = code in (500, 502, 503, 504) or "unavailable" in msg_lower or "overloaded" in msg_lower
+        mentions_minute = any(pat in msg_lower for pat in MINUTE_QUOTA_PATTERNS)
+        mentions_daily = any(pat in msg_lower for pat in DAILY_QUOTA_PATTERNS)
+        is_daily = is_429 and mentions_daily and not mentions_minute
+
+        return {
+            "code": code,
+            "message": msg[:300],
+            "is_auth": is_auth,
+            "is_not_found": is_not_found,
+            "is_429": is_429,
+            "is_503": is_503,
+            "is_daily": is_daily,
+        }
+
+    def record_success(self, model_id: str) -> None:
+        with self._lock:
+            state = self.model_states[model_id]
+            state.status = STATUS_ACTIVE
+            state.was_in_cooldown = False
+            state.cooldown_until = 0.0
+            state.calls_today += 1
+            state.last_error = ""
+            if any(e.model_id == model_id for e in self.pools.get("tts", [])):
+                self.local_tts_fallback_active = False
+        self._notify()
+
+    def record_failure(self, pool_name: str, model_id: str, exc: Exception) -> str:
+        """Apply 3-status state transition rules and return resulting status."""
+        info = self._classify_exception(exc)
+        with self._lock:
+            self._refresh_cooldowns_locked()
+            state = self.model_states[model_id]
+            state.last_error = info["message"]
+
+            if info["is_not_found"]:
+                state.status = STATUS_EXHAUSTED
+                state.exhausted_reason = f"Model unavailable (404): {info['message'][:120]}"
+                self.db.add_log(
+                    "WARNING",
+                    "QUOTA",
+                    f"[{pool_name.upper()}] {model_id} returned 404/unavailable -> marked EXHAUSTED, routing to next model.",
+                )
+            elif info["is_daily"]:
+                state.status = STATUS_EXHAUSTED
+                state.cooldown_until = 0.0
+                state.exhausted_reason = "Daily quota (RPD) reached"
+                self.db.add_log(
+                    "ERROR",
+                    "QUOTA",
+                    f"[{pool_name.upper()}] {model_id} hit DAILY quota -> EXHAUSTED.",
+                )
+            elif info["is_429"]:
+                if state.status == STATUS_COOLDOWN:
+                    # Another concurrent in-flight request already put this model into COOLDOWN
+                    pass
+                elif state.was_in_cooldown:
+                    state.status = STATUS_EXHAUSTED
+                    state.cooldown_until = 0.0
+                    state.exhausted_reason = "Repeated 429 immediately after cooldown"
+                    self.db.add_log(
+                        "ERROR",
+                        "QUOTA",
+                        f"[{pool_name.upper()}] {model_id} received 429 immediately after cooldown -> EXHAUSTED.",
+                    )
+                else:
+                    state.status = STATUS_COOLDOWN
+                    state.was_in_cooldown = True
+                    state.cooldown_until = time.monotonic() + self.cooldown_seconds
+                    self.db.add_log(
+                        "WARNING",
+                        "QUOTA",
+                        f"[{pool_name.upper()}] {model_id} hit 429 RPM limit -> COOLDOWN {int(self.cooldown_seconds)}s.",
+                    )
+            elif info["is_503"]:
+                if state.status != STATUS_COOLDOWN:
+                    state.status = STATUS_COOLDOWN
+                    # Do NOT set was_in_cooldown=True on 503 overload so a future first RPM 429 isn't falsely exhausted
+                    state.cooldown_until = time.monotonic() + self.cooldown_seconds
+                    self.db.add_log(
+                        "WARNING",
+                        "QUOTA",
+                        f"[{pool_name.upper()}] {model_id} returned 503/overload -> COOLDOWN {int(self.cooldown_seconds)}s.",
+                    )
+
+            self._refresh_auto_stop_locked()
+            resulting_status = state.status
+
+        self._notify()
+        return resulting_status
+
+    async def execute_with_routing(
+        self,
+        pool_name: str,
+        call_fn: Callable[[str], T],
+        *,
+        cancel_event: Optional[asyncio.Event] = None,
+        on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+    ) -> tuple[T, str]:
+        """Execute a Gemini call using Smart Routing, proactive RPM pacing, and cooldown failover."""
+        if pool_name not in self.pools:
+            raise ValueError(f"Unknown model pool: {pool_name}")
+
+        non_quota_retries: dict[str, int] = {}
+
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Cancelled while routing Gemini request")
+
+            with self._lock:
+                entry, wait_sec = self._select_candidate_locked(pool_name)
+
+            if entry is None:
+                if wait_sec < 0:
+                    # 100% of models in this pool are EXHAUSTED
+                    if pool_name == "tts" and self.tts_fallback_mode == FALLBACK_AUTO_LOCAL:
+                        self.mark_local_tts_fallback_active(True)
+                        self.db.add_log(
+                            "WARNING",
+                            "QUOTA",
+                            "Gemini TTS pool EXHAUSTED -> LOCAL TTS FALLBACK ACTIVE (Kokoro-82M / Edge-TTS).",
+                        )
+                        raise TTSLocalFallbackRequired(
+                            "Gemini TTS pool exhausted; auto_local fallback enabled."
+                        )
+                    reason = (
+                        f"AUTO-STOPPED: GEMINI TTS QUOTA EXHAUSTED"
+                        if pool_name == "tts"
+                        else f"AUTO-STOPPED: {pool_name.upper()} POOL QUOTA EXHAUSTED"
+                    )
+                    with self._lock:
+                        self.auto_stop_reason = reason
+                    self.db.add_log("ERROR", "QUOTA", reason)
+                    self._notify()
+                    raise GlobalAutoStopError(reason)
+
+                # All non-exhausted models in pool are currently in COOLDOWN; wait cleanly with live ticks
+                self.db.add_log(
+                    "WARNING",
+                    "QUOTA",
+                    f"[{pool_name.upper()}] All available models in COOLDOWN; waiting {int(wait_sec) + 1}s...",
+                )
+                remaining = wait_sec
+                while remaining > 0:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError("Cancelled during cooldown wait")
+                    if on_cooldown_wait is not None:
+                        on_cooldown_wait(remaining, pool_name)
+                    self._notify()
+                    step = min(1.0, remaining)
+                    await asyncio.sleep(step)
+                    remaining -= step
+                if on_cooldown_wait is not None:
+                    on_cooldown_wait(0.0, pool_name)
+                continue
+
+            # Atomically reserve next RPM pacing slot under lock so concurrent callers never collide
+            pacing_wait = 0.0
+            with self._lock:
+                now_ts = time.monotonic()
+                state = self.model_states[entry.model_id]
+                if state.last_call_ts > 0:
+                    earliest_slot = state.last_call_ts + entry.min_interval_sec
+                    if earliest_slot > now_ts:
+                        pacing_wait = earliest_slot - now_ts
+                        state.last_call_ts = earliest_slot
+                    else:
+                        state.last_call_ts = now_ts
+                else:
+                    state.last_call_ts = now_ts
+
+            if pacing_wait > 0:
+                await self._interruptible_sleep(pacing_wait, cancel_event)
+
+            try:
+                result = await asyncio.to_thread(call_fn, entry.model_id)
+                self.record_success(entry.model_id)
+                return result, entry.model_id
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                info = self._classify_exception(exc)
+                if info["is_auth"]:
+                    self.db.add_log(
+                        "ERROR",
+                        "QUOTA",
+                        f"Gemini API authentication failed ({info['code']}): verify GEMINI_API_KEY in .env.",
+                    )
+                    raise RuntimeError(
+                        f"Gemini API key invalid or unauthorized: {info['message']}"
+                    ) from exc
+
+                if info["is_429"] or info["is_503"] or info["is_not_found"]:
+                    self.record_failure(pool_name, entry.model_id, exc)
+                    continue
+
+                # Transient non-quota error (e.g., network hiccup / malformed JSON retry)
+                retries = non_quota_retries.get(entry.model_id, 0) + 1
+                non_quota_retries[entry.model_id] = retries
+                self.db.add_log(
+                    "WARNING",
+                    "QUOTA",
+                    f"[{pool_name.upper()}] {entry.model_id} transient error (attempt {retries}/2): {info['message'][:160]}",
+                )
+                if retries < 2:
+                    await self._interruptible_sleep(2.5, cancel_event)
+                    continue
+
+                # For TTS in auto_local mode, fall back cleanly to local TTS rather than crashing batch
+                if pool_name == "tts" and self.tts_fallback_mode == FALLBACK_AUTO_LOCAL:
+                    self.mark_local_tts_fallback_active(True)
+                    raise TTSLocalFallbackRequired(
+                        f"Gemini TTS failed after retries ({info['message'][:120]}); using local TTS."
+                    ) from exc
+                raise
+
+    async def _interruptible_sleep(
+        self, seconds: float, cancel_event: Optional[asyncio.Event]
+    ) -> None:
+        remaining = seconds
+        while remaining > 0:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Interrupted during RPM pacing sleep")
+            step = min(0.5, remaining)
+            await asyncio.sleep(step)
+            remaining -= step
+
+    def get_snapshot(self) -> dict[str, Any]:
+        """Return live 3-pool Quota Matrix payload for REST & WebSocket consumers."""
+        with self._lock:
+            now_ts = time.monotonic()
+            self._check_day_rollover_locked()
+            self._refresh_cooldowns_locked(now_ts)
+            self._refresh_auto_stop_locked()
+
+            pools_payload: dict[str, list[dict[str, Any]]] = {}
+            for pool_name, entries in self.pools.items():
+                items: list[dict[str, Any]] = []
+                for entry in entries:
+                    st = self.model_states[entry.model_id]
+                    cd_left = (
+                        max(0, int(round(st.cooldown_until - now_ts)))
+                        if st.status == STATUS_COOLDOWN
+                        else 0
+                    )
+                    items.append(
+                        {
+                            "id": entry.model_id,
+                            "status": st.status,
+                            "cooldown_remaining_sec": cd_left,
+                            "calls_today": st.calls_today,
+                            "rpm_limit": entry.rpm_limit,
+                            "min_interval_sec": entry.min_interval_sec,
+                            "exhausted_reason": st.exhausted_reason,
+                            "last_error": st.last_error,
+                        }
+                    )
+                pools_payload[pool_name] = items
+
+            return {
+                "date": self._tracking_date,
+                "pools": pools_payload,
+                "tts_fallback_mode": self.tts_fallback_mode,
+                "local_tts_fallback_active": self.local_tts_fallback_active,
+                "local_tts_priority": self.tts_config.get("local_priority", ["kokoro", "edge_tts"]),
+                "auto_stop_reason": self.auto_stop_reason,
+                "cooldown_seconds": self.cooldown_seconds,
+            }
+
+    def _notify(self) -> None:
+        if self._on_state_change is not None:
+            try:
+                self._on_state_change(self.get_snapshot())
+            except Exception:
+                pass

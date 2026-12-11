@@ -1,0 +1,44 @@
+# =============================================================================
+# Security — NEVER commit API keys, secrets, or browser session cookies
+# =============================================================================
+.env
+.env.*
+!.env.example
+*cookies*.txt
+
+# =============================================================================
+# Python Virtual Environments & Caches
+# =============================================================================
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# =============================================================================
+# Runtime Database, Temp Workspace, Rendered Outputs, & Large Model Weights
+# =============================================================================
+AvianAutoStudio/data/studio.db
+AvianAutoStudio/data/studio.db-wal
+AvianAutoStudio/data/studio.db-shm
+AvianAutoStudio/assets/models/*
+!AvianAutoStudio/assets/models/.gitkeep
+AvianAutoStudio/assets/ambience/auto_forest_pink_ambience.wav
+AvianAutoStudio/output/*
+!AvianAutoStudio/output/.gitkeep
+AvianAutoStudio/temp/*
+!AvianAutoStudio/temp/.gitkeep
+
+# Media & OS artifacts
+*.mp4
+*.mkv
+*.webm
+*.wav
+*.mp3
+*.part
+Thumbs.db
+.DS_Store
+push_to_github.bat
