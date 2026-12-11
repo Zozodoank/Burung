@@ -32,7 +32,9 @@ from app.subtitle_engine import (
     group_words_into_phrases,
 )
 from app.video_renderer import (
+    build_titled_thumbnail,
     ensure_nature_ambience_file,
+    format_caption_text,
     plan_visual_shots,
     split_segment_into_shot_durations,
 )
@@ -362,6 +364,28 @@ def test_whisper_aligner_ass_generator_and_audio_first_shot_planner(tmp_path: Pa
     amb_file = ensure_nature_ambience_file(amb_dir)
     assert amb_file.exists() and amb_file.stat().st_size > 100_000
 
+    # Verify documentary titled thumbnail generator & ready-to-copy caption formatter
+    sample_cover = tmp_path / "cover.jpg"
+    Image.new("RGB", (1440, 2560), color=(24, 62, 52)).save(sample_cover, format="JPEG")
+    titled_out = build_titled_thumbnail(
+        sample_cover,
+        tmp_path / "thumbnail_titled.jpg",
+        title="Gentle Giants of the Pantanal: The Hyacinth Macaw",
+        scientific_name="Anodorhynchus hyacinthinus",
+        category="parrot",
+    )
+    assert titled_out.exists()
+    with Image.open(titled_out) as thumb_img:
+        assert thumb_img.size == (1440, 2560)
+
+    cap_block, cap_txt = format_caption_text(
+        title="Gentle Giants of the Pantanal",
+        description="Meet the world's largest flying parrot in the wetlands of Brazil.",
+        hashtags=["#HyacinthMacaw", "#WildlifeDocumentary", "#BirdLife"],
+    )
+    assert "#HyacinthMacaw" in cap_block
+    assert "TITLE:" in cap_txt and "CAPTION & HASHTAGS:" in cap_txt
+
 
 def test_fastapi_server_boot_endpoints_and_websocket() -> None:
     from fastapi.testclient import TestClient
@@ -379,6 +403,7 @@ def test_fastapi_server_boot_endpoints_and_websocket() -> None:
         assert r_status.status_code == 200
         payload = r_status.json()
         assert payload["kpis"]["total_species"] >= 150
+        assert isinstance(payload.get("network_urls"), list)
         assert set(payload["quota"]["pools"].keys()) == {"vision", "script", "tts"}
         assert payload["worker"]["encoder"]["badge"] in {"NVENC", "AMF", "QSV", "CPU"}
 

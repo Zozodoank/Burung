@@ -144,6 +144,15 @@
             <span id="encoderBadge" class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-[#00F5D4]/12 border border-[#00F5D4]/45 text-[#00F5D4] font-semibold">
               HW ENCODER: DETECTING...
             </span>
+            <button
+              id="lanUrlBadge"
+              type="button"
+              onclick="copyLanUrl()"
+              class="hidden items-center gap-1.5 px-2.5 py-0.5 rounded bg-[#39FF14]/12 border border-[#39FF14]/45 text-[#39FF14] font-semibold hover:bg-[#39FF14]/22 cursor-pointer"
+              title="Open this URL from your Android phone browser on the same Wi-Fi/Hotspot (click to copy)"
+            >
+              📱 ANDROID LAN
+            </button>
             <span id="localTtsBannerBadge" class="hidden items-center gap-1.5 px-2.5 py-0.5 rounded bg-[#FFB800]/18 border border-[#FFB800] text-[#FFB800] font-bold glow-amber">
               ● LOCAL TTS FALLBACK ACTIVE
             </span>
@@ -417,22 +426,22 @@
     <!-- 5. RECENT OUTPUTS & LIVE NEON TERMINAL CONSOLE -->
     <section class="grid grid-cols-1 xl:grid-cols-12 gap-4">
       <!-- Recent Outputs -->
-      <div class="xl:col-span-6 neon-card rounded-xl p-4 flex flex-col max-h-[470px]">
+      <div class="xl:col-span-6 neon-card rounded-xl p-4 flex flex-col max-h-[600px]">
         <div class="flex items-center justify-between border-b border-[#00F5D4]/15 pb-2.5 mb-3">
           <h2 class="font-mono text-xs font-bold uppercase tracking-widest text-[#00F5D4]">
-            // RECENT 1440P OUTPUTS
+            // RECENT 1440P OUTPUTS (ANDROID DOWNLOAD &amp; COPY READY)
           </h2>
           <span id="outputsCountBadge" class="font-mono text-[11px] text-[#8B9BB4]">0 renders</span>
         </div>
-        <div id="recentOutputsList" class="space-y-2.5 overflow-y-auto terminal-scroll pr-1 flex-1">
+        <div id="recentOutputsList" class="space-y-3 overflow-y-auto terminal-scroll pr-1 flex-1">
           <div class="text-center text-xs font-mono text-[#8B9BB4]/75 py-10">
-            Completed 1440×2560 Shorts will appear here with engine tags and direct folder links.
+            Completed 1440×2560 Shorts will appear here with 1-tap Download (MP4/Thumbnail/Cover) and Copy Caption buttons.
           </div>
         </div>
       </div>
 
       <!-- Live Neon Terminal Console -->
-      <div class="xl:col-span-6 neon-card rounded-xl p-4 flex flex-col max-h-[470px]">
+      <div class="xl:col-span-6 neon-card rounded-xl p-4 flex flex-col max-h-[600px]">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#00F5D4]/15 pb-2.5 mb-3">
           <h2 class="font-mono text-xs font-bold uppercase tracking-widest text-[#00F5D4]">
             // LIVE NEON TERMINAL CONSOLE
@@ -472,12 +481,34 @@
 
   </div>
 
+  <!-- Floating Neon Toast (Android & Desktop Clipboard Feedback) -->
+  <div
+    id="neonToast"
+    class="hidden fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-[#0D121F] border border-[#39FF14] text-[#39FF14] font-mono text-xs sm:text-sm font-bold glow-lime shadow-2xl"
+  >
+    ✓ COPIED TO CLIPBOARD
+  </div>
+
+  <!-- Fallback Copy Modal (only shown if a mobile browser blocks programmatic clipboard) -->
+  <div id="manualCopyModal" class="hidden fixed inset-0 z-50 bg-black/80 items-center justify-center p-4">
+    <div class="neon-card rounded-xl max-w-lg w-full p-4 space-y-3">
+      <div class="flex items-center justify-between">
+        <span id="manualCopyTitle" class="font-mono text-xs font-bold text-[#00F5D4]">COPY TEXT</span>
+        <button type="button" onclick="closeManualCopyModal()" class="font-mono text-xs text-[#FF2A85] px-2 py-0.5 border border-[#FF2A85]/50 rounded">CLOSE</button>
+      </div>
+      <textarea id="manualCopyArea" rows="6" readonly class="w-full bg-[#06080D] border border-[#00F5D4]/30 rounded-lg p-2.5 font-mono text-xs text-[#F1F5F9]"></textarea>
+    </div>
+  </div>
+
   <script>
     const state = {
       ws: null,
       reconnectTimer: null,
       ttsFallbackMode: 'auto_local',
       lastGridUrl: null,
+      primaryLanUrl: null,
+      outputsMap: {},
+      toastTimer: null,
       logs: [],
       maxLogs: 250,
     };
@@ -583,6 +614,13 @@
       } else {
         apiAlert.classList.add('hidden');
         apiAlert.classList.remove('flex');
+      }
+      const lanBadge = document.getElementById('lanUrlBadge');
+      if (Array.isArray(snap.network_urls) && snap.network_urls.length > 0) {
+        state.primaryLanUrl = snap.network_urls[0];
+        lanBadge.textContent = `📱 ANDROID: ${state.primaryLanUrl}`;
+        lanBadge.classList.remove('hidden');
+        lanBadge.classList.add('inline-flex');
       }
       if (snap.worker) renderWorkerState(snap.worker);
       if (snap.kpis) renderKpis(snap.kpis);
@@ -864,48 +902,195 @@
       }).join('');
     }
 
+    function showToast(message) {
+      const toast = document.getElementById('neonToast');
+      toast.textContent = message;
+      toast.classList.remove('hidden');
+      if (state.toastTimer) clearTimeout(state.toastTimer);
+      state.toastTimer = setTimeout(() => toast.classList.add('hidden'), 2400);
+    }
+
+    function closeManualCopyModal() {
+      const modal = document.getElementById('manualCopyModal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    async function copyToClipboard(text, label) {
+      const value = String(text || '').trim();
+      if (!value) {
+        showToast(`⚠ No ${label} available`);
+        return;
+      }
+      // 1. Modern Clipboard API (works on localhost & HTTPS)
+      if (navigator.clipboard && window.isSecureContext) {
+        try {
+          await navigator.clipboard.writeText(value);
+          showToast(`✓ COPIED ${label}`);
+          return;
+        } catch (_err) {}
+      }
+      // 2. Android Chrome HTTP-LAN fallback via hidden selectable textarea
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = value;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, value.length);
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) {
+          showToast(`✓ COPIED ${label}`);
+          return;
+        }
+      } catch (_err) {}
+      // 3. Guaranteed manual copy modal fallback
+      document.getElementById('manualCopyTitle').textContent = `SELECT & COPY ${label}`;
+      const area = document.getElementById('manualCopyArea');
+      area.value = value;
+      const modal = document.getElementById('manualCopyModal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+      area.focus();
+      area.select();
+    }
+
+    function copyLanUrl() {
+      if (state.primaryLanUrl) {
+        copyToClipboard(state.primaryLanUrl, 'ANDROID URL');
+      }
+    }
+
+    async function copyOutputPart(renderId, part) {
+      let item = state.outputsMap[renderId];
+      // Fetch fresh caption JSON from server if description is missing in cached card
+      if (!item || !item.description) {
+        try {
+          const res = await fetch(`/api/outputs/${renderId}/caption`);
+          if (res.ok) {
+            const cap = await res.json();
+            item = { ...(item || {}), ...cap };
+            state.outputsMap[renderId] = item;
+          }
+        } catch (_err) {}
+      }
+      if (!item) return;
+
+      const title = item.title || item.common_name || '';
+      const desc = item.description || '';
+      const tags = Array.isArray(item.hashtags) ? item.hashtags.join(' ') : (item.hashtags_line || '');
+      const captionAndTags = (desc && tags && !desc.includes(tags.split(' ')[0]))
+        ? `${desc}\n\n${tags}`
+        : (desc || tags);
+
+      if (part === 'title') {
+        await copyToClipboard(title, 'TITLE');
+      } else if (part === 'caption') {
+        await copyToClipboard(captionAndTags, 'CAPTION + HASHTAGS');
+      } else {
+        await copyToClipboard(`${title}\n\n${captionAndTags}`.trim(), 'TITLE + CAPTION');
+      }
+    }
+
     function renderOutputs(outputs) {
       const container = document.getElementById('recentOutputsList');
       document.getElementById('outputsCountBadge').textContent = `${outputs.length} render(s)`;
+      state.outputsMap = {};
 
       if (!outputs.length) {
         container.innerHTML = `
           <div class="text-center text-xs font-mono text-[#8B9BB4]/75 py-10">
-            Completed 1440×2560 Shorts will appear here with engine tags and direct folder links.
+            Completed 1440×2560 Shorts will appear here with 1-tap Download (MP4/Thumbnail/Cover) and Copy Caption buttons.
           </div>`;
         return;
       }
 
       container.innerHTML = outputs.map(o => {
+        state.outputsMap[o.id] = o;
         const ttsColor = String(o.tts_engine_used || '').includes('gemini') ? '#00F5D4' : '#FFB800';
-        const thumb = o.cover_web_url
-          ? `<img src="${escapeHtml(o.cover_web_url)}" alt="Cover" class="w-12 h-20 object-cover rounded border border-[#00F5D4]/30 shrink-0" />`
-          : `<div class="w-12 h-20 rounded bg-[#06080D] border border-white/10 flex items-center justify-center font-mono text-[10px] text-[#8B9BB4] shrink-0">9:16</div>`;
+        const previewImg = o.thumbnail_titled_web_url || o.cover_web_url;
+        const thumb = previewImg
+          ? `<a href="${escapeHtml(previewImg)}" target="_blank" class="shrink-0" title="Tap to view full-res thumbnail"><img src="${escapeHtml(previewImg)}" alt="Thumbnail" class="w-16 h-28 object-cover rounded-lg border border-[#00F5D4]/35" /></a>`
+          : `<div class="w-16 h-28 rounded-lg bg-[#06080D] border border-white/10 flex items-center justify-center font-mono text-[10px] text-[#8B9BB4] shrink-0">9:16</div>`;
+
+        const displayTitle = o.title || o.common_name || 'Wild Bird Short';
+        const captionPreview = o.description
+          ? `<details class="mt-1.5 rounded bg-[#0D121F] border border-white/10 px-2.5 py-1.5 text-[11px] text-[#CBD5E1]">
+               <summary class="cursor-pointer font-mono text-[10px] text-[#00F5D4] select-none">PREVIEW CAPTION &amp; HASHTAGS</summary>
+               <p class="mt-1.5 whitespace-pre-line leading-relaxed text-[#E2E8F0]">${escapeHtml(o.description)}</p>
+             </details>`
+          : '';
 
         return `
-          <div class="rounded-lg bg-[#06080D] border border-[#00F5D4]/20 p-3 flex items-center gap-3">
-            ${thumb}
-            <div class="min-w-0 flex-1 space-y-1">
-              <div class="flex items-center justify-between gap-2">
-                <div class="font-semibold text-sm text-[#F1F5F9] truncate">${escapeHtml(o.common_name || 'Wild Bird Short')}</div>
-                <span class="font-mono text-xs font-bold text-[#39FF14] shrink-0">${Number(o.duration_sec).toFixed(1)}s · ${Number(o.clean_score_avg).toFixed(0)}%</span>
+          <div class="rounded-xl bg-[#06080D] border border-[#00F5D4]/22 p-3 space-y-2.5">
+            <div class="flex items-start gap-3">
+              ${thumb}
+              <div class="min-w-0 flex-1 space-y-1">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="font-semibold text-sm text-[#F1F5F9] leading-snug">${escapeHtml(displayTitle)}</div>
+                  <span class="font-mono text-xs font-bold text-[#39FF14] shrink-0">${Number(o.duration_sec).toFixed(1)}s · ${Number(o.clean_score_avg).toFixed(0)}%</span>
+                </div>
+                <div class="text-[11px] text-[#8B9BB4]">${escapeHtml(o.common_name || '')} <span class="italic">(${escapeHtml(o.scientific_name || '')})</span></div>
+                <div class="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                  <span class="px-1.5 py-0.5 rounded bg-[#00F5D4]/12 text-[#00F5D4] border border-[#00F5D4]/30">Vision: ${escapeHtml(o.vision_model_used || '-')}</span>
+                  <span class="px-1.5 py-0.5 rounded bg-[#A78BFA]/15 text-[#A78BFA] border border-[#A78BFA]/35">Script: ${escapeHtml(o.script_model_used || '-')}</span>
+                  <span class="px-1.5 py-0.5 rounded border" style="color:${ttsColor};border-color:${ttsColor};background:${ttsColor}18">TTS: ${escapeHtml(o.tts_engine_used || '-')}</span>
+                  <span class="px-1.5 py-0.5 rounded bg-white/5 text-[#8B9BB4] border border-white/10">${escapeHtml(o.encoder_used || 'h264')}</span>
+                </div>
+                ${captionPreview}
               </div>
-              <div class="flex flex-wrap gap-1.5 font-mono text-[10px]">
-                <span class="px-1.5 py-0.5 rounded bg-[#00F5D4]/12 text-[#00F5D4] border border-[#00F5D4]/30">Vision: ${escapeHtml(o.vision_model_used || '-')}</span>
-                <span class="px-1.5 py-0.5 rounded bg-[#A78BFA]/15 text-[#A78BFA] border border-[#A78BFA]/35">Script: ${escapeHtml(o.script_model_used || '-')}</span>
-                <span class="px-1.5 py-0.5 rounded border" style="color:${ttsColor};border-color:${ttsColor};background:${ttsColor}18">TTS: ${escapeHtml(o.tts_engine_used || '-')}</span>
-                <span class="px-1.5 py-0.5 rounded bg-white/5 text-[#8B9BB4] border border-white/10">${escapeHtml(o.encoder_used || 'h264')}</span>
-              </div>
-              <div class="flex items-center justify-between pt-0.5">
-                <span class="font-mono text-[10px] text-[#8B9BB4]">${escapeHtml(o.created_at || '')} · ${o.candidates_used || 1} src(s)</span>
-                <button
-                  type="button"
-                  onclick="openOutputFolder(${o.id})"
-                  class="btn-neon font-mono text-[11px] font-semibold px-2.5 py-1 rounded bg-[#00F5D4]/15 border border-[#00F5D4]/50 text-[#00F5D4] hover:bg-[#00F5D4]/25"
-                >
-                  📂 OPEN FOLDER
-                </button>
-              </div>
+            </div>
+
+            <!-- Mobile & Desktop 1-Tap Download + Copy Action Bar -->
+            <div class="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10 font-mono text-[11px]">
+              <a
+                href="/api/outputs/${o.id}/download/mp4"
+                download
+                class="btn-neon font-bold px-2.5 py-1.5 rounded-lg bg-[#39FF14]/18 border border-[#39FF14] text-[#39FF14]"
+              >
+                ⬇ MP4
+              </a>
+              <a
+                href="/api/outputs/${o.id}/download/thumbnail"
+                download
+                class="btn-neon font-semibold px-2.5 py-1.5 rounded-lg bg-[#00F5D4]/14 border border-[#00F5D4]/60 text-[#00F5D4]"
+              >
+                ⬇ THUMB
+              </a>
+              <a
+                href="/api/outputs/${o.id}/download/cover"
+                download
+                class="btn-neon font-semibold px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/20 text-[#F1F5F9]"
+              >
+                ⬇ COVER
+              </a>
+              <button
+                type="button"
+                onclick="copyOutputPart(${o.id}, 'title')"
+                class="btn-neon font-semibold px-2.5 py-1.5 rounded-lg bg-[#A78BFA]/15 border border-[#A78BFA]/55 text-[#A78BFA]"
+              >
+                📋 COPY TITLE
+              </button>
+              <button
+                type="button"
+                onclick="copyOutputPart(${o.id}, 'caption')"
+                class="btn-neon font-bold px-2.5 py-1.5 rounded-lg bg-[#FFB800]/16 border border-[#FFB800] text-[#FFB800]"
+              >
+                📋 COPY CAPTION
+              </button>
+              <button
+                type="button"
+                onclick="openOutputFolder(${o.id})"
+                class="btn-neon font-semibold px-2 py-1.5 rounded-lg bg-[#0D121F] border border-white/15 text-[#8B9BB4] hover:text-[#F1F5F9] ml-auto"
+                title="Open output folder on Windows PC"
+              >
+                📂 PC
+              </button>
             </div>
           </div>
         `;

@@ -14,6 +14,7 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 import soundfile as sf
+from PIL import Image, ImageDraw, ImageFont
 
 from app import (
     AMBIENCE_DIR,
@@ -78,6 +79,8 @@ class RenderOutput:
     output_dir: Path
     mp4_path: Path
     cover_path: Path
+    thumbnail_titled_path: Path
+    caption_path: Path
     metadata_path: Path
     duration_sec: float
     encoder_used: str
@@ -285,6 +288,207 @@ def find_optional_music_file(music_dir: Path = MUSIC_DIR) -> Optional[Path]:
     return random.choice(candidates) if candidates else None
 
 
+def _load_thumbnail_font(size: int, *, bold: bool = True, italic: bool = False) -> ImageFont.ImageFont:
+    """Load crisp Windows documentary typography with safe fallback."""
+    if italic:
+        candidates = [
+            Path("C:/Windows/Fonts/segoeuii.ttf"),
+            Path("C:/Windows/Fonts/ariali.ttf"),
+            Path("C:/Windows/Fonts/georgiai.ttf"),
+        ]
+    elif bold:
+        candidates = [
+            Path("C:/Windows/Fonts/segoeuib.ttf"),
+            Path("C:/Windows/Fonts/arialbd.ttf"),
+            Path("C:/Windows/Fonts/impact.ttf"),
+        ]
+    else:
+        candidates = [
+            Path("C:/Windows/Fonts/segoeui.ttf"),
+            Path("C:/Windows/Fonts/arial.ttf"),
+        ]
+    for fp in candidates:
+        if fp.exists():
+            try:
+                return ImageFont.truetype(str(fp), size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _wrap_text_to_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    max_width: int,
+    max_lines: int = 3,
+) -> list[str]:
+    words = (text or "").split()
+    if not words:
+        return []
+    lines: list[str] = []
+    current: list[str] = []
+    for word in words:
+        trial = " ".join(current + [word])
+        bbox = draw.textbbox((0, 0), trial, font=font)
+        if (bbox[2] - bbox[0]) <= max_width or not current:
+            current.append(word)
+        else:
+            lines.append(" ".join(current))
+            current = [word]
+            if len(lines) >= max_lines - 1:
+                break
+    if current:
+        consumed = sum(len(ln.split()) for ln in lines)
+        leftover = words[consumed:]
+        if leftover:
+            lines.append(" ".join(leftover))
+    return lines[:max_lines]
+
+
+def build_titled_thumbnail(
+    cover_path: Path,
+    output_path: Path,
+    *,
+    title: str,
+    scientific_name: str,
+    category: str,
+) -> Path:
+    """Create a 1440x2560 documentary-style titled thumbnail from clean cover.jpg."""
+    cover_path = Path(cover_path)
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with Image.open(cover_path) as src:
+        base = src.convert("RGBA")
+        w, h = base.size
+
+        # Apply subtle cinematic bottom & top dark gradient vignettes so text pops cleanly
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        ov_draw = ImageDraw.Draw(overlay)
+        top_band = int(h * 0.20)
+        for y in range(top_band):
+            alpha = int(150 * ((1.0 - y / max(1, top_band)) ** 1.6))
+            ov_draw.line([(0, y), (w, y)], fill=(6, 8, 13, alpha))
+
+        bot_start = int(h * 0.56)
+        bot_span = max(1, h - bot_start)
+        for y in range(bot_start, h):
+            prog = (y - bot_start) / bot_span
+            alpha = int(225 * (prog ** 1.35))
+            ov_draw.line([(0, y), (w, y)], fill=(6, 8, 13, alpha))
+
+        composed = Image.alpha_composite(base, overlay)
+        draw = ImageDraw.Draw(composed)
+
+        # Category pill badge near upper-safe area (clear of Shorts top controls)
+        badge_font = _load_thumbnail_font(size=max(26, int(w * 0.025)), bold=True)
+        badge_text = f"WILDLIFE DOCUMENTARY  •  {(category or 'AVIAN').upper()}"
+        b_box = draw.textbbox((0, 0), badge_text, font=badge_font)
+        bw = b_box[2] - b_box[0]
+        bh = b_box[3] - b_box[1]
+        pad_x, pad_y = 34, 18
+        bx0 = (w - (bw + pad_x * 2)) // 2
+        by0 = int(h * 0.11)
+        draw.rounded_rectangle(
+            [(bx0, by0), (bx0 + bw + pad_x * 2, by0 + bh + pad_y * 2)],
+            radius=28,
+            fill=(13, 18, 31, 205),
+            outline=(0, 245, 212, 230),
+            width=3,
+        )
+        draw.text(
+            (bx0 + pad_x, by0 + pad_y - 2),
+            badge_text,
+            font=badge_font,
+            fill=(0, 245, 212, 255),
+        )
+
+        # Bold documentary title in lower-middle safe zone (above YouTube Shorts bottom overlay)
+        title_font = _load_thumbnail_font(size=max(64, int(w * 0.068)), bold=True)
+        sci_font = _load_thumbnail_font(size=max(34, int(w * 0.032)), bold=False, italic=True)
+        max_text_w = int(w * 0.86)
+        title_lines = _wrap_text_to_width(draw, title.strip(), title_font, max_text_w, max_lines=3)
+
+        line_heights: list[int] = []
+        line_widths: list[int] = []
+        for ln in title_lines:
+            tb = draw.textbbox((0, 0), ln, font=title_font)
+            line_widths.append(tb[2] - tb[0])
+            line_heights.append(tb[3] - tb[1])
+
+        line_gap = 22
+        total_title_h = sum(line_heights) + line_gap * max(0, len(title_lines) - 1)
+        y_cursor = int(h * 0.72) - (total_title_h // 2)
+
+        # Accent divider bar above title
+        bar_w = 180
+        draw.rounded_rectangle(
+            [((w - bar_w) // 2, y_cursor - 36), ((w + bar_w) // 2, y_cursor - 28)],
+            radius=4,
+            fill=(0, 245, 212, 245),
+        )
+
+        for ln, lw, lh in zip(title_lines, line_widths, line_heights):
+            tx = (w - lw) // 2
+            # Crisp dark drop shadow + outline for mobile feed readability
+            draw.text((tx + 4, y_cursor + 6), ln, font=title_font, fill=(0, 0, 0, 220))
+            draw.text(
+                (tx, y_cursor),
+                ln,
+                font=title_font,
+                fill=(248, 250, 252, 255),
+                stroke_width=4,
+                stroke_fill=(6, 8, 13, 255),
+            )
+            y_cursor += lh + line_gap
+
+        if scientific_name.strip():
+            sb = draw.textbbox((0, 0), scientific_name.strip(), font=sci_font)
+            sw = sb[2] - sb[0]
+            sx = (w - sw) // 2
+            draw.text(
+                (sx + 2, y_cursor + 12),
+                scientific_name.strip(),
+                font=sci_font,
+                fill=(0, 0, 0, 200),
+            )
+            draw.text(
+                (sx, y_cursor + 10),
+                scientific_name.strip(),
+                font=sci_font,
+                fill=(203, 213, 225, 245),
+            )
+
+        composed.convert("RGB").save(output_path, format="JPEG", quality=93, optimize=True)
+    return output_path
+
+
+def format_caption_text(
+    *,
+    title: str,
+    description: str,
+    hashtags: Sequence[str],
+) -> tuple[str, str]:
+    """Return (ready_copy_caption, full_caption_txt_file_content)."""
+    clean_title = (title or "").strip()
+    clean_desc = (description or "").strip()
+    tags_line = " ".join(h.strip() for h in hashtags if h.strip())
+
+    # Ensure hashtags appear in description copy block without duplicating them
+    if tags_line and not any(h.lower() in clean_desc.lower() for h in hashtags if h.strip()):
+        caption_block = f"{clean_desc}\n\n{tags_line}".strip()
+    else:
+        caption_block = clean_desc or tags_line
+
+    file_content = (
+        f"TITLE:\n{clean_title}\n\n"
+        f"CAPTION & HASHTAGS:\n{caption_block}\n\n"
+        f"HASHTAGS ONLY:\n{tags_line}\n"
+    )
+    return caption_block, file_content
+
+
 class VideoRenderer:
     """1440x2560 30fps Audio-First video renderer with Windows GPU auto-detection & audio ducking."""
 
@@ -414,6 +618,8 @@ class VideoRenderer:
 
         mp4_path = out_dir / f"{slug}_1440p.mp4"
         cover_path = out_dir / "cover.jpg"
+        thumbnail_titled_path = out_dir / "thumbnail_titled.jpg"
+        caption_path = out_dir / "caption.txt"
         metadata_path = out_dir / "metadata.json"
 
         # Extract sharp 1440x2560 cover frame from hook_behavior BEFORE burning subtitles
@@ -442,6 +648,22 @@ class VideoRenderer:
         )
         if rc != 0 or not cover_path.exists():
             self.db.add_log("WARNING", "RENDER", f"Cover frame warning: {stderr.strip()[:160]}")
+        else:
+            try:
+                await asyncio.to_thread(
+                    build_titled_thumbnail,
+                    cover_path,
+                    thumbnail_titled_path,
+                    title=script.title,
+                    scientific_name=str(species.get("scientific_name", "")),
+                    category=str(species.get("category", "")),
+                )
+            except Exception as thumb_exc:
+                self.db.add_log(
+                    "WARNING",
+                    "RENDER",
+                    f"Titled thumbnail generation warning: {str(thumb_exc)[:140]}",
+                )
 
         # Write FFmpeg concat list using forward slashes (safe on Windows)
         concat_list_path = job_dir / "concat_shots.txt"
@@ -556,10 +778,17 @@ class VideoRenderer:
                 f"Final 1440p FFmpeg render failed ({self.encoder.codec}): {stderr.strip()[:260]}"
             )
 
-        # Write complete metadata.json deliverable
+        # Write ready-to-copy caption.txt + complete metadata.json deliverables
+        caption_copy_block, caption_file_text = format_caption_text(
+            title=script.title,
+            description=script.description,
+            hashtags=script.hashtags,
+        )
+        caption_path.write_text(caption_file_text, encoding="utf-8")
+
         metadata_payload = {
             "title": script.title,
-            "description": script.description,
+            "description": caption_copy_block,
             "hashtags": script.hashtags,
             "species": {
                 "id": species["id"],
@@ -597,6 +826,8 @@ class VideoRenderer:
             "files": {
                 "mp4": str(mp4_path),
                 "cover": str(cover_path),
+                "thumbnail_titled": str(thumbnail_titled_path) if thumbnail_titled_path.exists() else None,
+                "caption_txt": str(caption_path),
                 "metadata": str(metadata_path),
             },
             "created_at": utc_now_iso(),
@@ -616,6 +847,8 @@ class VideoRenderer:
             output_dir=out_dir,
             mp4_path=mp4_path,
             cover_path=cover_path,
+            thumbnail_titled_path=thumbnail_titled_path,
+            caption_path=caption_path,
             metadata_path=metadata_path,
             duration_sec=round(dur, 2),
             encoder_used=self.encoder.codec,

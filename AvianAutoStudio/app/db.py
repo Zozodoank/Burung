@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from pathlib import Path
@@ -479,14 +480,43 @@ class DatabaseManager:
                 for r in rows:
                     row = dict(r)
                     cover_web_url = None
+                    thumb_titled_web_url = None
+                    has_titled_thumb = False
+                    title = ""
+                    description = ""
+                    hashtags: list[str] = []
+
                     try:
                         cover_p = Path(str(row.get("cover_path", "")))
                         if cover_p.exists():
                             rel = cover_p.resolve().relative_to(out_root)
                             cover_web_url = f"/output/{rel.as_posix()}"
+                        titled_p = cover_p.parent / "thumbnail_titled.jpg"
+                        if titled_p.exists():
+                            rel_t = titled_p.resolve().relative_to(out_root)
+                            thumb_titled_web_url = f"/output/{rel_t.as_posix()}"
+                            has_titled_thumb = True
                     except Exception:
-                        cover_web_url = None
+                        pass
+
+                    try:
+                        meta_p = Path(str(row.get("metadata_path", "")))
+                        if meta_p.exists():
+                            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                            title = str(meta.get("title") or "").strip()
+                            description = str(meta.get("description") or "").strip()
+                            raw_tags = meta.get("hashtags")
+                            if isinstance(raw_tags, list):
+                                hashtags = [str(t).strip() for t in raw_tags if str(t).strip()]
+                    except Exception:
+                        pass
+
                     row["cover_web_url"] = cover_web_url
+                    row["thumbnail_titled_web_url"] = thumb_titled_web_url
+                    row["has_titled_thumbnail"] = has_titled_thumb
+                    row["title"] = title or str(row.get("common_name") or "Wild Bird Short")
+                    row["description"] = description
+                    row["hashtags"] = hashtags
                     enriched.append(row)
                 return enriched
             finally:

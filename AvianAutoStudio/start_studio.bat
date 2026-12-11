@@ -91,14 +91,17 @@ if not exist ".env" (
     )
 )
 
-rem 6. Launch browser after short delay, then start Uvicorn on 127.0.0.1:8765
+rem 6. Launch browser after short delay, then start Uvicorn bound to 0.0.0.0:8765 for Android LAN access
 echo.
-echo [LAUNCH] Starting AvianAutoStudio Control Center at http://127.0.0.1:8765 ...
+echo [LAUNCH] Starting AvianAutoStudio Control Center:
+echo          PC Browser     : http://127.0.0.1:8765
+"%VENV_PY%" -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(('8.8.8.8',80)); ip=s.getsockname()[0]; s.close(); print('         Android Browser: http://' + ip + ':8765')" 2>nul
+echo          Note: Allow Python through Windows Firewall if prompted so Android on the same Wi-Fi/Hotspot can connect.
 echo          Press CTRL+C in this window to stop the server cleanly.
 echo.
 start "" cmd /c "timeout /t 3 /nobreak >nul && start http://127.0.0.1:8765"
 
-"%VENV_PY%" -m uvicorn app.main:app --host 127.0.0.1 --port 8765
+"%VENV_PY%" -m uvicorn app.main:app --host 0.0.0.0 --port 8765
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import socket
 import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -29,13 +31,39 @@ from app.quota_guard import FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI, QuotaGu
 from app.script_tts_engine import ScriptTTSEngine
 from app.species_manager import SpeciesManager
 from app.subtitle_engine import SubtitleEngine
-from app.video_renderer import VideoRenderer
+from app.video_renderer import VideoRenderer, format_caption_text
 from app.vision_judge import VisionJudge
 from app.worker import StudioWorker
 from app.youtube_scout import YouTubeScout
 
 # Load local .env variables if present
 load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+
+def get_lan_urls(port: int = 8765) -> list[str]:
+    """Discover local Wi-Fi / Hotspot LAN IPv4 addresses for Android browser access."""
+    ips: list[str] = []
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            primary = sock.getsockname()[0]
+            if primary and not primary.startswith("127."):
+                ips.append(primary)
+        finally:
+            sock.close()
+    except OSError:
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = str(info[4][0])
+            if addr and not addr.startswith(("127.", "169.254.")) and addr not in ips:
+                ips.append(addr)
+    except OSError:
+        pass
+
+    return [f"http://{ip}:{port}" for ip in ips]
 
 
 class TTSModeRequest(BaseModel):
@@ -187,6 +215,7 @@ class StudioContainer:
         api_key_ready = bool(api_key and api_key != "your_gemini_api_key_here")
         return {
             "api_key_configured": api_key_ready,
+            "network_urls": get_lan_urls(8765),
             "worker": self.worker.get_worker_snapshot() if self.worker else {},
             "kpis": self.db.get_kpis(),
             "quota": self.quota_guard.get_snapshot() if self.quota_guard else {},
@@ -309,6 +338,103 @@ async def reset_quota() -> dict[str, Any]:
 async def get_outputs(limit: int = 20) -> dict[str, Any]:
     safe_limit = max(1, min(100, limit))
     return {"outputs": studio.db.get_recent_outputs(safe_limit)}
+
+
+def _resolve_safe_output_file(target: Path) -> Path:
+    resolved = target.resolve()
+    output_root = OUTPUT_DIR.resolve()
+    try:
+        resolved.relative_to(output_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Path outside output directory") from exc
+    if not resolved.exists() or not resolved.is_file():
+        raise HTTPException(status_code=404, detail=f"File not found: {resolved.name}")
+    return resolved
+
+
+@app.get("/api/outputs/{render_id}/caption")
+async def get_output_caption(render_id: int) -> dict[str, Any]:
+    """Return structured title, caption, and hashtags ready for 1-tap copy on Android/Desktop."""
+    row = studio.db.get_render_by_id(render_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Render record not found")
+
+    meta_path = _resolve_safe_output_file(Path(str(row["metadata_path"])))
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    title = str(meta.get("title") or row.get("common_name") or "").strip()
+    description = str(meta.get("description") or "").strip()
+    hashtags = [str(t).strip() for t in (meta.get("hashtags") or []) if str(t).strip()]
+    caption_block, full_txt = format_caption_text(
+        title=title, description=description, hashtags=hashtags
+    )
+    return {
+        "render_id": render_id,
+        "title": title,
+        "description": caption_block,
+        "hashtags": hashtags,
+        "hashtags_line": " ".join(hashtags),
+        "full_text": full_txt,
+    }
+
+
+@app.get("/api/outputs/{render_id}/download/{asset_type}")
+async def download_output_asset(render_id: int, asset_type: str) -> FileResponse:
+    """Serve mp4, cover, thumbnail (titled), or caption.txt with Content-Disposition: attachment for Android."""
+    row = studio.db.get_render_by_id(render_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Render record not found")
+
+    mp4_path = Path(str(row["mp4_path"]))
+    out_dir = mp4_path.parent
+    slug = mp4_path.stem.replace("_1440p", "")
+
+    kind = asset_type.strip().lower()
+    if kind == "mp4":
+        file_path = _resolve_safe_output_file(mp4_path)
+        return FileResponse(
+            str(file_path),
+            media_type="video/mp4",
+            filename=file_path.name,
+        )
+    if kind == "cover":
+        file_path = _resolve_safe_output_file(Path(str(row["cover_path"])))
+        return FileResponse(
+            str(file_path),
+            media_type="image/jpeg",
+            filename=f"{slug}_cover_clean.jpg",
+        )
+    if kind == "thumbnail":
+        titled = out_dir / "thumbnail_titled.jpg"
+        chosen = titled if titled.exists() else Path(str(row["cover_path"]))
+        file_path = _resolve_safe_output_file(chosen)
+        return FileResponse(
+            str(file_path),
+            media_type="image/jpeg",
+            filename=f"{slug}_thumbnail.jpg",
+        )
+    if kind == "caption":
+        cap_file = out_dir / "caption.txt"
+        if not cap_file.exists():
+            # Generate caption.txt on the fly for older renders
+            meta_p = _resolve_safe_output_file(Path(str(row["metadata_path"])))
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            _, full_txt = format_caption_text(
+                title=str(meta.get("title") or ""),
+                description=str(meta.get("description") or ""),
+                hashtags=meta.get("hashtags") or [],
+            )
+            cap_file.write_text(full_txt, encoding="utf-8")
+        file_path = _resolve_safe_output_file(cap_file)
+        return FileResponse(
+            str(file_path),
+            media_type="text/plain; charset=utf-8",
+            filename=f"{slug}_caption.txt",
+        )
+
+    raise HTTPException(
+        status_code=400,
+        detail="asset_type must be one of: mp4, cover, thumbnail, caption",
+    )
 
 
 @app.post("/api/outputs/{render_id}/open-folder")
