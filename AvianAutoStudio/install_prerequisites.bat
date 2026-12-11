@@ -9,6 +9,7 @@ echo   AVIAN AUTO STUDIO // ONE-CLICK WINDOWS PREREQUISITE INSTALLER
 echo   Installs: Python 3.11 (recommended for Kokoro-ONNX ^& Faster-Whisper)
 echo             Gyan.FFmpeg (ffmpeg.exe ^& ffprobe.exe)
 echo             DenoLand.Deno (JS runtime for yt-dlp 1080p/4K YouTube formats)
+echo             Microsoft.VCRedist.2015+.x64 (C++ DLLs for Kokoro-ONNX ^& Whisper)
 echo ============================================================================
 echo.
 
@@ -92,6 +93,19 @@ if "!HAS_JS!"=="0" (
     )
 ) else (
     echo [STEP 3/3] JavaScript runtime ^(Deno/Node^) is already installed.
+)
+
+echo.
+if not exist "%SystemRoot%\System32\vcruntime140_1.dll" (
+    echo [STEP 4/4] Microsoft VC++ 2015-2022 Redistributable ^(x64^) missing. Installing via winget ^(--source winget^)...
+    where winget >nul 2>nul
+    if !ERRORLEVEL! EQU 0 (
+        winget install --source winget --id Microsoft.VCRedist.2015+.x64 --exact --accept-package-agreements --accept-source-agreements
+    ) else (
+        echo [WARN] winget not available. Install VC++ Redistributable x64 from https://aka.ms/vs/17/release/vc_redist.x64.exe
+    )
+) else (
+    echo [STEP 4/4] Microsoft VC++ 2015-2022 Redistributable ^(x64^) is already installed.
 )
 
 echo.

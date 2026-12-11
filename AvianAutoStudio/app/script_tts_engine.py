@@ -350,24 +350,13 @@ class ScriptTTSEngine:
             f"Style instruction: {GEMINI_TTS_STYLE_INSTRUCTION}\n\n"
             f"{joined_narration}"
         )
-        voice_name = str(self.quota_guard.tts_config.get("gemini_voice", "Charon"))
-        client = genai.Client(api_key=api_key)
+        voice_name = str(self.quota_guard.tts_config.get("gemini_voice", "Despina"))
+        client_v1beta = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(api_version="v1beta"),
+        )
 
-        def _call(model_id: str) -> tuple[bytes, str]:
-            response = client.models.generate_content(
-                model=model_id,
-                contents=tts_prompt,
-                config=types.GenerateContentConfig(
-                    response_modalities=["AUDIO"],
-                    speech_config=types.SpeechConfig(
-                        voice_config=types.VoiceConfig(
-                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                voice_name=voice_name
-                            )
-                        )
-                    ),
-                ),
-            )
+        def _extract_audio_from_response(response: Any) -> Optional[tuple[bytes, str]]:
             candidates = getattr(response, "candidates", None) or []
             for cand in candidates:
                 content = getattr(cand, "content", None)
@@ -380,6 +369,45 @@ class ScriptTTSEngine:
                             raw = base64.b64decode(raw)
                         mime = str(getattr(inline, "mime_type", "audio/L16;rate=24000") or "")
                         return bytes(raw), mime
+            return None
+
+        def _call(model_id: str) -> tuple[bytes, str]:
+            gen_config = types.GenerateContentConfig(
+                response_modalities=["AUDIO"],
+                speech_config=types.SpeechConfig(
+                    voice_config=types.VoiceConfig(
+                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                            voice_name=voice_name
+                        )
+                    )
+                ),
+            )
+            try:
+                response = client_v1beta.models.generate_content(
+                    model=model_id,
+                    contents=tts_prompt,
+                    config=gen_config,
+                )
+                extracted = _extract_audio_from_response(response)
+                if extracted is not None:
+                    return extracted
+            except Exception as first_exc:
+                err_txt = str(first_exc).lower()
+                if "speechconfig" in err_txt and "cannot find field" in err_txt:
+                    # Retry via v1alpha for preview/newer Gemini TTS models requiring v1alpha schema
+                    client_v1alpha = genai.Client(
+                        api_key=api_key,
+                        http_options=types.HttpOptions(api_version="v1alpha"),
+                    )
+                    response = client_v1alpha.models.generate_content(
+                        model=model_id,
+                        contents=tts_prompt,
+                        config=gen_config,
+                    )
+                    extracted = _extract_audio_from_response(response)
+                    if extracted is not None:
+                        return extracted
+                raise
             raise ValueError("Gemini TTS response contained no inline audio bytes")
 
         (audio_bytes, mime_type), model_used = await self.quota_guard.execute_with_routing(

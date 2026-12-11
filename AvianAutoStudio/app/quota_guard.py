@@ -307,6 +307,14 @@ class QuotaGuard:
 
         is_auth = code in (401, 403) or "api_key_invalid" in msg_lower or "invalid api key" in msg_lower
         is_not_found = code == 404 or "not_found" in msg_lower or "is not found for api version" in msg_lower
+        is_schema_unsupported = (
+            code == 400
+            and (
+                "unknown name \"speechconfig\"" in msg_lower
+                or "does not support" in msg_lower
+                or "not supported for" in msg_lower
+            )
+        )
         is_429 = code == 429 or "resource_exhausted" in msg_lower or "too many requests" in msg_lower
         is_503 = code in (500, 502, 503, 504) or "unavailable" in msg_lower or "overloaded" in msg_lower
         mentions_minute = any(pat in msg_lower for pat in MINUTE_QUOTA_PATTERNS)
@@ -318,6 +326,7 @@ class QuotaGuard:
             "message": msg[:300],
             "is_auth": is_auth,
             "is_not_found": is_not_found,
+            "is_schema_unsupported": is_schema_unsupported,
             "is_429": is_429,
             "is_503": is_503,
             "is_daily": is_daily,
@@ -343,13 +352,14 @@ class QuotaGuard:
             state = self.model_states[model_id]
             state.last_error = info["message"]
 
-            if info["is_not_found"]:
+            if info["is_not_found"] or info["is_schema_unsupported"]:
                 state.status = STATUS_EXHAUSTED
-                state.exhausted_reason = f"Model unavailable (404): {info['message'][:120]}"
+                code_lbl = info["code"] or "404/400"
+                state.exhausted_reason = f"Model unavailable/unsupported ({code_lbl}): {info['message'][:110]}"
                 self.db.add_log(
                     "WARNING",
                     "QUOTA",
-                    f"[{pool_name.upper()}] {model_id} returned 404/unavailable -> marked EXHAUSTED, routing to next model.",
+                    f"[{pool_name.upper()}] {model_id} returned {code_lbl}/unsupported -> skipping to next model in pool.",
                 )
             elif info["is_daily"]:
                 state.status = STATUS_EXHAUSTED
@@ -500,7 +510,12 @@ class QuotaGuard:
                         f"Gemini API key invalid or unauthorized: {info['message']}"
                     ) from exc
 
-                if info["is_429"] or info["is_503"] or info["is_not_found"]:
+                if (
+                    info["is_429"]
+                    or info["is_503"]
+                    or info["is_not_found"]
+                    or info["is_schema_unsupported"]
+                ):
                     self.record_failure(pool_name, entry.model_id, exc)
                     continue
 

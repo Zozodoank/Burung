@@ -150,10 +150,11 @@ def test_quota_guard_shared_state_cooldown_exhaustion_and_auto_stop(tmp_path: Pa
     qg.record_failure("vision", "gemini-3.5-flash-lite", FakeAPIError(429, "429 again after cooldown"))
     assert qg.model_states["gemini-3.5-flash-lite"].status == STATUS_EXHAUSTED
 
-    # 3. Exhaust TTS pool in auto_local mode -> must NOT trigger Global Auto-Stop
+    # 3. Exhaust entire TTS pool in auto_local mode -> must NOT trigger Global Auto-Stop
     qg.set_tts_fallback_mode(FALLBACK_AUTO_LOCAL)
-    qg.record_failure("tts", "gemini-3.8-flash-tts", FakeAPIError(429, "Daily quota exceeded per day"))
-    assert qg.model_states["gemini-3.8-flash-tts"].status == STATUS_EXHAUSTED
+    for tts_entry in qg.pools["tts"]:
+        qg.record_failure("tts", tts_entry.model_id, FakeAPIError(429, "Daily quota exceeded per day"))
+        assert qg.model_states[tts_entry.model_id].status == STATUS_EXHAUSTED
     assert qg.check_global_auto_stop() is None
     assert qg.local_tts_fallback_active is True
 

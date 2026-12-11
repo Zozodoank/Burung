@@ -39,6 +39,26 @@
         "id": "gemini-3.8-flash-tts",
         "rpm_limit": 3,
         "min_interval_sec": 21.0
+      },
+      {
+        "id": "gemini-3.8-flash-lite-tts",
+        "rpm_limit": 10,
+        "min_interval_sec": 6.5
+      },
+      {
+        "id": "gemini-3.1-flash-tts-preview",
+        "rpm_limit": 3,
+        "min_interval_sec": 21.0
+      },
+      {
+        "id": "gemini-2.5-flash-preview-tts",
+        "rpm_limit": 3,
+        "min_interval_sec": 21.0
+      },
+      {
+        "id": "gemini-2.5-pro-preview-tts",
+        "rpm_limit": 3,
+        "min_interval_sec": 21.0
       }
     ]
   },
@@ -48,7 +68,7 @@
       "kokoro",
       "edge_tts"
     ],
-    "gemini_voice": "Charon",
+    "gemini_voice": "Despina",
     "kokoro_voice": "bm_george",
     "kokoro_fallback_voice": "am_michael",
     "kokoro_speed": 0.86,

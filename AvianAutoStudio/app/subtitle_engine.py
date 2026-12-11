@@ -366,7 +366,16 @@ class SubtitleEngine:
             if self._model is not None:
                 return self._model, self._device_label
 
-            from faster_whisper import WhisperModel
+            try:
+                from faster_whisper import WhisperModel
+            except (OSError, FileNotFoundError, ImportError) as exc:
+                if "ctranslate2.dll" in str(exc).lower() or "dll load failed" in str(exc).lower():
+                    raise RuntimeError(
+                        "faster-whisper/ctranslate2 failed to load native Windows DLL. "
+                        "Install Microsoft Visual C++ 2015-2022 Redistributable (x64) via "
+                        "install_prerequisites.bat or: winget install --source winget --id Microsoft.VCRedist.2015+.x64"
+                    ) from exc
+                raise
 
             model_name = os.getenv("WHISPER_MODEL", "small.en").strip() or "small.en"
             use_cuda = False
