@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 import imagehash
+import numpy as np
 from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
 
+from app import resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
 from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.fonts import load_pil_font
@@ -116,10 +118,32 @@ class AccumulationResult:
         return clips
 
 
+@dataclass
+class FrameAuditVerdict:
+    index: int
+    clean: bool
+    has_human: bool = False
+    has_text_or_graphic: bool = False
+    has_bird: bool = True
+    reason: str = ""
+
+
 def format_mmss(seconds: float) -> str:
     total = max(0, int(round(seconds)))
     mins, secs = divmod(total, 60)
     return f"{mins:02d}:{secs:02d}"
+
+
+def is_blank_or_dark_frame(frame_path: Path) -> bool:
+    """Fast local zero-cost check rejecting black fades, dark transition screens, or solid color cards."""
+    try:
+        with Image.open(frame_path) as img:
+            gray = np.asarray(img.convert("L").resize((90, 160)), dtype=np.float32)
+            mean_val = float(gray.mean())
+            std_val = float(gray.std())
+            return mean_val < 12.0 or std_val < 8.0
+    except Exception:
+        return True
 
 
 def _load_badge_font(size: int = 20) -> ImageFont.ImageFont:
@@ -127,48 +151,55 @@ def _load_badge_font(size: int = 20) -> ImageFont.ImageFont:
     return load_pil_font(size=size, style="mono_bold")
 
 
+def _center_crop_9x16(rgb: Image.Image) -> Image.Image:
+    w, h = rgb.size
+    crop_w = int(h * 9 / 16)
+    if crop_w <= w and crop_w > 0:
+        left = max(0, (w - crop_w) // 2)
+        return rgb.crop((left, 0, left + crop_w, h))
+    crop_h = min(h, int(w * 16 / 9))
+    top = max(0, (h - crop_h) // 2)
+    return rgb.crop((0, top, w, top + crop_h))
+
+
 def build_contact_sheet_9x16(
     frames: Sequence[tuple[float, Path]],
     output_path: Path,
-    tile_size: tuple[int, int] = (270, 480),
+    tile_size: Optional[tuple[int, int]] = None,
 ) -> tuple[Path, list[imagehash.ImageHash]]:
-    """Center-crop 16 frames to 9:16, draw [MM:SS] timestamps, compose 4x4 grid, and compute phashes."""
+    """Center-crop 16 (4x4) or 25 (5x5) frames to 9:16 (1080x1920), draw [MM:SS] tags, and compute phashes."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    tile_w, tile_h = tile_size
-    cols, rows = 4, 4
-    sheet = Image.new("RGB", (tile_w * cols, tile_h * rows), color=(6, 8, 13))
-    font = _load_badge_font(size=20)
-    hashes: list[imagehash.ImageHash] = []
+    if len(frames) > 16:
+        cols, rows = 5, 5
+        tw, th = tile_size if tile_size is not None else (216, 384)
+        badge_font_size = 16
+    else:
+        cols, rows = 4, 4
+        tw, th = tile_size if tile_size is not None else (270, 480)
+        badge_font_size = 20
 
+    sheet = Image.new("RGB", (tw * cols, th * rows), color=(6, 8, 13))
+    font = _load_badge_font(size=badge_font_size)
+    hashes: list[imagehash.ImageHash] = []
     resampling = getattr(Image, "Resampling", Image).LANCZOS
 
     for idx in range(cols * rows):
         col = idx % cols
         row = idx // cols
-        x0 = col * tile_w
-        y0 = row * tile_h
+        x0 = col * tw
+        y0 = row * th
 
         if idx < len(frames) and frames[idx][1].exists():
             ts_sec, frame_path = frames[idx]
             try:
                 with Image.open(frame_path) as img:
-                    rgb = img.convert("RGB")
-                    w, h = rgb.size
-                    crop_w = int(h * 9 / 16)
-                    if crop_w <= w and crop_w > 0:
-                        left = max(0, (w - crop_w) // 2)
-                        cropped = rgb.crop((left, 0, left + crop_w, h))
-                    else:
-                        crop_h = min(h, int(w * 16 / 9))
-                        top = max(0, (h - crop_h) // 2)
-                        cropped = rgb.crop((0, top, w, top + crop_h))
-
+                    cropped = _center_crop_9x16(img.convert("RGB"))
                     hashes.append(imagehash.phash(cropped))
-                    tile = cropped.resize((tile_w, tile_h), resampling)
+                    tile = cropped.resize((tw, th), resampling)
             except Exception:
-                tile = Image.new("RGB", (tile_w, tile_h), color=(13, 18, 31))
+                tile = Image.new("RGB", (tw, th), color=(13, 18, 31))
                 ts_sec = frames[idx][0]
 
             draw = ImageDraw.Draw(tile)
@@ -176,25 +207,127 @@ def build_contact_sheet_9x16(
             bbox = draw.textbbox((0, 0), label, font=font)
             text_w = bbox[2] - bbox[0]
             text_h = bbox[3] - bbox[1]
-            pad_x, pad_y = 8, 5
+            pad_x, pad_y = 6, 4
             draw.rectangle(
-                [(6, 6), (6 + text_w + pad_x * 2, 6 + text_h + pad_y * 2)],
+                [(4, 4), (4 + text_w + pad_x * 2, 4 + text_h + pad_y * 2)],
                 fill=(6, 8, 13),
                 outline=(0, 245, 212),
                 width=2,
             )
-            draw.text((6 + pad_x, 6 + pad_y - 1), label, fill=(241, 245, 249), font=font)
-            # Subtle tile divider border
-            draw.rectangle([(0, 0), (tile_w - 1, tile_h - 1)], outline=(24, 38, 56), width=1)
+            draw.text((4 + pad_x, 4 + pad_y - 1), label, fill=(241, 245, 249), font=font)
+            draw.rectangle([(0, 0), (tw - 1, th - 1)], outline=(24, 38, 56), width=1)
             sheet.paste(tile, (x0, y0))
         else:
-            blank = Image.new("RGB", (tile_w, tile_h), color=(10, 14, 24))
+            blank = Image.new("RGB", (tw, th), color=(10, 14, 24))
             draw = ImageDraw.Draw(blank)
-            draw.rectangle([(0, 0), (tile_w - 1, tile_h - 1)], outline=(30, 41, 59), width=1)
+            draw.rectangle([(0, 0), (tw - 1, th - 1)], outline=(30, 41, 59), width=1)
             sheet.paste(blank, (x0, y0))
 
     sheet.save(output_path, format="JPEG", quality=88, optimize=True)
     return output_path, hashes
+
+
+def build_audit_sheet_9x16(
+    frame_paths: Sequence[Path],
+    output_path: Path,
+    tile_size: tuple[int, int] = (270, 480),
+) -> Path:
+    """Compose up to 16 frames (4x4 @ 1080x1920) with bold [#01]..[#16] badges for strict Vision audit."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    tw, th = tile_size
+    cols = 4
+    rows = max(1, min(4, (len(frame_paths) + cols - 1) // cols))
+    sheet = Image.new("RGB", (tw * cols, th * rows), color=(6, 8, 13))
+    font = _load_badge_font(size=22)
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+
+    for idx in range(cols * rows):
+        col = idx % cols
+        row = idx // cols
+        x0 = col * tw
+        y0 = row * th
+
+        if idx < len(frame_paths) and frame_paths[idx].exists():
+            try:
+                with Image.open(frame_paths[idx]) as img:
+                    cropped = _center_crop_9x16(img.convert("RGB"))
+                    tile = cropped.resize((tw, th), resampling)
+            except Exception:
+                tile = Image.new("RGB", (tw, th), color=(13, 18, 31))
+
+            draw = ImageDraw.Draw(tile)
+            label = f"#{idx + 1:02d}"
+            bbox = draw.textbbox((0, 0), label, font=font)
+            text_w = bbox[2] - bbox[0]
+            text_h = bbox[3] - bbox[1]
+            pad_x, pad_y = 7, 4
+            draw.rectangle(
+                [(4, 4), (4 + text_w + pad_x * 2, 4 + text_h + pad_y * 2)],
+                fill=(6, 8, 13),
+                outline=(255, 184, 0),
+                width=2,
+            )
+            draw.text((4 + pad_x, 4 + pad_y - 1), label, fill=(255, 214, 70), font=font)
+            draw.rectangle([(0, 0), (tw - 1, th - 1)], outline=(30, 41, 59), width=1)
+            sheet.paste(tile, (x0, y0))
+        else:
+            blank = Image.new("RGB", (tw, th), color=(10, 14, 24))
+            sheet.paste(blank, (x0, y0))
+
+    sheet.save(output_path, format="JPEG", quality=90, optimize=True)
+    return output_path
+
+
+def carve_clean_spans_from_verdicts(
+    timestamps: Sequence[float],
+    is_clean_flags: Sequence[bool],
+    *,
+    clip_start: float,
+    clip_end: float,
+    step_sec: float = 2.0,
+    min_span_sec: float = 3.5,
+    dirty_boundary_margin_sec: float = 0.65,
+) -> list[tuple[float, float]]:
+    """Carve strictly clean continuous [start, end] spans from dense per-frame verdicts with safety margins."""
+    n = min(len(timestamps), len(is_clean_flags))
+    if n == 0:
+        return []
+
+    spans: list[tuple[float, float]] = []
+    half_step = step_sec / 2.0
+    i = 0
+    while i < n:
+        if not is_clean_flags[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and is_clean_flags[j + 1]:
+            j += 1
+
+        left_dirty = i > 0 and not is_clean_flags[i - 1]
+        right_dirty = j + 1 < n and not is_clean_flags[j + 1]
+
+        # If adjacent to a dirty frame, keep boundary safely INSIDE the verified clean timestamp
+        span_start = (
+            timestamps[i] + dirty_boundary_margin_sec
+            if left_dirty
+            else max(clip_start, timestamps[i] - half_step)
+        )
+        span_end = (
+            timestamps[j] - dirty_boundary_margin_sec
+            if right_dirty
+            else min(clip_end, timestamps[j] + half_step)
+        )
+        span_start = max(clip_start, span_start)
+        span_end = min(clip_end, span_end)
+
+        if span_end - span_start >= min_span_sec:
+            spans.append((round(span_start, 3), round(span_end, 3)))
+        i = j + 1
+
+    return spans
 
 
 def is_perceptual_duplicate(
@@ -354,27 +487,30 @@ class VisionJudge:
     ) -> str:
         ts_summary = ", ".join(f"{t:.1f}s ({format_mmss(t)})" for t in sampled_timestamps)
         tags_str = ", ".join(ACTION_TAGS)
+        grid_desc = f"5x5 ({len(sampled_timestamps)} panels)" if len(sampled_timestamps) > 16 else f"4x4 ({len(sampled_timestamps)} panels)"
         return (
-            f"You are an ultra-strict BBC Earth 9:16 vertical wildlife footage quality inspector.\n"
+            f"You are an ULTRA-STRICT ZERO-TOLERANCE BBC Earth 9:16 vertical wildlife footage inspector.\n"
             f"Target wild species: {species['common_name']} ({species['scientific_name']}, category: {species['category']}).\n"
             f"Source video title: {video_title}\n"
             f"Total video duration: {video_duration:.1f} seconds.\n"
-            f"This 4x4 contact sheet shows 16 center-cropped 9:16 vertical panels taken evenly across the video "
+            f"This {grid_desc} contact sheet shows center-cropped 9:16 vertical panels taken evenly across the video "
             f"at timestamps: {ts_summary}.\n\n"
-            f"STRICT REJECTION CRITERIA (reject any panel containing):\n"
-            f"1. Metal cages, wire mesh, aviary netting, building walls, concrete enclosures, zoos, or artificial captivity.\n"
-            f"2. Human hands, trainers/handlers, human faces/people, or blurred censor boxes.\n"
-            f"3. Split-screens, decorative frames/borders, permanent hardcoded text/subtitles, or large watermarks/logos inside the 9:16 center area.\n"
-            f"4. The target bird severely cut off outside the 9:16 center crop, wrong species, empty frames, heavy motion blur, or severe compression.\n\n"
+            f"ABSOLUTE ZERO-TOLERANCE REJECTION RULES (REJECT ANY PANEL WITH EVEN A TINY TRACE OF):\n"
+            f"1. HUMANS: ANY human face, partial face, presenter, wildlife photographer, host, hat, hand, finger, arm, shoulder, body, clothing, camera strap, or person in the background.\n"
+            f"2. TEXT / GRAPHICS / OVERLAYS: ANY hardcoded text, letters, numbers, captions, subtitles, title cards, lower-third bars, channel logos, watermarks, subscribe icons, timestamps, maps, diagrams, OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the 9:16 frame (ignore ONLY our own cyan top-left [MM:SS] stamp).\n"
+            f"3. CAPTIVITY / ARTIFICIAL: Metal cages, wire mesh, aviary netting, fences, metal poles/stakes, concrete enclosures, feeding bowls/dishes, zoos, buildings, patios, or domestic backyard/farm yards.\n"
+            f"4. NON-BIRD / DEFECTIVE: Black screens, fade-to-black, solid cards, coins/objects, empty leaves/forest with NO bird visible, wrong species, bird severely cut off, split-screens, borders, or heavy motion blur.\n\n"
+            f"STRICT TIMELINE RULES:\n"
+            f"- If a persistent watermark, text overlay, or audio waveform bar appears across >= 25% of panels, set clean_percentage to 0 and usable_clips to [].\n"
+            f"- NEVER bridge across a dirty panel! Only output [start_sec, end_sec] spans tightly between CONSECUTIVE clean panels that BOTH clearly show the target wild bird with ZERO humans and ZERO text/graphics.\n\n"
             f"OUTPUT RULES (STRICT JSON ONLY):\n"
-            f"- clean_percentage: number 0..100 representing percentage of panels that are genuinely clean wild 9:16 footage of {species['common_name']}.\n"
-            f"- reject_reasons: array of short strings explaining any rejected panels (empty list if 100% clean).\n"
+            f"- clean_percentage: number 0..100 representing exact percentage of panels that are 100% clean wild 9:16 footage of {species['common_name']}.\n"
+            f"- reject_reasons: array of short strings explaining every rejected panel (empty list if 100% clean).\n"
             f"- usable_clips: array of continuous clean timestamp spans where each clip MUST satisfy:\n"
-            f"    * end_sec - start_sec >= {self.min_continuous_clip_sec:.1f} seconds (NEVER 1-2s fragments)\n"
+            f"    * end_sec - start_sec >= {self.min_continuous_clip_sec:.1f} seconds\n"
             f"    * 0 <= start_sec < end_sec <= {video_duration:.1f}\n"
             f"    * action_tag MUST be one of: {tags_str}\n"
             f"    * visual_quality_score: number 1.0..10.0\n"
-            f"Estimate continuous clean spans cleanly around consecutive clean tiles without including dirty tiles.\n"
             f"Return JSON object with exact keys: clean_percentage, reject_reasons, usable_clips."
         )
 
@@ -579,3 +715,424 @@ class VisionJudge:
             return 0.0, 0.0
         weighted_sum = sum(c.clean_percentage * c.usable_seconds for c in candidates)
         return total_sec, weighted_sum / total_sec
+
+    def _build_tile_audit_prompt(
+        self,
+        species: dict[str, Any],
+        tile_count: int,
+    ) -> str:
+        return (
+            f"You are a ZERO-TOLERANCE quality gate auditing {tile_count} vertical 9:16 video frames "
+            f"(numbered #01 through #{tile_count:02d} in the top-left yellow badge) for a wild bird documentary "
+            f"about {species['common_name']} ({species['scientific_name']}).\n\n"
+            f"IMPORTANT: Ignore ONLY the tiny yellow top-left #01..#{tile_count:02d} badge we added.\n"
+            f"Inspect EVERY single numbered tile 1..{tile_count} independently and VERY carefully:\n"
+            f"- has_human = true if there is ANY human face, partial face, eye/mouth/ear, person, presenter, "
+            f"wildlife photographer, hat, hand, arm, shoulder, shirt/clothing, camera strap, or human silhouette ANYWHERE in the tile.\n"
+            f"- has_text_or_graphic = true if there is ANY text, letters, words, numbers, hardcoded subtitles, captions, "
+            f"lower-third titles, channel logos, watermarks, subscribe badges, timestamps, coins, maps, diagrams, "
+            f"split-screen borders, OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the tile.\n"
+            f"- has_bird = true ONLY if a real wild bird (not a coin, object, empty foliage, or black screen) is clearly visible "
+            f"in natural wild habitat (NOT in a metal cage, wire mesh, aviary, feeding bowl, or domestic farm yard).\n"
+            f"- clean = true ONLY if has_human is false AND has_text_or_graphic is false AND has_bird is true AND the frame is sharp/usable.\n"
+            f"- When in ANY doubt at all, set clean = false.\n\n"
+            f"Return STRICT JSON with key 'tiles' containing an object for EVERY tile from 1 to {tile_count}:\n"
+            f'{{"tiles": [{{"tile": 1, "clean": true, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "reason": ""}}]}}'
+        )
+
+    @staticmethod
+    def parse_tile_audit_payload(
+        raw_payload: Any,
+        tile_count: int,
+    ) -> list[FrameAuditVerdict]:
+        """Fail-closed parser: every tile must explicitly pass all zero-tolerance checks."""
+        by_tile: dict[int, dict[str, Any]] = {}
+        raw_tiles = raw_payload.get("tiles", []) if isinstance(raw_payload, dict) else []
+        if isinstance(raw_tiles, list):
+            for item in raw_tiles:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    t_idx = int(str(item.get("tile", "")).lstrip("#").strip())
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= t_idx <= tile_count:
+                    by_tile[t_idx] = item
+
+        verdicts: list[FrameAuditVerdict] = []
+        for t_num in range(1, tile_count + 1):
+            item = by_tile.get(t_num)
+            if item is None:
+                verdicts.append(
+                    FrameAuditVerdict(
+                        index=t_num - 1,
+                        clean=False,
+                        has_bird=False,
+                        reason="unverified_missing_tile",
+                    )
+                )
+                continue
+
+            has_human = bool(item.get("has_human", False))
+            has_text = bool(item.get("has_text_or_graphic", False))
+            has_bird = bool(item.get("has_bird", False))
+            declared_clean = bool(item.get("clean", False))
+            is_clean = declared_clean and (not has_human) and (not has_text) and has_bird
+
+            reason = str(item.get("reason") or "").strip()
+            if not is_clean and not reason:
+                tags = []
+                if has_human:
+                    tags.append("human")
+                if has_text:
+                    tags.append("text_or_graphic")
+                if not has_bird:
+                    tags.append("no_wild_bird")
+                reason = ",".join(tags) or "rejected_quality"
+
+            verdicts.append(
+                FrameAuditVerdict(
+                    index=t_num - 1,
+                    clean=is_clean,
+                    has_human=has_human,
+                    has_text_or_graphic=has_text,
+                    has_bird=has_bird,
+                    reason=reason,
+                )
+            )
+        return verdicts
+
+    async def audit_frames_zero_tolerance(
+        self,
+        *,
+        species: dict[str, Any],
+        frame_paths: Sequence[Path],
+        work_dir: Path,
+        audit_label: str = "audit",
+        batch_size: int = 16,
+        cancel_event: Optional[asyncio.Event] = None,
+        on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        cost_tracker: Optional[JobCostTracker] = None,
+    ) -> list[FrameAuditVerdict]:
+        """Run local blank/dark filter + batched 4x4 fail-closed Gemini Vision audit across all frames."""
+        total = len(frame_paths)
+        if total == 0:
+            return []
+
+        results: list[Optional[FrameAuditVerdict]] = [None] * total
+        pending_indices: list[int] = []
+
+        # Local zero-cost pass: reject missing or solid-black/blank transition frames immediately
+        for idx, fp in enumerate(frame_paths):
+            if not fp.exists() or await asyncio.to_thread(is_blank_or_dark_frame, fp):
+                results[idx] = FrameAuditVerdict(
+                    index=idx,
+                    clean=False,
+                    has_bird=False,
+                    reason="blank_or_black_frame",
+                )
+            else:
+                pending_indices.append(idx)
+
+        if not pending_indices:
+            return [r for r in results if r is not None]
+
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not api_key or api_key == "your_gemini_api_key_here":
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env")
+
+        client = genai.Client(api_key=api_key)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        step = max(1, min(16, int(batch_size)))
+
+        for b_num, offset in enumerate(range(0, len(pending_indices), step), start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Frame audit cancelled")
+
+            chunk_indices = pending_indices[offset : offset + step]
+            chunk_paths = [frame_paths[i] for i in chunk_indices]
+            sheet_path = work_dir / f"{audit_label}_sheet_{b_num:02d}.jpg"
+            await asyncio.to_thread(build_audit_sheet_9x16, chunk_paths, sheet_path)
+
+            prompt = self._build_tile_audit_prompt(species, len(chunk_paths))
+            image_bytes = sheet_path.read_bytes()
+
+            def _call(model_id: str) -> tuple[dict[str, Any], Any]:
+                response = client.models.generate_content(
+                    model=model_id,
+                    contents=[
+                        types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                        prompt,
+                    ],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.0,
+                    ),
+                )
+                raw_text = (response.text or "").strip()
+                if not raw_text:
+                    raise ValueError("Empty JSON response from Vision tile audit")
+                return json.loads(raw_text), response
+
+            (raw_payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
+                "vision",
+                _call,
+                cancel_event=cancel_event,
+                on_cooldown_wait=on_cooldown_wait,
+            )
+
+            if cost_tracker is not None:
+                c_cost = cost_tracker.record_response(
+                    stage="vision",
+                    model_id=model_used,
+                    response=raw_response,
+                    note=f"{audit_label}_batch#{b_num}({len(chunk_paths)}f)",
+                )
+                self.db.add_log(
+                    "INFO",
+                    "COST",
+                    f"Vision Audit [{audit_label} #{b_num}, {model_used}]: ${c_cost.total_cost_usd:.5f} "
+                    f"(~Rp {int(round(c_cost.total_cost_idr)):,}) [{c_cost.input_tokens:,} in / "
+                    f"{c_cost.text_output_tokens + c_cost.thoughts_tokens:,} out].",
+                )
+
+            parsed = self.parse_tile_audit_payload(raw_payload, len(chunk_paths))
+            for local_i, orig_idx in enumerate(chunk_indices):
+                v = parsed[local_i]
+                results[orig_idx] = FrameAuditVerdict(
+                    index=orig_idx,
+                    clean=v.clean,
+                    has_human=v.has_human,
+                    has_text_or_graphic=v.has_text_or_graphic,
+                    has_bird=v.has_bird,
+                    reason=v.reason,
+                )
+
+        return [
+            r
+            if r is not None
+            else FrameAuditVerdict(index=i, clean=False, has_bird=False, reason="unverified")
+            for i, r in enumerate(results)
+        ]
+
+    async def scrub_downloaded_clips(
+        self,
+        *,
+        species: dict[str, Any],
+        downloaded_clips: Sequence[Any],
+        job_dir: Path,
+        sample_step_sec: float = 2.0,
+        cancel_event: Optional[asyncio.Event] = None,
+        on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        cost_tracker: Optional[JobCostTracker] = None,
+    ) -> list[Any]:
+        """Densely sample EVERY downloaded HD clip (every 2.0s in 9:16) and carve out ONLY clean spans."""
+        if not downloaded_clips:
+            return []
+
+        from app.youtube_scout import DownloadedClipSegment
+
+        scrub_dir = job_dir / "scrub_audit"
+        scrub_dir.mkdir(parents=True, exist_ok=True)
+        ffmpeg_bin = resolve_binary_or_name("ffmpeg")
+        step = max(1.0, float(sample_step_sec))
+
+        # Extract 9:16 frames across every downloaded clip in 1 fast FFmpeg pass per clip
+        all_frame_paths: list[Path] = []
+        clip_frame_meta: list[tuple[int, list[tuple[float, int]]]] = []
+
+        for c_idx, clip in enumerate(downloaded_clips):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Clip scrubbing cancelled")
+
+            c_dir = scrub_dir / f"clip_{c_idx:02d}"
+            c_dir.mkdir(parents=True, exist_ok=True)
+            span_dur = max(0.0, float(clip.local_end_sec) - float(clip.local_start_sec))
+            if span_dur < 3.0:
+                continue
+
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{clip.local_start_sec:.3f}",
+                "-t",
+                f"{span_dur:.3f}",
+                "-i",
+                str(clip.file_path),
+                "-vf",
+                f"fps=1/{step:.2f},crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2,scale=270:480:flags=bilinear",
+                "-q:v",
+                "3",
+                str(c_dir / "f_%04d.jpg"),
+            ]
+            rc, _, _ = await run_tracked_subprocess(
+                cmd,
+                timeout=90.0,
+                cancel_event=cancel_event,
+            )
+            extracted = sorted(c_dir.glob("f_*.jpg"))
+            if rc != 0 or not extracted:
+                continue
+
+            entries: list[tuple[float, int]] = []
+            for k, fp in enumerate(extracted):
+                ts = min(clip.local_end_sec, clip.local_start_sec + (k + 0.5) * step)
+                global_idx = len(all_frame_paths)
+                all_frame_paths.append(fp)
+                entries.append((round(ts, 3), global_idx))
+            clip_frame_meta.append((c_idx, entries))
+
+        if not all_frame_paths:
+            return []
+
+        self.db.add_log(
+            "INFO",
+            "VISION",
+            f"Zero-tolerance dense scrub: auditing {len(all_frame_paths)} 9:16 frames (every {step:.1f}s) "
+            f"across {len(clip_frame_meta)} downloaded HD clip(s)...",
+        )
+
+        verdicts = await self.audit_frames_zero_tolerance(
+            species=species,
+            frame_paths=all_frame_paths,
+            work_dir=scrub_dir,
+            audit_label="hd_scrub",
+            batch_size=16,
+            cancel_event=cancel_event,
+            on_cooldown_wait=on_cooldown_wait,
+            cost_tracker=cost_tracker,
+        )
+
+        dirty_humans = sum(1 for v in verdicts if v.has_human)
+        dirty_text = sum(1 for v in verdicts if v.has_text_or_graphic)
+        dirty_total = sum(1 for v in verdicts if not v.clean)
+
+        cleaned_segments: list[DownloadedClipSegment] = []
+        for c_idx, entries in clip_frame_meta:
+            clip = downloaded_clips[c_idx]
+            timestamps = [ts for ts, _ in entries]
+            flags = [verdicts[g_idx].clean for _, g_idx in entries]
+
+            clean_spans = carve_clean_spans_from_verdicts(
+                timestamps,
+                flags,
+                clip_start=float(clip.local_start_sec),
+                clip_end=float(clip.local_end_sec),
+                step_sec=step,
+                min_span_sec=self.min_continuous_clip_sec,
+                dirty_boundary_margin_sec=0.65,
+            )
+            for sp_start, sp_end in clean_spans:
+                cleaned_segments.append(
+                    DownloadedClipSegment(
+                        file_path=clip.file_path,
+                        video_id=clip.video_id,
+                        action_tag=clip.action_tag,
+                        visual_quality_score=clip.visual_quality_score,
+                        local_start_sec=sp_start,
+                        local_end_sec=sp_end,
+                        source_start_sec=clip.source_start_sec + (sp_start - clip.local_start_sec),
+                        source_end_sec=clip.source_start_sec + (sp_end - clip.local_start_sec),
+                    )
+                )
+
+        safe_cleanup(scrub_dir)
+        clean_total_sec = sum(c.duration for c in cleaned_segments)
+        self.db.add_log(
+            "INFO" if clean_total_sec >= 15.0 else "WARNING",
+            "VISION",
+            f"Dense scrub complete: rejected {dirty_total}/{len(verdicts)} dirty frame(s) "
+            f"(human={dirty_humans}, text/graphic={dirty_text}) -> kept {len(cleaned_segments)} verified-clean "
+            f"sub-clip(s) totaling {clean_total_sec:.1f}s.",
+        )
+        return cleaned_segments
+
+    async def audit_rendered_shots(
+        self,
+        *,
+        species: dict[str, Any],
+        shot_paths: Sequence[Path],
+        shot_durations: Sequence[float],
+        job_dir: Path,
+        cancel_event: Optional[asyncio.Event] = None,
+        on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        cost_tracker: Optional[JobCostTracker] = None,
+    ) -> dict[int, tuple[bool, str]]:
+        """Final pre-burn-in audit: inspect 3 frames (start, middle, end) of EVERY Pass 1 rendered shot."""
+        if not shot_paths:
+            return {}
+
+        audit_dir = job_dir / "shot_audit"
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        ffmpeg_bin = resolve_binary_or_name("ffmpeg")
+
+        all_frames: list[Path] = []
+        shot_frame_ranges: list[tuple[int, list[int]]] = []
+
+        for s_idx, (sp, dur) in enumerate(zip(shot_paths, shot_durations)):
+            safe_dur = max(0.8, float(dur))
+            probe_times = [
+                min(0.25, safe_dur * 0.15),
+                safe_dur * 0.50,
+                max(safe_dur * 0.85, safe_dur - 0.25),
+            ]
+            indices: list[int] = []
+            for p_i, ts in enumerate(probe_times):
+                out_jpg = audit_dir / f"s{s_idx:03d}_p{p_i}.jpg"
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{ts:.3f}",
+                    "-i",
+                    str(sp),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=270:480:flags=bilinear",
+                    "-q:v",
+                    "3",
+                    str(out_jpg),
+                ]
+                await run_tracked_subprocess(cmd, timeout=20.0, cancel_event=cancel_event)
+                indices.append(len(all_frames))
+                all_frames.append(out_jpg)
+            shot_frame_ranges.append((s_idx, indices))
+
+        self.db.add_log(
+            "INFO",
+            "VISION",
+            f"Final shot gate: auditing {len(all_frames)} frames (3 per shot x {len(shot_paths)} shots) "
+            f"for zero humans & zero source text/graphics...",
+        )
+
+        verdicts = await self.audit_frames_zero_tolerance(
+            species=species,
+            frame_paths=all_frames,
+            work_dir=audit_dir,
+            audit_label="shot_gate",
+            batch_size=16,
+            cancel_event=cancel_event,
+            on_cooldown_wait=on_cooldown_wait,
+            cost_tracker=cost_tracker,
+        )
+        safe_cleanup(audit_dir)
+
+        shot_status: dict[int, tuple[bool, str]] = {}
+        for s_idx, idxs in shot_frame_ranges:
+            bad = [verdicts[i] for i in idxs if not verdicts[i].clean]
+            if bad:
+                reasons = list(dict.fromkeys(b.reason for b in bad if b.reason))
+                shot_status[s_idx] = (False, "; ".join(reasons) or "dirty_frame")
+            else:
+                shot_status[s_idx] = (True, "")
+        return shot_status

@@ -16,7 +16,7 @@ from app.quota_guard import GlobalAutoStopError, QuotaGuard
 from app.script_tts_engine import ScriptTTSEngine
 from app.species_manager import SpeciesManager
 from app.subtitle_engine import SubtitleEngine
-from app.video_renderer import VideoRenderer
+from app.video_renderer import DirtyFootageRejectedError, VideoRenderer
 from app.youtube_scout import YouTubeScout
 
 STATE_IDLE = "IDLE"
@@ -439,6 +439,39 @@ class StudioWorker:
             self.db.add_log("WARNING", "SCOUT", f"Skipped [{name}]: {reason}")
             return
 
+        # 2b. Dense Zero-Tolerance Scrubbing of ALL downloaded HD clips (every 2.0s in 9:16)
+        # Carves out ANY human face, hardcoded text, watermark, equalizer bar, or black screen BEFORE script/TTS/render.
+        if hasattr(self.vision_judge, "scrub_downloaded_clips"):
+            self._set_status(
+                state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
+                stage="ZERO-LEAK HD SCRUB",
+                banner=f"Scrubbing downloaded HD clips (every 2s) to block humans & source text for {name}...",
+            )
+            downloaded_clips = await self.vision_judge.scrub_downloaded_clips(
+                species=species,
+                downloaded_clips=downloaded_clips,
+                job_dir=job_dir,
+                sample_step_sec=2.0,
+                cancel_event=self._cancel_event,
+                on_cooldown_wait=self._handle_cooldown_wait,
+                cost_tracker=cost_tracker,
+            )
+            downloaded_total = sum(c.duration for c in downloaded_clips)
+            if not downloaded_clips or downloaded_total < 15.0:
+                reason = (
+                    f"Rejected after zero-leak HD scrub: only {downloaded_total:.1f}s of pure bird footage "
+                    f"remained after removing humans/text/graphics."
+                )
+                self.db.mark_species_skipped(species["id"], reason)
+                self.db.add_log("WARNING", "VISION", f"Skipped [{name}]: {reason}")
+                if cost_tracker.summary()["total_api_calls"] > 0:
+                    self.db.add_log(
+                        "INFO",
+                        "COST",
+                        f"Attempt API cost for skipped [{name}]: {cost_tracker.format_summary_line()}",
+                    )
+                return
+
         # 3. Audio-First Step A: 6-Segment Documentary Scriptwriter (Script Pool)
         self._set_status(
             state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
@@ -496,25 +529,40 @@ class StudioWorker:
         )
         vision_models_str = ", ".join(acc_result.vision_models_used) or "vision-pool"
         source_ids = [c.video_id for c in acc_result.accepted_candidates]
-        api_cost_summary = cost_tracker.summary()
 
-        render_out = await self.video_renderer.render_final_short(
-            species=species,
-            script=script,
-            aligned_segments=sub_result.aligned_segments,
-            downloaded_clips=downloaded_clips,
-            master_wav_path=narration.master_wav_path,
-            ass_path=sub_result.ass_path,
-            audio_duration_sec=effective_audio_dur,
-            job_dir=job_dir,
-            clean_score_avg=acc_result.weighted_clean_percent,
-            candidates_used=len(acc_result.accepted_candidates),
-            source_video_ids=source_ids,
-            vision_model_used=vision_models_str,
-            tts_engine_used=narration.tts_engine_used,
-            api_cost_summary=api_cost_summary,
-            cancel_event=self._cancel_event,
-        )
+        try:
+            render_out = await self.video_renderer.render_final_short(
+                species=species,
+                script=script,
+                aligned_segments=sub_result.aligned_segments,
+                downloaded_clips=downloaded_clips,
+                master_wav_path=narration.master_wav_path,
+                ass_path=sub_result.ass_path,
+                audio_duration_sec=effective_audio_dur,
+                job_dir=job_dir,
+                clean_score_avg=acc_result.weighted_clean_percent,
+                candidates_used=len(acc_result.accepted_candidates),
+                source_video_ids=source_ids,
+                vision_model_used=vision_models_str,
+                tts_engine_used=narration.tts_engine_used,
+                vision_judge=self.vision_judge,
+                cost_tracker=cost_tracker,
+                on_cooldown_wait=self._handle_cooldown_wait,
+                cancel_event=self._cancel_event,
+            )
+        except DirtyFootageRejectedError as dirty_exc:
+            self.db.mark_species_skipped(species["id"], str(dirty_exc))
+            self.db.add_log("WARNING", "VISION", f"Aborted render for [{name}]: {dirty_exc}")
+            if cost_tracker.summary()["total_api_calls"] > 0:
+                self.db.add_log(
+                    "INFO",
+                    "COST",
+                    f"Attempt API cost for aborted [{name}]: {cost_tracker.format_summary_line()}",
+                )
+            return
+
+        # Recompute final cost summary AFTER final Pass 1 shot gate
+        api_cost_summary = cost_tracker.summary()
 
         # 7. Persist completion and render_history (including per-job API cost) to SQLite
         self.db.record_render_history(

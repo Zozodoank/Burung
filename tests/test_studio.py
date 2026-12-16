@@ -959,3 +959,71 @@ def test_job_cost_tracker_and_db_cost_persistence(tmp_path: Path) -> None:
     assert abs(recent[0]["api_cost_usd"] - summary["total_cost_usd"]) < 1e-5
     assert recent[0]["api_tokens_in"] == 2400
     assert recent[0]["api_tokens_out"] == 2900
+
+
+def test_zero_leak_frame_carving_blank_detection_and_fail_closed_parser(tmp_path: Path) -> None:
+    """Verify blank detection, fail-closed tile audit parsing, and clean-span carving around dirty frames."""
+    from app.vision_judge import (
+        build_audit_sheet_9x16,
+        carve_clean_spans_from_verdicts,
+        is_blank_or_dark_frame,
+    )
+
+    # 1. Local blank/dark detector catches solid black screens & flat cards, passes rich frames
+    black_img = tmp_path / "black.jpg"
+    Image.new("RGB", (270, 480), color=(2, 2, 2)).save(black_img, format="JPEG")
+    assert is_blank_or_dark_frame(black_img) is True
+
+    rich_img = tmp_path / "bird.jpg"
+    im = Image.new("RGB", (270, 480), color=(40, 95, 50))
+    d = ImageDraw.Draw(im)
+    d.ellipse([50, 120, 220, 340], fill=(210, 180, 90))
+    im.save(rich_img, format="JPEG")
+    assert is_blank_or_dark_frame(rich_img) is False
+
+    # 2. 5x5 contact sheet preserves exact 1080x1920 size; audit sheet composes cleanly
+    frames_25 = [(float(i * 4), rich_img) for i in range(25)]
+    sheet_25, hashes_25 = build_contact_sheet_9x16(frames_25, tmp_path / "grid25.jpg")
+    with Image.open(sheet_25) as s25:
+        assert s25.size == (1080, 1920)
+    assert len(hashes_25) == 25
+
+    audit_sheet = build_audit_sheet_9x16([rich_img, black_img, rich_img], tmp_path / "audit.jpg")
+    assert audit_sheet.exists()
+
+    # 3. Fail-closed parser: missing tile, human=True, text=True, or has_bird=False MUST reject
+    parsed = VisionJudge.parse_tile_audit_payload(
+        {
+            "tiles": [
+                {"tile": 1, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": True, "reason": ""},
+                {"tile": 2, "clean": True, "has_human": True, "has_text_or_graphic": False, "has_bird": True, "reason": "man in hat"},
+                {"tile": 3, "clean": True, "has_human": False, "has_text_or_graphic": True, "has_bird": True, "reason": "text overlay"},
+                {"tile": 4, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": False, "reason": "coin only"},
+                # tile 5 intentionally omitted -> MUST fail closed!
+            ]
+        },
+        tile_count=5,
+    )
+    assert [v.clean for v in parsed] == [True, False, False, False, False]
+    assert parsed[1].has_human is True
+    assert parsed[2].has_text_or_graphic is True
+    assert parsed[4].reason == "unverified_missing_tile"
+
+    # 4. Clean span carving amputates dirty middle section with 0.65s inward safety margin
+    # 12 frames spaced 2.0s apart across [0.0, 24.0]: dirty at indices 4, 5 (9.0s, 11.0s)
+    timestamps = [1.0 + i * 2.0 for i in range(12)]
+    flags = [True, True, True, True, False, False, True, True, True, True, True, True]
+    spans = carve_clean_spans_from_verdicts(
+        timestamps,
+        flags,
+        clip_start=0.0,
+        clip_end=24.0,
+        step_sec=2.0,
+        min_span_sec=3.5,
+        dirty_boundary_margin_sec=0.65,
+    )
+    assert len(spans) == 2
+    # Left span stops safely BEFORE dirty frame at 9.0s (<= 7.0 - 0.65 = 6.35)
+    assert spans[0] == (0.0, 6.35)
+    # Right span starts safely AFTER dirty frame at 11.0s (>= 13.0 + 0.65 = 13.65)
+    assert spans[1] == (13.65, 24.0)

@@ -43,6 +43,40 @@ FORBIDDEN_TITLE_KEYWORDS: tuple[str, ...] = (
     "in cage",
     "for sale",
     "#shorts",
+    # Talking-head / presenter / vlog / text-heavy / music-visualizer rejections
+    "vlog",
+    "reaction",
+    "review",
+    "interview",
+    "explained",
+    "top 10",
+    "top 5",
+    "facts about",
+    "tier list",
+    "behind the scenes",
+    "presenter",
+    "photographer",
+    "photography",
+    "how to film",
+    "camera",
+    "nikon",
+    "canon",
+    "sony",
+    "relaxing music",
+    "sleep music",
+    "meditation",
+    "soundscape",
+    "visualizer",
+    "waveform",
+    "lyrics",
+    "subtitled",
+    "with subtitles",
+    "podcast",
+    "backyard",
+    "farm",
+    "breeding",
+    "coop",
+    "pet bird",
 )
 
 
@@ -381,13 +415,15 @@ class YouTubeScout:
         candidate: ScoutCandidateMeta,
         job_dir: Path,
         cancel_event: Optional[asyncio.Event] = None,
+        num_frames: int = 25,
     ) -> list[tuple[float, Path]]:
-        """Extract 16 evenly spaced frames (5%-95%) from low-res stream URL, with 360p temp fallback."""
+        """Extract 25 evenly spaced frames (3%-97%) from low-res stream URL, with 360p temp fallback."""
         frames_dir = job_dir / f"frames_{candidate.video_id}"
         frames_dir.mkdir(parents=True, exist_ok=True)
+        count = max(16, int(num_frames))
         timestamps = [
-            round(candidate.duration_sec * (0.05 + (0.90 * idx / 15.0)), 2)
-            for idx in range(16)
+            round(candidate.duration_sec * (0.03 + (0.94 * idx / max(1, count - 1))), 2)
+            for idx in range(count)
         ]
 
         stream_url = candidate.lowres_stream_url or await self._resolve_lowres_stream_url(
@@ -396,7 +432,7 @@ class YouTubeScout:
         extracted: list[tuple[float, Path]] = []
 
         if stream_url:
-            sem = asyncio.Semaphore(4)
+            sem = asyncio.Semaphore(5)
 
             async def _grab_remote(idx: int, ts: float) -> Optional[tuple[float, Path]]:
                 out_jpg = frames_dir / f"f_{idx:02d}.jpg"
@@ -441,12 +477,13 @@ class YouTubeScout:
             )
             extracted = [r for r in results if r is not None]
 
-        # Fallback ONLY if direct stream seeking was blocked/failed (< 12 frames extracted)
-        if len(extracted) < 12:
+        # Fallback ONLY if direct stream seeking was blocked/failed (< 70% frames extracted)
+        min_direct = max(12, int(count * 0.7))
+        if len(extracted) < min_direct:
             self.db.add_log(
                 "INFO",
                 "SCOUT",
-                f"Direct low-res stream seek yielded {len(extracted)}/16 frames for {candidate.video_id}; "
+                f"Direct low-res stream seek yielded {len(extracted)}/{count} frames for {candidate.video_id}; "
                 f"using temporary 360p fallback...",
             )
             temp_360_tpl = job_dir / f"lowres_{candidate.video_id}.%(ext)s"
@@ -628,17 +665,17 @@ class YouTubeScout:
             self.db.add_log(
                 "INFO",
                 "SCOUT",
-                f"Sampling 16 low-res frames ({cand.max_height}p HD available): "
+                f"Sampling 25 low-res frames ({cand.max_height}p HD available): "
                 f"[{cand.video_id}] {cand.title[:70]}",
             )
             frames = await self._extract_16_frames_lowres(
-                cand, job_dir, cancel_event=cancel_event
+                cand, job_dir, cancel_event=cancel_event, num_frames=25
             )
-            if len(frames) < 8:
+            if len(frames) < 12:
                 self.db.add_log(
                     "WARNING",
                     "SCOUT",
-                    f"Skipping {cand.video_id}: extracted only {len(frames)}/16 frames.",
+                    f"Skipping {cand.video_id}: extracted only {len(frames)}/25 frames.",
                 )
                 continue
 
@@ -859,8 +896,14 @@ class YouTubeScout:
                 safe_cleanup(clip_file)
                 continue
 
-            # Map the clean interior region inside the padded downloaded file
-            lead_trim = min(max(0.0, clip.start_sec - pad_start), max(0.0, actual_dur - 3.5))
+            # Map the clean interior region inside the padded downloaded file,
+            # accounting for any leading keyframe overshoot from fast stream-copy.
+            expected_padded = max(0.0, pad_end - pad_start)
+            keyframe_overshoot = max(0.0, actual_dur - expected_padded) if actual_dur > expected_padded + 0.5 else 0.0
+            lead_trim = min(
+                max(0.0, (clip.start_sec - pad_start) + keyframe_overshoot),
+                max(0.0, actual_dur - 3.5),
+            )
             desired_len = clip.end_sec - clip.start_sec
             local_end = min(actual_dur, lead_trim + desired_len)
             if local_end - lead_trim < 3.0:

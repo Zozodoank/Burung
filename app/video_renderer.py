@@ -39,6 +39,10 @@ from app.youtube_scout import DownloadedClipSegment
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
 
 
+class DirtyFootageRejectedError(RuntimeError):
+    """Raised when Pass 1 zero-tolerance shot audit finds zero verified-clean shots."""
+
+
 @dataclass(frozen=True)
 class EncoderProfile:
     codec: str
@@ -855,6 +859,9 @@ class VideoRenderer:
         vision_model_used: str,
         tts_engine_used: str,
         api_cost_summary: Optional[dict[str, Any]] = None,
+        vision_judge: Any = None,
+        cost_tracker: Any = None,
+        on_cooldown_wait: Any = None,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> RenderOutput:
         """Render standardized 1440x2560 video synced to audio segments, mix 2-3 audio layers, extract cover."""
@@ -941,9 +948,130 @@ class VideoRenderer:
                 hook_shot_path = shot_out
                 hook_shot_dur = shot.duration
 
+        # Final zero-tolerance shot gate BEFORE cover extraction and Pass 2 burn-in:
+        # audit 3 frames (start/middle/end) of EVERY rendered shot so NO human face or source text can slip in.
+        shot_durations = [s.duration for s in planned_shots]
+        verified_clean_indices = list(range(len(rendered_shot_paths)))
+        if vision_judge is not None and hasattr(vision_judge, "audit_rendered_shots"):
+            shot_verdicts = await vision_judge.audit_rendered_shots(
+                species=species,
+                shot_paths=rendered_shot_paths,
+                shot_durations=shot_durations,
+                job_dir=job_dir,
+                cancel_event=cancel_event,
+                on_cooldown_wait=on_cooldown_wait,
+                cost_tracker=cost_tracker,
+            )
+            verified_clean_indices = [i for i, (ok, _) in sorted(shot_verdicts.items()) if ok]
+            dirty_entries = [(i, reason) for i, (ok, reason) in sorted(shot_verdicts.items()) if not ok]
+
+            if dirty_entries:
+                if not verified_clean_indices:
+                    reasons_str = "; ".join(f"shot#{i + 1}:{r}" for i, r in dirty_entries[:4])
+                    raise DirtyFootageRejectedError(
+                        f"All {len(rendered_shot_paths)} rendered shots failed zero-leak human/text gate ({reasons_str})."
+                    )
+
+                self.db.add_log(
+                    "WARNING",
+                    "RENDER",
+                    f"Zero-leak shot gate flagged {len(dirty_entries)}/{len(rendered_shot_paths)} shot(s) "
+                    f"with human/text/artifact -> replacing automatically from {len(verified_clean_indices)} verified-clean shot(s)...",
+                )
+                donor_cursor = 0
+                for d_idx, reason in dirty_entries:
+                    # Pick a verified-clean donor shot that differs from adjacent neighbors when possible
+                    donor_idx = verified_clean_indices[donor_cursor % len(verified_clean_indices)]
+                    donor_cursor += 1
+                    donor_path = rendered_shot_paths[donor_idx]
+                    donor_dur = shot_durations[donor_idx]
+                    target_dur = shot_durations[d_idx]
+                    repl_out = shots_dir / f"shot_{d_idx:03d}_clean_repl.mp4"
+
+                    repl_in: list[str] = []
+                    if donor_dur + 0.05 < target_dur:
+                        repl_in.extend(["-stream_loop", "-1"])
+                    repl_in.extend(["-i", str(donor_path)])
+
+                    repl_cmd: list[str] = [
+                        ffmpeg_bin,
+                        "-y",
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        *self.encoder.global_input_args,
+                        *repl_in,
+                        "-t",
+                        f"{target_dur:.3f}",
+                        "-an",
+                    ]
+                    if self.encoder.vf_suffix:
+                        repl_cmd.extend(["-vf", self.encoder.vf_suffix.lstrip(",")])
+                    repl_cmd.extend(self.encoder.effective_intermediate_args())
+                    if self.encoder.output_pix_fmt:
+                        repl_cmd.extend(["-pix_fmt", self.encoder.output_pix_fmt])
+                    repl_cmd.extend(["-r", str(self.fps), str(repl_out)])
+
+                    r_rc, _, r_err = await run_tracked_subprocess(
+                        repl_cmd,
+                        timeout=120.0,
+                        cancel_event=cancel_event,
+                    )
+                    if r_rc != 0 or not repl_out.exists():
+                        # CPU fallback for replacement re-time
+                        cpu_cmd = [
+                            ffmpeg_bin,
+                            "-y",
+                            "-nostdin",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            *repl_in,
+                            "-t",
+                            f"{target_dur:.3f}",
+                            "-an",
+                            *CPU_FALLBACK_ENCODER.effective_intermediate_args(),
+                            "-pix_fmt",
+                            "yuv420p",
+                            "-r",
+                            str(self.fps),
+                            str(repl_out),
+                        ]
+                        r_rc, _, r_err = await run_tracked_subprocess(
+                            cpu_cmd,
+                            timeout=120.0,
+                            cancel_event=cancel_event,
+                        )
+                    if r_rc != 0 or not repl_out.exists():
+                        raise RuntimeError(
+                            f"Failed to replace dirty shot #{d_idx + 1}: {r_err.strip()[:160]}"
+                        )
+
+                    rendered_shot_paths[d_idx] = repl_out
+                    self.db.add_log(
+                        "INFO",
+                        "RENDER",
+                        f"Replaced dirty shot #{d_idx + 1} ({reason}) with verified-clean shot #{donor_idx + 1} ({target_dur:.1f}s).",
+                    )
+            else:
+                self.db.add_log(
+                    "INFO",
+                    "VISION",
+                    f"Final shot gate PASSED 100% ({len(rendered_shot_paths)}/{len(rendered_shot_paths)} shots clean: 0 humans, 0 source text).",
+                )
+
+        # Guarantee cover.jpg comes strictly from a verified-clean shot (preferring hook_behavior)
+        hook_shot_path = None
+        for idx in verified_clean_indices:
+            if planned_shots[idx].action_tag == "hook_behavior":
+                hook_shot_path = rendered_shot_paths[idx]
+                hook_shot_dur = shot_durations[idx]
+                break
         if hook_shot_path is None:
-            hook_shot_path = rendered_shot_paths[0]
-            hook_shot_dur = planned_shots[0].duration
+            best_idx = verified_clean_indices[0] if verified_clean_indices else 0
+            hook_shot_path = rendered_shot_paths[best_idx]
+            hook_shot_dur = shot_durations[best_idx]
 
         # Prepare final deliverables directory: output/{YYYYMMDD}_{slug}/
         slug = slugify(species["common_name"])
@@ -1092,6 +1220,22 @@ class VideoRenderer:
         )
         caption_path.write_text(caption_file_text, encoding="utf-8")
 
+        final_cost_summary = (
+            cost_tracker.summary()
+            if cost_tracker is not None
+            else (
+                api_cost_summary
+                or {
+                    "total_cost_usd": 0.0,
+                    "total_cost_idr": 0.0,
+                    "total_api_calls": 0,
+                    "total_input_tokens": 0,
+                    "total_output_tokens": 0,
+                    "by_stage": {},
+                }
+            )
+        )
+
         metadata_payload = {
             "title": script.title,
             "description": caption_copy_block,
@@ -1118,14 +1262,7 @@ class VideoRenderer:
             "cta": {
                 "overlay": script.cta_overlay,
             },
-            "api_cost": api_cost_summary or {
-                "total_cost_usd": 0.0,
-                "total_cost_idr": 0.0,
-                "total_api_calls": 0,
-                "total_input_tokens": 0,
-                "total_output_tokens": 0,
-                "by_stage": {},
-            },
+            "api_cost": final_cost_summary,
             "technical": {
                 "resolution": f"{self.width}x{self.height}",
                 "fps": self.fps,
