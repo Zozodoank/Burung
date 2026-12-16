@@ -332,15 +332,26 @@ def test_whisper_aligner_ass_generator_and_audio_first_shot_planner(tmp_path: Pa
             assert aligned[i].seg_start == aligned[i - 1].seg_end
     assert abs(sum(a.seg_duration for a in aligned) - total_dur) < 0.02
 
-    # Verify phrase grouping (3-5 words per card) & .ass file generation
+    # Verify phrase grouping (3-5 words per card) & .ass file generation (enlarged font 64, SAME MarginV=430 position)
     phrases = group_words_into_phrases(words, min_words=3, max_words=5)
     assert len(phrases) > 10
-    ass_path = generate_ass_subtitles(words, tmp_path / "subtitles.ass", fallback_segments=aligned)
+    ass_path = generate_ass_subtitles(
+        words,
+        tmp_path / "subtitles.ass",
+        fallback_segments=aligned,
+        video_hook="Talons Stronger Than Grizzly Claws",
+        cta_overlay="Like for the Eagle · Subscribe for More",
+        total_audio_duration=total_dur,
+    )
     ass_content = ass_path.read_text(encoding="utf-8")
     assert "PlayResX: 1440" in ass_content
     assert "PlayResY: 2560" in ass_content
-    assert ",54,&H00F5F5F5," in ass_content
-    assert ",1,2.5,1.5,2,110,110,430,1" in ass_content
+    assert ",64,&H00F5F5F5," in ass_content
+    assert ",1,3.0,1.8,2,110,110,430,1" in ass_content
+    assert "Style: HookBanner," in ass_content
+    assert "Style: CTA," in ass_content
+    assert "TALONS STRONGER THAN GRIZZLY CLAWS" in ass_content
+    assert "LIKE FOR THE EAGLE" in ass_content
 
     # Verify shot splitting stays within 3.8-5.5s (<= 6.0s) and matches exact duration
     for seg in aligned:
@@ -388,6 +399,7 @@ def test_whisper_aligner_ass_generator_and_audio_first_shot_planner(tmp_path: Pa
         title="Gentle Giants of the Pantanal: The Hyacinth Macaw",
         scientific_name="Anodorhynchus hyacinthinus",
         category="parrot",
+        hook_text="Beaks Strong Enough to Crack Coconuts",
     )
     assert titled_out.exists()
     with Image.open(titled_out) as thumb_img:
@@ -549,7 +561,7 @@ def test_ubuntu_font_discovery_and_ass_subtitles(tmp_path: Path) -> None:
         tmp_path / "ubuntu_sub.ass",
     )
     text = ass_path.read_text(encoding="utf-8")
-    assert f"Style: Default,{font_name},54," in text
+    assert f"Style: Default,{font_name},64," in text
     assert "Segoe UI" not in text
 
 
@@ -798,3 +810,152 @@ def test_youtube_scout_resolves_relative_cookies_path(tmp_path: Path, monkeypatc
         assert cmd[cmd.index("--cookies") + 1] == str(dummy_cookie)
     finally:
         safe_cleanup(dummy_cookie)
+
+
+def test_dynamic_hook_cta_rotation_and_fallbacks(tmp_path: Path) -> None:
+    """Verify dynamic hook & CTA archetypes rotate without consecutive repetition and always enforce CTA."""
+    from app.script_tts_engine import (
+        CTA_ANGLES,
+        HOOK_ARCHETYPES,
+        ScriptTTSEngine,
+        _build_fallback_cta_overlay,
+        _build_fallback_thumbnail_hook,
+        _ensure_closing_has_cta,
+        _sanitize_short_overlay,
+    )
+
+    assert len(HOOK_ARCHETYPES) >= 6
+    assert len(CTA_ANGLES) >= 4
+
+    db = DatabaseManager(tmp_path / "studio.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    eng = ScriptTTSEngine(db=db, quota_guard=qg)
+
+    prev_hook = None
+    prev_cta = None
+    seen_hooks: set[str] = set()
+    for _ in range(12):
+        hook, cta = eng._pick_dynamic_styles()
+        assert hook[0] != prev_hook
+        assert cta[0] != prev_cta
+        prev_hook = hook[0]
+        prev_cta = cta[0]
+        seen_hooks.add(hook[0])
+    assert len(seen_hooks) >= 3
+
+    species = {"common_name": "Peregrine Falcon", "scientific_name": "Falco peregrinus", "category": "raptor"}
+    closing = _ensure_closing_has_cta("The falcon vanishes over the cliff.", species)
+    assert "like" in closing.lower() and "subscribe" in closing.lower()
+
+    thumb_hook = _build_fallback_thumbnail_hook(species, "Built for 240 mph dives. Watch closely.")
+    assert 3 <= len(thumb_hook.split()) <= 6
+    cta_badge = _build_fallback_cta_overlay(species, "wonder_invite")
+    assert "LIKE" in cta_badge and "SUBSCRIBE" in cta_badge
+    assert _sanitize_short_overlay(' "Too many words in this super long banner hook here" ', max_words=5) == "Too many words in this"
+
+
+def test_job_cost_tracker_and_db_cost_persistence(tmp_path: Path) -> None:
+    """Verify per-job Gemini API cost calculation (Vision + Script + TTS + Local) and SQLite KPIs."""
+    from types import SimpleNamespace
+
+    from app.cost_tracker import JobCostTracker
+
+    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    tracker = JobCostTracker(pricing_config=cfg.get("api_pricing"))
+
+    # 1. Vision call: 1,500 input, 400 output on gemini-3.5-flash-lite ($0.30/1M in, $2.50/1M out)
+    fake_vision_resp = SimpleNamespace(
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=1500,
+            cached_content_token_count=0,
+            candidates_token_count=400,
+            thoughts_token_count=0,
+            candidates_tokens_details=None,
+        )
+    )
+    v_cost = tracker.record_response(stage="vision", model_id="gemini-3.5-flash-lite", response=fake_vision_resp)
+    expected_v = (1500 / 1_000_000) * 0.30 + (400 / 1_000_000) * 2.50
+    assert abs(v_cost.total_cost_usd - expected_v) < 1e-6
+
+    # 2. Script call: 600 input, 350 text output, 150 thoughts on gemini-3.8-flash ($0.75/1M in, $3.75/1M out)
+    fake_script_resp = SimpleNamespace(
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=600,
+            cached_content_token_count=0,
+            candidates_token_count=350,
+            thoughts_token_count=150,
+            candidates_tokens_details=None,
+        )
+    )
+    s_cost = tracker.record_response(stage="script", model_id="gemini-3.8-flash", response=fake_script_resp)
+    expected_s = (600 / 1_000_000) * 0.75 + ((350 + 150) / 1_000_000) * 3.75
+    assert abs(s_cost.total_cost_usd - expected_s) < 1e-6
+
+    # 3. TTS call: 300 input, 2,000 audio output on gemini-3.8-flash-tts ($0.50/1M in, $9.00/1M audio out)
+    fake_tts_resp = SimpleNamespace(
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=300,
+            cached_content_token_count=0,
+            candidates_token_count=2000,
+            thoughts_token_count=0,
+            candidates_tokens_details=[SimpleNamespace(modality="AUDIO", token_count=2000)],
+        )
+    )
+    t_cost = tracker.record_response(
+        stage="tts",
+        model_id="gemini-3.8-flash-tts",
+        response=fake_tts_resp,
+        audio_duration_sec=80.0,
+    )
+    expected_t = (300 / 1_000_000) * 0.50 + (2000 / 1_000_000) * 9.00
+    assert abs(t_cost.total_cost_usd - expected_t) < 1e-6
+    assert t_cost.audio_output_tokens == 2000
+
+    summary = tracker.summary()
+    assert summary["total_api_calls"] == 3
+    assert summary["total_input_tokens"] == 2400
+    assert summary["total_output_tokens"] == 2900
+    assert abs(summary["total_cost_usd"] - (expected_v + expected_s + expected_t)) < 1e-5
+    assert summary["total_cost_idr"] > 0
+    assert set(summary["by_stage"].keys()) == {"vision", "script", "tts"}
+
+    # 4. Local free TTS tracker should record $0.00
+    local_tracker = JobCostTracker(pricing_config=cfg.get("api_pricing"))
+    local_entry = local_tracker.record_local_free(stage="tts", engine="kokoro-82m")
+    assert local_entry.total_cost_usd == 0.0
+
+    # 5. SQLite persistence & KPI aggregation
+    db = DatabaseManager(tmp_path / "cost_studio.db")
+    db.initialize()
+    db.seed_initial_species()
+    mp4 = tmp_path / "eagle.mp4"
+    meta = tmp_path / "metadata.json"
+    cover = tmp_path / "cover.jpg"
+    mp4.write_bytes(b"00")
+    cover.write_bytes(b"00")
+    meta.write_text(json.dumps({"title": "Test", "api_cost": summary}), encoding="utf-8")
+
+    rid = db.record_render_history(
+        species_id=1,
+        mp4_path=mp4,
+        metadata_path=meta,
+        cover_path=cover,
+        duration_sec=80.0,
+        clean_score_avg=72.0,
+        candidates_used=1,
+        vision_model_used="gemini-3.5-flash-lite",
+        script_model_used="gemini-3.8-flash",
+        tts_engine_used="gemini-3.8-flash-tts",
+        encoder_used="libx264",
+        api_cost_summary=summary,
+    )
+    assert rid > 0
+    kpis = db.get_kpis()
+    assert abs(kpis["api_cost_today_usd"] - summary["total_cost_usd"]) < 1e-5
+    assert abs(kpis["avg_cost_per_job_usd"] - summary["total_cost_usd"]) < 1e-5
+    recent = db.get_recent_outputs(5)
+    assert len(recent) == 1
+    assert abs(recent[0]["api_cost_usd"] - summary["total_cost_usd"]) < 1e-5
+    assert recent[0]["api_tokens_in"] == 2400
+    assert recent[0]["api_tokens_out"] == 2900

@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional, Sequence
 import imagehash
 
 from app import PROJECT_ROOT, resolve_binary, resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
+from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.vision_judge import (
     AccumulationResult,
@@ -528,6 +529,7 @@ class YouTubeScout:
         cancel_event: Optional[asyncio.Event] = None,
         on_inspector_update: Optional[Callable[[dict[str, Any]], None]] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        cost_tracker: Optional[JobCostTracker] = None,
     ) -> AccumulationResult:
         """Stage 1: Search YouTube, sample 9:16 grids, phash dedup, and accumulate up to 4 candidates."""
         queries = self.build_queries(species)
@@ -710,6 +712,7 @@ class YouTubeScout:
                 sampled_timestamps=sampled_ts,
                 cancel_event=cancel_event,
                 on_cooldown_wait=on_cooldown_wait,
+                cost_tracker=cost_tracker,
             )
             evaluated.append(eval_cand)
             latest_result = vision_judge.evaluate_accumulation(evaluated)

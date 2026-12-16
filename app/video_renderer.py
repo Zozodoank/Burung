@@ -460,8 +460,9 @@ def build_titled_thumbnail(
     title: str,
     scientific_name: str,
     category: str,
+    hook_text: str = "",
 ) -> Path:
-    """Create a 1440x2560 documentary-style titled thumbnail from clean cover.jpg."""
+    """Create a 1440x2560 documentary-style titled thumbnail with dynamic simple hook below the title."""
     cover_path = Path(cover_path)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -478,11 +479,11 @@ def build_titled_thumbnail(
             alpha = int(150 * ((1.0 - y / max(1, top_band)) ** 1.6))
             ov_draw.line([(0, y), (w, y)], fill=(6, 8, 13, alpha))
 
-        bot_start = int(h * 0.56)
+        bot_start = int(h * 0.52)
         bot_span = max(1, h - bot_start)
         for y in range(bot_start, h):
             prog = (y - bot_start) / bot_span
-            alpha = int(225 * (prog ** 1.35))
+            alpha = int(232 * (prog ** 1.30))
             ov_draw.line([(0, y), (w, y)], fill=(6, 8, 13, alpha))
 
         composed = Image.alpha_composite(base, overlay)
@@ -524,9 +525,12 @@ def build_titled_thumbnail(
             line_widths.append(tb[2] - tb[0])
             line_heights.append(tb[3] - tb[1])
 
+        clean_hook = " ".join((hook_text or "").strip().split())
         line_gap = 22
         total_title_h = sum(line_heights) + line_gap * max(0, len(title_lines) - 1)
-        y_cursor = int(h * 0.72) - (total_title_h // 2)
+        # Shift center slightly upward when simple hook is present so title + sci name + hook sit cleanly in safe zone
+        center_ratio = 0.685 if clean_hook else 0.72
+        y_cursor = int(h * center_ratio) - (total_title_h // 2)
 
         # Accent divider bar above title
         bar_w = 180
@@ -553,19 +557,60 @@ def build_titled_thumbnail(
         if scientific_name.strip():
             sb = draw.textbbox((0, 0), scientific_name.strip(), font=sci_font)
             sw = sb[2] - sb[0]
+            sh = sb[3] - sb[1]
             sx = (w - sw) // 2
             draw.text(
-                (sx + 2, y_cursor + 12),
+                (sx + 2, y_cursor + 10),
                 scientific_name.strip(),
                 font=sci_font,
                 fill=(0, 0, 0, 200),
             )
             draw.text(
-                (sx, y_cursor + 10),
+                (sx, y_cursor + 8),
                 scientific_name.strip(),
                 font=sci_font,
                 fill=(203, 213, 225, 245),
             )
+            y_cursor += sh + 22
+        else:
+            y_cursor += 12
+
+        # Dynamic simple hook pill below thumbnail title (tailored to exact documentary content)
+        if clean_hook:
+            hook_font = _load_thumbnail_font(size=max(36, int(w * 0.035)), bold=True)
+            hook_lines = _wrap_text_to_width(draw, clean_hook, hook_font, int(w * 0.78), max_lines=2)
+            if hook_lines:
+                h_widths: list[int] = []
+                h_heights: list[int] = []
+                for hl in hook_lines:
+                    hb = draw.textbbox((0, 0), hl, font=hook_font)
+                    h_widths.append(hb[2] - hb[0])
+                    h_heights.append(hb[3] - hb[1])
+
+                h_gap = 12
+                block_w = max(h_widths)
+                block_h = sum(h_heights) + h_gap * max(0, len(hook_lines) - 1)
+                hp_x, hp_y = 42, 20
+                pill_w = block_w + hp_x * 2
+                pill_h = block_h + hp_y * 2
+                px0 = (w - pill_w) // 2
+                # Clamp inside lower safe area (never below 89% of frame height)
+                py0 = min(y_cursor + 24, int(h * 0.89) - pill_h)
+
+                draw.rounded_rectangle(
+                    [(px0, py0), (px0 + pill_w, py0 + pill_h)],
+                    radius=26,
+                    fill=(13, 18, 31, 220),
+                    outline=(255, 184, 0, 235),
+                    width=3,
+                )
+
+                hy = py0 + hp_y - 2
+                for hl, hlw, hlh in zip(hook_lines, h_widths, h_heights):
+                    hx = (w - hlw) // 2
+                    draw.text((hx + 2, hy + 3), hl, font=hook_font, fill=(0, 0, 0, 210))
+                    draw.text((hx, hy), hl, font=hook_font, fill=(255, 214, 70, 255))
+                    hy += hlh + h_gap
 
         composed.convert("RGB").save(output_path, format="JPEG", quality=93, optimize=True)
     return output_path
@@ -809,6 +854,7 @@ class VideoRenderer:
         source_video_ids: Sequence[str],
         vision_model_used: str,
         tts_engine_used: str,
+        api_cost_summary: Optional[dict[str, Any]] = None,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> RenderOutput:
         """Render standardized 1440x2560 video synced to audio segments, mix 2-3 audio layers, extract cover."""
@@ -952,6 +998,7 @@ class VideoRenderer:
                     title=script.title,
                     scientific_name=str(species.get("scientific_name", "")),
                     category=str(species.get("category", "")),
+                    hook_text=script.thumbnail_hook,
                 )
             except Exception as thumb_exc:
                 self.db.add_log(
@@ -1062,6 +1109,22 @@ class VideoRenderer:
                 "vision_model_used": vision_model_used,
                 "script_model_used": script.script_model_used,
                 "tts_engine_used": tts_engine_used,
+            },
+            "hook": {
+                "style": script.hook_style,
+                "video_hook": script.video_hook,
+                "thumbnail_hook": script.thumbnail_hook,
+            },
+            "cta": {
+                "overlay": script.cta_overlay,
+            },
+            "api_cost": api_cost_summary or {
+                "total_cost_usd": 0.0,
+                "total_cost_idr": 0.0,
+                "total_api_calls": 0,
+                "total_input_tokens": 0,
+                "total_output_tokens": 0,
+                "by_stage": {},
             },
             "technical": {
                 "resolution": f"{self.width}x{self.height}",

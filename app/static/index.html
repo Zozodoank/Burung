@@ -247,8 +247,8 @@
         </div>
       </div>
 
-      <!-- 4 KPI Cards -->
-      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <!-- 5 KPI Cards (Production + Per-Job API Cost) -->
+      <div class="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <div class="neon-card rounded-xl p-4">
           <div class="text-xs font-mono uppercase tracking-wider text-[#8B9BB4]">Completed Today</div>
           <div id="kpiCompletedToday" class="mt-1.5 font-mono text-3xl font-bold text-[#39FF14]">0</div>
@@ -271,6 +271,14 @@
             <span id="kpiTotalSpecies" class="font-mono text-xs text-[#8B9BB4]">/ 0 total</span>
           </div>
           <div class="mt-1 text-[11px] text-[#8B9BB4]">Round-robin across 10 bird categories</div>
+        </div>
+        <div class="neon-card rounded-xl p-4 col-span-2 lg:col-span-1">
+          <div class="text-xs font-mono uppercase tracking-wider text-[#8B9BB4]">API Cost (Today / Avg)</div>
+          <div class="mt-1.5 flex items-baseline gap-2">
+            <span id="kpiCostToday" class="font-mono text-2xl font-bold text-[#39FF14]">$0.0000</span>
+            <span id="kpiCostTodayIdr" class="font-mono text-xs text-[#FFB800]">≈ Rp 0</span>
+          </div>
+          <div id="kpiCostAvg" class="mt-1 text-[11px] font-mono text-[#8B9BB4]">Avg/job: $0.0000 · Total: $0.0000</div>
         </div>
       </div>
     </section>
@@ -465,6 +473,7 @@
               <option value="TTS">[TTS]</option>
               <option value="WHISPER">[WHISPER]</option>
               <option value="RENDER">[RENDER]</option>
+              <option value="COST">[COST]</option>
               <option value="SPECIES">[SPECIES]</option>
               <option value="SYSTEM">[SYSTEM]</option>
             </select>
@@ -526,6 +535,7 @@
       TTS: '#F59E0B',
       WHISPER: '#60A5FA',
       RENDER: '#39FF14',
+      COST: '#FACC15',
       SPECIES: '#2DD4BF',
       SYSTEM: '#94A3B8',
     };
@@ -686,6 +696,16 @@
       }
     }
 
+    function formatUsd(val) {
+      const n = Number(val ?? 0);
+      if (n === 0) return '$0.0000';
+      return n < 0.01 ? `$${n.toFixed(5)}` : `$${n.toFixed(4)}`;
+    }
+
+    function formatIdr(val) {
+      return `Rp ${Math.round(Number(val ?? 0)).toLocaleString('id-ID')}`;
+    }
+
     function renderKpis(kpis) {
       if (!kpis) return;
       document.getElementById('kpiCompletedToday').textContent = kpis.completed_today ?? 0;
@@ -693,6 +713,13 @@
       document.getElementById('kpiSkipped').textContent = kpis.skipped_low_footage ?? 0;
       document.getElementById('kpiPending').textContent = kpis.pending_species ?? 0;
       document.getElementById('kpiTotalSpecies').textContent = `/ ${kpis.total_species ?? 0} total`;
+      const elToday = document.getElementById('kpiCostToday');
+      if (elToday) {
+        elToday.textContent = formatUsd(kpis.api_cost_today_usd);
+        document.getElementById('kpiCostTodayIdr').textContent = `≈ ${formatIdr(kpis.api_cost_today_idr)}`;
+        document.getElementById('kpiCostAvg').textContent =
+          `Avg/job: ${formatUsd(kpis.avg_cost_per_job_usd)} · Total: ${formatUsd(kpis.api_cost_total_usd)}`;
+      }
     }
 
     function renderModelRow(m) {
@@ -1032,6 +1059,19 @@
           : `<div class="w-16 h-28 rounded-lg bg-[#06080D] border border-white/10 flex items-center justify-center font-mono text-[10px] text-[#8B9BB4] shrink-0">9:16</div>`;
 
         const displayTitle = o.title || o.common_name || 'Wild Bird Short';
+        const costUsd = Number(o.api_cost_usd || 0);
+        const costIdr = Number(o.api_cost_idr || 0);
+        const byStage = (o.api_cost_breakdown && o.api_cost_breakdown.by_stage) ? o.api_cost_breakdown.by_stage : {};
+        const stageParts = ['vision', 'script', 'tts']
+          .filter(k => byStage[k])
+          .map(k => `${k.toUpperCase()}: ${formatUsd(byStage[k].cost_usd)} (${byStage[k].calls}x)`);
+        const costBadge = `<span class="px-1.5 py-0.5 rounded bg-[#FACC15]/15 text-[#FACC15] border border-[#FACC15]/45" title="${escapeHtml(stageParts.join(' · ') || 'API cost per job')}">💰 ${formatUsd(costUsd)} · ${formatIdr(costIdr)}</span>`;
+        const hookLine = o.thumbnail_hook
+          ? `<div class="text-[11px] text-[#FFB800] font-mono">Hook: "${escapeHtml(o.thumbnail_hook)}"${o.hook_style ? ` <span class="text-[#8B9BB4]">(${escapeHtml(o.hook_style)})</span>` : ''}</div>`
+          : '';
+        const costDetails = stageParts.length
+          ? `<div class="text-[10px] font-mono text-[#8B9BB4] mt-1">${escapeHtml(stageParts.join(' · '))} · Tokens: ${Number(o.api_tokens_in || 0).toLocaleString()} in / ${Number(o.api_tokens_out || 0).toLocaleString()} out</div>`
+          : '';
         const captionPreview = o.description
           ? `<details class="mt-1.5 rounded bg-[#0D121F] border border-white/10 px-2.5 py-1.5 text-[11px] text-[#CBD5E1]">
                <summary class="cursor-pointer font-mono text-[10px] text-[#00F5D4] select-none">PREVIEW CAPTION &amp; HASHTAGS</summary>
@@ -1049,12 +1089,15 @@
                   <span class="font-mono text-xs font-bold text-[#39FF14] shrink-0">${Number(o.duration_sec).toFixed(1)}s · ${Number(o.clean_score_avg).toFixed(0)}%</span>
                 </div>
                 <div class="text-[11px] text-[#8B9BB4]">${escapeHtml(o.common_name || '')} <span class="italic">(${escapeHtml(o.scientific_name || '')})</span></div>
+                ${hookLine}
                 <div class="flex flex-wrap gap-1.5 font-mono text-[10px]">
                   <span class="px-1.5 py-0.5 rounded bg-[#00F5D4]/12 text-[#00F5D4] border border-[#00F5D4]/30">Vision: ${escapeHtml(o.vision_model_used || '-')}</span>
                   <span class="px-1.5 py-0.5 rounded bg-[#A78BFA]/15 text-[#A78BFA] border border-[#A78BFA]/35">Script: ${escapeHtml(o.script_model_used || '-')}</span>
                   <span class="px-1.5 py-0.5 rounded border" style="color:${ttsColor};border-color:${ttsColor};background:${ttsColor}18">TTS: ${escapeHtml(o.tts_engine_used || '-')}</span>
                   <span class="px-1.5 py-0.5 rounded bg-white/5 text-[#8B9BB4] border border-white/10">${escapeHtml(o.encoder_used || 'h264')}</span>
+                  ${costBadge}
                 </div>
+                ${costDetails}
                 ${captionPreview}
               </div>
             </div>

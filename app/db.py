@@ -82,6 +82,11 @@ class DatabaseManager:
                         script_model_used TEXT,
                         tts_engine_used TEXT,
                         encoder_used TEXT,
+                        api_cost_usd REAL DEFAULT 0.0,
+                        api_cost_idr REAL DEFAULT 0.0,
+                        api_tokens_in INTEGER DEFAULT 0,
+                        api_tokens_out INTEGER DEFAULT 0,
+                        api_cost_breakdown_json TEXT,
                         created_at TEXT NOT NULL,
                         FOREIGN KEY (species_id) REFERENCES species(id) ON DELETE SET NULL
                     );
@@ -122,6 +127,11 @@ class DatabaseManager:
                 ("script_model_used", "TEXT"),
                 ("tts_engine_used", "TEXT"),
                 ("encoder_used", "TEXT"),
+                ("api_cost_usd", "REAL DEFAULT 0.0"),
+                ("api_cost_idr", "REAL DEFAULT 0.0"),
+                ("api_tokens_in", "INTEGER DEFAULT 0"),
+                ("api_tokens_out", "INTEGER DEFAULT 0"),
+                ("api_cost_breakdown_json", "TEXT"),
             ],
         }
         for table, cols in migrations.items():
@@ -412,7 +422,17 @@ class DatabaseManager:
         script_model_used: str,
         tts_engine_used: str,
         encoder_used: str,
+        api_cost_summary: Optional[dict[str, Any]] = None,
     ) -> int:
+        cost_usd = float((api_cost_summary or {}).get("total_cost_usd", 0.0) or 0.0)
+        cost_idr = float((api_cost_summary or {}).get("total_cost_idr", 0.0) or 0.0)
+        tokens_in = int((api_cost_summary or {}).get("total_input_tokens", 0) or 0)
+        tokens_out = int((api_cost_summary or {}).get("total_output_tokens", 0) or 0)
+        breakdown_json = (
+            json.dumps(api_cost_summary, ensure_ascii=False)
+            if isinstance(api_cost_summary, dict)
+            else None
+        )
         with self._lock:
             conn = self._connect()
             try:
@@ -422,8 +442,10 @@ class DatabaseManager:
                         species_id, mp4_path, metadata_path, cover_path,
                         duration_sec, clean_score_avg, candidates_used,
                         vision_model_used, script_model_used, tts_engine_used,
-                        encoder_used, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        encoder_used, api_cost_usd, api_cost_idr,
+                        api_tokens_in, api_tokens_out, api_cost_breakdown_json,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         species_id,
@@ -437,6 +459,11 @@ class DatabaseManager:
                         script_model_used,
                         tts_engine_used,
                         encoder_used,
+                        round(cost_usd, 6),
+                        round(cost_idr, 2),
+                        tokens_in,
+                        tokens_out,
+                        breakdown_json,
                         utc_now_iso(),
                     ),
                 )
@@ -485,6 +512,20 @@ class DatabaseManager:
                     title = ""
                     description = ""
                     hashtags: list[str] = []
+                    thumbnail_hook = ""
+                    video_hook = ""
+                    hook_style = ""
+                    cta_overlay = ""
+                    api_cost_breakdown: dict[str, Any] = {}
+
+                    try:
+                        raw_cost_json = row.get("api_cost_breakdown_json")
+                        if raw_cost_json:
+                            parsed_cost = json.loads(str(raw_cost_json))
+                            if isinstance(parsed_cost, dict):
+                                api_cost_breakdown = parsed_cost
+                    except Exception:
+                        pass
 
                     try:
                         cover_p = Path(str(row.get("cover_path", "")))
@@ -508,6 +549,16 @@ class DatabaseManager:
                             raw_tags = meta.get("hashtags")
                             if isinstance(raw_tags, list):
                                 hashtags = [str(t).strip() for t in raw_tags if str(t).strip()]
+                            hook_meta = meta.get("hook")
+                            if isinstance(hook_meta, dict):
+                                thumbnail_hook = str(hook_meta.get("thumbnail_hook") or "").strip()
+                                video_hook = str(hook_meta.get("video_hook") or "").strip()
+                                hook_style = str(hook_meta.get("style") or "").strip()
+                            cta_meta = meta.get("cta")
+                            if isinstance(cta_meta, dict):
+                                cta_overlay = str(cta_meta.get("overlay") or "").strip()
+                            if not api_cost_breakdown and isinstance(meta.get("api_cost"), dict):
+                                api_cost_breakdown = meta["api_cost"]
                     except Exception:
                         pass
 
@@ -517,13 +568,22 @@ class DatabaseManager:
                     row["title"] = title or str(row.get("common_name") or "Wild Bird Short")
                     row["description"] = description
                     row["hashtags"] = hashtags
+                    row["thumbnail_hook"] = thumbnail_hook
+                    row["video_hook"] = video_hook
+                    row["hook_style"] = hook_style
+                    row["cta_overlay"] = cta_overlay
+                    row["api_cost_usd"] = round(float(row.get("api_cost_usd") or 0.0), 6)
+                    row["api_cost_idr"] = round(float(row.get("api_cost_idr") or 0.0), 2)
+                    row["api_tokens_in"] = int(row.get("api_tokens_in") or 0)
+                    row["api_tokens_out"] = int(row.get("api_tokens_out") or 0)
+                    row["api_cost_breakdown"] = api_cost_breakdown
                     enriched.append(row)
                 return enriched
             finally:
                 conn.close()
 
-    def get_kpis(self) -> dict[str, int]:
-        """Compute dashboard KPI metrics accurately aligned to local calendar day."""
+    def get_kpis(self) -> dict[str, Any]:
+        """Compute dashboard KPI metrics and per-job API cost aggregates aligned to local calendar day."""
         today_prefix_local = local_today_str()
         with self._lock:
             conn = self._connect()
@@ -533,18 +593,35 @@ class DatabaseManager:
                 ).fetchall()
                 status_map = {str(r["status"]): int(r["cnt"]) for r in counts_rows}
 
-                completed_today = int(
-                    conn.execute(
-                        """
-                        SELECT COUNT(*) FROM render_history
-                        WHERE date(created_at, 'localtime') = ?
-                        """,
-                        (today_prefix_local,),
-                    ).fetchone()[0]
-                )
-                total_renders = int(
-                    conn.execute("SELECT COUNT(*) FROM render_history").fetchone()[0]
-                )
+                today_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt,
+                           COALESCE(SUM(api_cost_usd), 0.0) AS cost_usd,
+                           COALESCE(SUM(api_cost_idr), 0.0) AS cost_idr
+                    FROM render_history
+                    WHERE date(created_at, 'localtime') = ?
+                    """,
+                    (today_prefix_local,),
+                ).fetchone()
+                completed_today = int(today_row["cnt"] or 0)
+                cost_today_usd = float(today_row["cost_usd"] or 0.0)
+                cost_today_idr = float(today_row["cost_idr"] or 0.0)
+
+                total_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt,
+                           COALESCE(SUM(api_cost_usd), 0.0) AS cost_usd,
+                           COALESCE(SUM(api_cost_idr), 0.0) AS cost_idr,
+                           COALESCE(AVG(CASE WHEN api_cost_usd > 0 THEN api_cost_usd END), 0.0) AS avg_usd,
+                           COALESCE(AVG(CASE WHEN api_cost_idr > 0 THEN api_cost_idr END), 0.0) AS avg_idr
+                    FROM render_history
+                    """
+                ).fetchone()
+                total_renders = int(total_row["cnt"] or 0)
+                cost_total_usd = float(total_row["cost_usd"] or 0.0)
+                cost_total_idr = float(total_row["cost_idr"] or 0.0)
+                avg_cost_usd = float(total_row["avg_usd"] or 0.0)
+                avg_cost_idr = float(total_row["avg_idr"] or 0.0)
                 total_species = sum(status_map.values())
 
                 return {
@@ -555,6 +632,12 @@ class DatabaseManager:
                     "processing_species": status_map.get("processing", 0),
                     "failed_species": status_map.get("failed", 0),
                     "total_species": total_species,
+                    "api_cost_today_usd": round(cost_today_usd, 6),
+                    "api_cost_today_idr": round(cost_today_idr, 2),
+                    "api_cost_total_usd": round(cost_total_usd, 6),
+                    "api_cost_total_idr": round(cost_total_idr, 2),
+                    "avg_cost_per_job_usd": round(avg_cost_usd, 6),
+                    "avg_cost_per_job_idr": round(avg_cost_idr, 2),
                 }
             finally:
                 conn.close()

@@ -14,6 +14,7 @@ from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
 
+from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.fonts import load_pil_font
 from app.quota_guard import QuotaGuard
@@ -391,6 +392,7 @@ class VisionJudge:
         sampled_timestamps: Sequence[float],
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        cost_tracker: Optional[JobCostTracker] = None,
     ) -> EvaluatedCandidate:
         """Send 4x4 9:16 contact sheet to Vision Pool via QuotaGuard and validate response."""
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -401,7 +403,7 @@ class VisionJudge:
         image_bytes = grid_path.read_bytes()
         client = genai.Client(api_key=api_key)
 
-        def _call(model_id: str) -> dict[str, Any]:
+        def _call(model_id: str) -> tuple[dict[str, Any], Any]:
             response = client.models.generate_content(
                 model=model_id,
                 contents=[
@@ -416,14 +418,29 @@ class VisionJudge:
             raw_text = (response.text or "").strip()
             if not raw_text:
                 raise ValueError("Empty JSON response from Gemini Vision")
-            return json.loads(raw_text)
+            return json.loads(raw_text), response
 
-        raw_payload, model_used = await self.quota_guard.execute_with_routing(
+        (raw_payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
             "vision",
             _call,
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,
         )
+
+        if cost_tracker is not None:
+            v_cost = cost_tracker.record_response(
+                stage="vision",
+                model_id=model_used,
+                response=raw_response,
+                note=f"candidate#{candidate_index}:{video_id}",
+            )
+            self.db.add_log(
+                "INFO",
+                "COST",
+                f"Vision API [{model_used}] cand#{candidate_index}: ${v_cost.total_cost_usd:.5f} "
+                f"(~Rp {int(round(v_cost.total_cost_idr)):,}) [{v_cost.input_tokens:,} in / "
+                f"{v_cost.text_output_tokens + v_cost.thoughts_tokens:,} out].",
+            )
 
         clean_pct, reject_reasons, usable_clips = sanitize_vision_payload(
             raw_payload if isinstance(raw_payload, dict) else {},

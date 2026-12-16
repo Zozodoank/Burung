@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+import random
 import re
 import threading
 import wave
@@ -20,6 +21,7 @@ from google import genai
 from google.genai import types
 
 from app import MODELS_DIR, resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
+from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.quota_guard import (
     FALLBACK_AUTO_LOCAL,
@@ -42,6 +44,70 @@ GEMINI_TTS_STYLE_INSTRUCTION = (
     "and distinct natural pauses between paragraphs."
 )
 
+# 8 distinct opening hook archetypes so every video starts with fresh, unpredictable energy
+HOOK_ARCHETYPES: tuple[tuple[str, str], ...] = (
+    (
+        "shocking_stat",
+        "Open with a jaw-dropping real biological measurement or physical extreme (force, speed, wingspan, or sensory reach) that stops scrolling immediately.",
+    ),
+    (
+        "mystery_question",
+        "Open with a vivid, curiosity-triggering question about a strange behavior or hidden trait of this bird that viewers want answered.",
+    ),
+    (
+        "myth_buster",
+        "Open by flipping a common assumption people have about birds or this species, contrasting expectations with wild reality.",
+    ),
+    (
+        "sensory_immersion",
+        "Drop the viewer immediately into a tense, atmospheric sound-and-sight moment inside the bird's wild habitat before naming the species.",
+    ),
+    (
+        "rare_secret",
+        "Reveal a little-known survival secret or covert adaptation that almost nobody notices until they look closely.",
+    ),
+    (
+        "dramatic_contrast",
+        "Juxtapose a seemingly delicate or deceptive appearance against an extraordinary, formidable capability in the wild.",
+    ),
+    (
+        "ancient_lineage",
+        "Frame the bird as a living evolutionary relic or prehistoric marvel thriving quietly in today's wilderness.",
+    ),
+    (
+        "high_stakes_moment",
+        "Open right in the middle of a decisive split-second survival, hunting, or courtship moment in nature.",
+    ),
+)
+
+# 6 rotating Like & Subscribe CTA angles so closing calls-to-action feel organic, never repetitive
+CTA_ANGLES: tuple[tuple[str, str], ...] = (
+    (
+        "wonder_invite",
+        "Invite viewers to tap like if this bird's wild ability amazed them, and subscribe to discover the next untamed species.",
+    ),
+    (
+        "expedition_join",
+        "Invite viewers to hit like and subscribe to join our wildlife journey into the world's rarest avian habitats.",
+    ),
+    (
+        "curiosity_tease",
+        "Ask viewers to leave a like for this remarkable survivor and subscribe so they never miss the next wild creature we uncover.",
+    ),
+    (
+        "conservation_heart",
+        "Encourage viewers to tap like to celebrate wild nature and subscribe for more close-up encounters with extraordinary birds.",
+    ),
+    (
+        "nature_marvel",
+        "Invite viewers to hit like if nature still surprises them, and subscribe for daily BBC-style wild bird stories.",
+    ),
+    (
+        "rare_sighting",
+        "Invite viewers to tap like for this rare glimpse into the wild and subscribe for the next unforgettable bird documentary.",
+    ),
+)
+
 
 @dataclass
 class ScriptSegment:
@@ -57,6 +123,10 @@ class DocumentaryScript:
     segments: list[ScriptSegment]
     script_model_used: str
     total_words: int
+    hook_style: str = "sensory_immersion"
+    video_hook: str = ""
+    thumbnail_hook: str = ""
+    cta_overlay: str = ""
 
 
 @dataclass
@@ -73,6 +143,75 @@ def _clean_narration_text(text: str) -> str:
     cleaned = re.sub(r"\([^)]*pause[^)]*\)", "", cleaned, flags=re.IGNORECASE)
     cleaned = cleaned.replace("*", "").replace("_", "").replace("#", "")
     return " ".join(cleaned.split()).strip()
+
+
+def _sanitize_short_overlay(text: str, *, max_words: int = 7, max_chars: int = 48) -> str:
+    """Clean and bound a short on-screen hook or CTA phrase."""
+    cleaned = _clean_narration_text(text).strip(" \"'“”•|-—:;,.")
+    if not cleaned:
+        return ""
+    words = cleaned.split()
+    if len(words) > max_words:
+        cleaned = " ".join(words[:max_words]).rstrip(",;:-—")
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(",;:-—") or cleaned[:max_chars]
+    return cleaned.strip()
+
+
+def _build_fallback_thumbnail_hook(species: dict[str, Any], first_segment_text: str) -> str:
+    """Derive a concise content-aware simple hook for the thumbnail if Gemini omits thumbnail_hook."""
+    first_sentence = re.split(r"[.!?]", (first_segment_text or "").strip())[0].strip()
+    words = [w for w in first_sentence.split() if w]
+    if 3 <= len(words) <= 6:
+        return _sanitize_short_overlay(" ".join(words), max_words=6, max_chars=42)
+    cat = str(species.get("category") or "wild").strip().lower()
+    cat_hooks = {
+        "raptor": "Nature's Silent Apex Hunter",
+        "owl": "Built for Silent Night Hunts",
+        "poultry": "Wild Royalty of the Forest",
+        "exotic": "Hidden Jewel of the Canopy",
+        "waterfowl": "Master of Untamed Waters",
+        "songbird": "Small Voice, Extraordinary Secret",
+        "wader": "Patient Stalker of the Wetlands",
+        "seabird": "Born to Rule the Open Ocean",
+        "parrot": "Genius of the Wild Canopy",
+        "flightless": "Earth's Living Prehistoric Giant",
+    }
+    return cat_hooks.get(cat, f"Inside the Wild World of {species.get('common_name', 'Wild Birds')}")
+
+
+def _build_fallback_cta_overlay(species: dict[str, Any], cta_style: str) -> str:
+    """Build a dynamic species-matched Like & Subscribe visual CTA badge fallback."""
+    name = str(species.get("common_name") or "Wild Birds").strip()
+    short_name = name if len(name) <= 20 else str(species.get("category") or "Wild Birds").title()
+    templates = {
+        "wonder_invite": f"LIKE FOR THE {short_name.upper()} · SUBSCRIBE",
+        "expedition_join": "LIKE & SUBSCRIBE · NEXT WILD ENCOUNTER",
+        "curiosity_tease": f"AMAZED BY {short_name.upper()}? LIKE & SUBSCRIBE",
+        "conservation_heart": "CELEBRATE WILD NATURE · LIKE & SUBSCRIBE",
+        "nature_marvel": "LIKE & SUBSCRIBE FOR MORE WILD BIRDS",
+        "rare_sighting": f"RARE {short_name.upper()} SIGHTING · LIKE & SUBSCRIBE",
+    }
+    return templates.get(cta_style, "LIKE & SUBSCRIBE FOR MORE WILD BIRDS")
+
+
+def _ensure_closing_has_cta(closing_text: str, species: dict[str, Any]) -> str:
+    """Guarantee closing_shot spoken narration includes a natural Like & Subscribe CTA."""
+    low = (closing_text or "").lower()
+    if "like" in low and "subscribe" in low:
+        return closing_text
+    name = str(species.get("common_name") or "this remarkable bird").strip()
+    fallback_cta = random.choice(
+        (
+            f"Tap like if the {name} amazed you, and subscribe to discover the next wild marvel.",
+            f"Hit like to celebrate the {name}, and subscribe for more unforgettable wild bird stories.",
+            "Leave a like if nature still surprises you, and subscribe for our next hidden wildlife encounter.",
+        )
+    )
+    base = closing_text.rstrip()
+    if base and base[-1] not in ".!?":
+        base += "."
+    return f"{base} {fallback_cta}".strip()
 
 
 def _extract_hashtags(description: str, extra_tags: Any = None) -> list[str]:
@@ -96,28 +235,62 @@ class ScriptTTSEngine:
         self.quota_guard = quota_guard
         self._kokoro_lock = threading.Lock()
         self._kokoro_instance: Any = None
+        self._last_hook_style: Optional[str] = None
+        self._last_cta_style: Optional[str] = None
 
-    def _build_script_prompt(self, species: dict[str, Any]) -> str:
+    def _pick_dynamic_styles(self) -> tuple[tuple[str, str], tuple[str, str]]:
+        """Choose fresh hook & CTA archetypes that do not repeat the immediately preceding job."""
+        hook_pool = [h for h in HOOK_ARCHETYPES if h[0] != self._last_hook_style] or list(HOOK_ARCHETYPES)
+        cta_pool = [c for c in CTA_ANGLES if c[0] != self._last_cta_style] or list(CTA_ANGLES)
+        chosen_hook = random.choice(hook_pool)
+        chosen_cta = random.choice(cta_pool)
+        self._last_hook_style = chosen_hook[0]
+        self._last_cta_style = chosen_cta[0]
+        return chosen_hook, chosen_cta
+
+    def _build_script_prompt(
+        self,
+        species: dict[str, Any],
+        *,
+        hook_archetype: tuple[str, str],
+        cta_angle: tuple[str, str],
+    ) -> str:
         acts_spec = "\n".join(
             f"  {i + 1}. {tag}" for i, tag in enumerate(ACTION_TAGS)
         )
+        hook_name, hook_guide = hook_archetype
+        cta_name, cta_guide = cta_angle
         return (
-            f"You are a master wildlife documentary writer crafting an intimate, slow, warm "
+            f"You are a master wildlife documentary writer crafting an intimate, captivating, warm "
             f"BBC Earth / David Attenborough style English narration for a 9:16 vertical mini-documentary.\n"
             f"Species: {species['common_name']} ({species['scientific_name']}, category: {species['category']}).\n\n"
+            f"DYNAMIC HOOK DIRECTION (style: {hook_name}):\n"
+            f"- {hook_guide}\n"
+            f"- Make the first sentence of segment 1 ('hook_behavior') instantly gripping and specific to {species['common_name']} "
+            f"(avoid generic openings like 'High above the canopy' or 'Meet the...').\n\n"
+            f"DYNAMIC LIKE & SUBSCRIBE CTA DIRECTION (style: {cta_name}):\n"
+            f"- {cta_guide}\n"
+            f"- Weave a natural, warm, concise Like & Subscribe CTA directly into the final sentence of segment 6 ('closing_shot'), "
+            f"tailored specifically to {species['common_name']}.\n\n"
             f"REQUIREMENTS:\n"
             f"- Language: English, evocative, biologically accurate, calm and warm storytelling tone.\n"
-            f"- Total word count across all 6 segments MUST be strictly between 145 and 165 words "
-            f"(~75 to 85 seconds spoken at 115-125 words per minute).\n"
-            f"- Exactly 6 ordered segments, each 20 to 32 words, matching these exact action_tags in order:\n"
+            f"- Total word count across all 6 segments MUST be strictly between 150 and 175 words "
+            f"(~75 to 88 seconds spoken at 115-125 words per minute).\n"
+            f"- Exactly 6 ordered segments, each 20 to 34 words, matching these exact action_tags in order:\n"
             f"{acts_spec}\n"
             f"- Do NOT include stage directions, brackets, bullet markers, or speaker labels in segment text.\n"
-            f"- Also provide:\n"
-            f"  * title: compelling, natural YouTube Shorts documentary title (under 75 chars, no clickbait caps)\n"
-            f"  * description: 2-3 vivid biological sentences followed by exactly 5 relevant hashtags\n\n"
+            f"- Also provide these dynamic content-matched fields:\n"
+            f"  * title: compelling, natural YouTube Shorts documentary title (under 65 chars, no clickbait all-caps)\n"
+            f"  * thumbnail_hook: a simple, punchy 3 to 6 word curiosity hook placed below the thumbnail title, directly matching the key fact in this script (under 42 chars, e.g. 'Talons Stronger Than Grizzly Claws' or 'Hunts in Pitch-Black Silence')\n"
+            f"  * video_hook: a crisp 3 to 6 word on-screen opening hook banner for the first 3 seconds of the video (under 42 chars, matching segment 1)\n"
+            f"  * cta_overlay: a short, dynamic 4 to 7 word Like & Subscribe on-screen banner tailored to {species['common_name']} (under 46 chars, MUST include both 'Like' and 'Subscribe')\n"
+            f"  * description: 2-3 vivid biological sentences + a short dynamic Like & Subscribe line + exactly 5 relevant hashtags\n\n"
             f"Return STRICT JSON with exact keys:\n"
             f'{{\n'
             f'  "title": "...",\n'
+            f'  "thumbnail_hook": "...",\n'
+            f'  "video_hook": "...",\n'
+            f'  "cta_overlay": "...",\n'
             f'  "description": "...",\n'
             f'  "segments": [\n'
             f'    {{"action_tag": "hook_behavior", "text": "..."}},\n'
@@ -136,35 +309,55 @@ class ScriptTTSEngine:
         *,
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        cost_tracker: Optional[JobCostTracker] = None,
     ) -> DocumentaryScript:
-        """Generate a biologically accurate 6-segment slow documentary script via Script Pool."""
+        """Generate a biologically accurate 6-segment script with dynamic hook & CTA via Script Pool."""
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key or api_key == "your_gemini_api_key_here":
             raise RuntimeError("GEMINI_API_KEY is not configured in .env")
 
-        prompt = self._build_script_prompt(species)
+        hook_archetype, cta_angle = self._pick_dynamic_styles()
+        prompt = self._build_script_prompt(
+            species,
+            hook_archetype=hook_archetype,
+            cta_angle=cta_angle,
+        )
         client = genai.Client(api_key=api_key)
 
-        def _call(model_id: str) -> dict[str, Any]:
+        def _call(model_id: str) -> tuple[dict[str, Any], Any]:
             response = client.models.generate_content(
                 model=model_id,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    temperature=0.72,
+                    temperature=0.80,
                 ),
             )
             raw_text = (response.text or "").strip()
             if not raw_text:
                 raise ValueError("Empty JSON response from Gemini Scriptwriter")
-            return json.loads(raw_text)
+            return json.loads(raw_text), response
 
-        payload, model_used = await self.quota_guard.execute_with_routing(
+        (payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
             "script",
             _call,
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,
         )
+
+        if cost_tracker is not None:
+            call_cost = cost_tracker.record_response(
+                stage="script",
+                model_id=model_used,
+                response=raw_response,
+                note=f"hook={hook_archetype[0]}, cta={cta_angle[0]}",
+            )
+            self.db.add_log(
+                "INFO",
+                "COST",
+                f"Script API [{model_used}]: ${call_cost.total_cost_usd:.5f} (~Rp {int(round(call_cost.total_cost_idr)):,}) "
+                f"[{call_cost.input_tokens:,} in / {call_cost.text_output_tokens + call_cost.thoughts_tokens:,} out].",
+            )
 
         title = str(payload.get("title") or f"The Secret Life of the {species['common_name']}").strip()
         description = str(payload.get("description") or "").strip()
@@ -192,7 +385,29 @@ class ScriptTTSEngine:
                 raise ValueError(
                     f"Scriptwriter returned fewer than 6 valid segments (missing '{expected_tag}')"
                 )
+            if expected_tag == "closing_shot":
+                text = _ensure_closing_has_cta(text, species)
             segments.append(ScriptSegment(action_tag=expected_tag, text=text))
+
+        thumbnail_hook = _sanitize_short_overlay(
+            str(payload.get("thumbnail_hook") or ""),
+            max_words=6,
+            max_chars=44,
+        ) or _build_fallback_thumbnail_hook(species, segments[0].text)
+
+        video_hook = _sanitize_short_overlay(
+            str(payload.get("video_hook") or ""),
+            max_words=6,
+            max_chars=44,
+        ) or thumbnail_hook
+
+        cta_overlay = _sanitize_short_overlay(
+            str(payload.get("cta_overlay") or ""),
+            max_words=8,
+            max_chars=48,
+        )
+        if not cta_overlay or ("like" not in cta_overlay.lower() or "subscribe" not in cta_overlay.lower()):
+            cta_overlay = _build_fallback_cta_overlay(species, cta_angle[0])
 
         total_words = sum(len(s.text.split()) for s in segments)
         hashtags = _extract_hashtags(description, payload.get("hashtags"))
@@ -213,7 +428,8 @@ class ScriptTTSEngine:
         self.db.add_log(
             "INFO",
             "SCRIPT",
-            f"Generated 6-segment script via {model_used} ({total_words} words): \"{title}\"",
+            f"Generated 6-segment script via {model_used} ({total_words}w, hook={hook_archetype[0]}, cta={cta_angle[0]}): "
+            f"\"{title}\" | Thumb hook: \"{thumbnail_hook}\"",
         )
 
         return DocumentaryScript(
@@ -223,6 +439,10 @@ class ScriptTTSEngine:
             segments=segments,
             script_model_used=model_used,
             total_words=total_words,
+            hook_style=hook_archetype[0],
+            video_hook=video_hook,
+            thumbnail_hook=thumbnail_hook,
+            cta_overlay=cta_overlay,
         )
 
     async def synthesize_master_narration(
@@ -232,11 +452,13 @@ class ScriptTTSEngine:
         *,
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        cost_tracker: Optional[JobCostTracker] = None,
     ) -> NarrationResult:
         """Synthesize narration via Tier 1 Gemini 1-Call TTS -> Tier 2 Kokoro -> Tier 3 Edge-TTS -> -14 LUFS."""
         raw_wav = job_dir / "narration_raw.wav"
         master_wav = job_dir / "narration_master.wav"
         tts_engine_used: Optional[str] = None
+        gemini_tts_response: Any = None
 
         # Tier 1: Gemini 1-Call TTS (all 6 paragraphs in a single request)
         should_try_gemini = not (
@@ -245,7 +467,7 @@ class ScriptTTSEngine:
         )
         if should_try_gemini:
             try:
-                tts_engine_used = await self._synthesize_gemini_1call(
+                tts_engine_used, gemini_tts_response = await self._synthesize_gemini_1call(
                     script=script,
                     output_wav=raw_wav,
                     cancel_event=cancel_event,
@@ -318,6 +540,26 @@ class ScriptTTSEngine:
         await self._normalize_lufs(raw_wav, master_wav, cancel_event=cancel_event)
         duration_sec = await self._probe_audio_duration(master_wav, cancel_event=cancel_event)
 
+        if cost_tracker is not None:
+            if gemini_tts_response is not None:
+                tts_cost = cost_tracker.record_response(
+                    stage="tts",
+                    model_id=tts_engine_used,
+                    response=gemini_tts_response,
+                    audio_duration_sec=duration_sec,
+                    note=f"audio={duration_sec:.1f}s",
+                )
+                est_tag = " (est)" if tts_cost.estimated else ""
+                self.db.add_log(
+                    "INFO",
+                    "COST",
+                    f"TTS API [{tts_engine_used}]: ${tts_cost.total_cost_usd:.5f} (~Rp {int(round(tts_cost.total_cost_idr)):,}){est_tag} "
+                    f"[{tts_cost.input_tokens:,} in / {tts_cost.audio_output_tokens:,} audio out].",
+                )
+            else:
+                cost_tracker.record_local_free(stage="tts", engine=tts_engine_used)
+                self.db.add_log("INFO", "COST", f"TTS [{tts_engine_used}]: $0.00000 (local engine).")
+
         self.db.add_log(
             "INFO",
             "TTS",
@@ -337,7 +579,7 @@ class ScriptTTSEngine:
         output_wav: Path,
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
-    ) -> str:
+    ) -> tuple[str, Any]:
         """Tier 1: Join all 6 segments into 1 single Gemini TTS request (6x RPD savings)."""
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key or api_key == "your_gemini_api_key_here":
@@ -371,7 +613,7 @@ class ScriptTTSEngine:
                         return bytes(raw), mime
             return None
 
-        def _call(model_id: str) -> tuple[bytes, str]:
+        def _call(model_id: str) -> tuple[bytes, str, Any]:
             gen_config = types.GenerateContentConfig(
                 response_modalities=["AUDIO"],
                 speech_config=types.SpeechConfig(
@@ -390,7 +632,7 @@ class ScriptTTSEngine:
                 )
                 extracted = _extract_audio_from_response(response)
                 if extracted is not None:
-                    return extracted
+                    return extracted[0], extracted[1], response
             except Exception as first_exc:
                 err_txt = str(first_exc).lower()
                 if "speechconfig" in err_txt and "cannot find field" in err_txt:
@@ -406,11 +648,11 @@ class ScriptTTSEngine:
                     )
                     extracted = _extract_audio_from_response(response)
                     if extracted is not None:
-                        return extracted
+                        return extracted[0], extracted[1], response
                 raise
             raise ValueError("Gemini TTS response contained no inline audio bytes")
 
-        (audio_bytes, mime_type), model_used = await self.quota_guard.execute_with_routing(
+        (audio_bytes, mime_type, raw_response), model_used = await self.quota_guard.execute_with_routing(
             "tts",
             _call,
             cancel_event=cancel_event,
@@ -423,7 +665,7 @@ class ScriptTTSEngine:
             "TTS",
             f"1-Call Gemini TTS succeeded via {model_used} (voice={voice_name}).",
         )
-        return model_used
+        return model_used, raw_response
 
     @staticmethod
     def _write_gemini_audio_wav(audio_bytes: bytes, mime_type: str, output_wav: Path) -> None:

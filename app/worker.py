@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 from dotenv import load_dotenv
 
 from app import PROJECT_ROOT, TEMP_DIR, local_compact_date, process_registry, safe_cleanup, slugify
+from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.quota_guard import GlobalAutoStopError, QuotaGuard
 from app.script_tts_engine import ScriptTTSEngine
@@ -64,6 +65,7 @@ class StudioWorker:
         self._cancel_event: asyncio.Event = asyncio.Event()
         self._current_species: Optional[dict[str, Any]] = None
         self._current_job_dir: Optional[Path] = None
+        self._current_cost_tracker: Optional[JobCostTracker] = None
 
         self.inspector: dict[str, Any] = self._empty_inspector()
 
@@ -97,6 +99,11 @@ class StudioWorker:
             "cooldown_wait_sec": self.cooldown_wait_sec,
             "cooldown_pool": self.cooldown_pool,
             "active_species": self._current_species,
+            "active_job_cost": (
+                self._current_cost_tracker.summary()
+                if self._current_cost_tracker is not None
+                else None
+            ),
             "inspector": self.inspector,
             "encoder": {
                 "codec": self.video_renderer.encoder.codec,
@@ -329,6 +336,7 @@ class StudioWorker:
                     if self._current_job_dir is not None:
                         safe_cleanup(self._current_job_dir)
                         self._current_job_dir = None
+                    self._current_cost_tracker = None
                     if self.inspector.get("latest_grid_url"):
                         self.inspector["latest_grid_url"] = None
                         self._emit("inspector_update", self.inspector)
@@ -361,6 +369,10 @@ class StudioWorker:
         job_dir = TEMP_DIR / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
         self._current_job_dir = job_dir
+        cost_tracker = JobCostTracker(
+            pricing_config=self.quota_guard.settings.get("api_pricing")
+        )
+        self._current_cost_tracker = cost_tracker
 
         # Reset inspector for this species
         self._handle_inspector_update(
@@ -391,6 +403,7 @@ class StudioWorker:
             cancel_event=self._cancel_event,
             on_inspector_update=self._handle_inspector_update,
             on_cooldown_wait=self._handle_cooldown_wait,
+            cost_tracker=cost_tracker,
         )
 
         if not acc_result.passed:
@@ -400,6 +413,12 @@ class StudioWorker:
                 "VISION",
                 f"Skipped [{name}] (skipped_low_footage): {acc_result.summary_reason}",
             )
+            if cost_tracker.summary()["total_api_calls"] > 0:
+                self.db.add_log(
+                    "INFO",
+                    "COST",
+                    f"Attempt API cost for skipped [{name}]: {cost_tracker.format_summary_line()}",
+                )
             return
 
         # 2. Stage 2: Partial HD Download (ONLY approved clip timestamps, video-only)
@@ -430,6 +449,7 @@ class StudioWorker:
             species,
             cancel_event=self._cancel_event,
             on_cooldown_wait=self._handle_cooldown_wait,
+            cost_tracker=cost_tracker,
         )
 
         # 4. Audio-First Step B: 1-Call Gemini TTS -> Local Kokoro-82M / Edge-TTS Fallback -> -14 LUFS
@@ -443,9 +463,10 @@ class StudioWorker:
             job_dir=job_dir,
             cancel_event=self._cancel_event,
             on_cooldown_wait=self._handle_cooldown_wait,
+            cost_tracker=cost_tracker,
         )
 
-        # 5. Audio-First Step C: Local faster-whisper Word Alignment & Clean .ass Subtitles
+        # 5. Audio-First Step C: Local faster-whisper Word Alignment & Clean .ass Subtitles (+ dynamic hook & CTA)
         self._set_status(
             state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
             stage="WHISPER ALIGNMENT",
@@ -456,6 +477,8 @@ class StudioWorker:
             total_audio_duration=narration.duration_sec,
             script_segments=script.segments,
             output_ass_path=job_dir / "subtitles.ass",
+            video_hook=script.video_hook,
+            cta_overlay=script.cta_overlay,
             cancel_event=self._cancel_event,
         )
 
@@ -473,6 +496,7 @@ class StudioWorker:
         )
         vision_models_str = ", ".join(acc_result.vision_models_used) or "vision-pool"
         source_ids = [c.video_id for c in acc_result.accepted_candidates]
+        api_cost_summary = cost_tracker.summary()
 
         render_out = await self.video_renderer.render_final_short(
             species=species,
@@ -488,10 +512,11 @@ class StudioWorker:
             source_video_ids=source_ids,
             vision_model_used=vision_models_str,
             tts_engine_used=narration.tts_engine_used,
+            api_cost_summary=api_cost_summary,
             cancel_event=self._cancel_event,
         )
 
-        # 7. Persist completion and render_history to SQLite
+        # 7. Persist completion and render_history (including per-job API cost) to SQLite
         self.db.record_render_history(
             species_id=species["id"],
             mp4_path=render_out.mp4_path,
@@ -504,11 +529,18 @@ class StudioWorker:
             script_model_used=script.script_model_used,
             tts_engine_used=narration.tts_engine_used,
             encoder_used=render_out.encoder_used,
+            api_cost_summary=api_cost_summary,
         )
         self.db.mark_species_completed(species["id"], render_out.output_dir)
         self.db.add_log(
             "INFO",
+            "COST",
+            f"Total API cost [{name}]: {cost_tracker.format_summary_line()}",
+        )
+        self.db.add_log(
+            "INFO",
             "SYSTEM",
             f"DELIVERED [{name}] -> {render_out.mp4_path.name} "
-            f"(Vision: {vision_models_str} | Script: {script.script_model_used} | TTS: {narration.tts_engine_used}).",
+            f"(Vision: {vision_models_str} | Script: {script.script_model_used} | TTS: {narration.tts_engine_used} | "
+            f"Cost: ${api_cost_summary['total_cost_usd']:.5f}).",
         )

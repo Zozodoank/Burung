@@ -225,7 +225,8 @@ class StudioContainer:
         self.youtube_scout = YouTubeScout(db=self.db)
         self.vision_judge = VisionJudge(db=self.db, quota_guard=self.quota_guard)
         self.script_tts_engine = ScriptTTSEngine(db=self.db, quota_guard=self.quota_guard)
-        self.subtitle_engine = SubtitleEngine(db=self.db)
+        sub_font_size = int(settings.get("subtitle_font_size", 64))
+        self.subtitle_engine = SubtitleEngine(db=self.db, font_size=sub_font_size)
         self.video_renderer = VideoRenderer(
             db=self.db,
             target_resolution=(int(res[0]), int(res[1])),

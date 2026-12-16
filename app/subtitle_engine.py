@@ -340,13 +340,20 @@ def _select_subtitle_font() -> tuple[str, int]:
 _select_windows_subtitle_font = _select_subtitle_font
 
 
+DEFAULT_SUBTITLE_FONT_SIZE: int = 64
+
+
 def generate_ass_subtitles(
     words: Sequence[WordTiming],
     output_ass_path: Path,
     *,
     fallback_segments: Optional[Sequence[AlignedSegment]] = None,
+    font_size: int = DEFAULT_SUBTITLE_FONT_SIZE,
+    video_hook: str = "",
+    cta_overlay: str = "",
+    total_audio_duration: Optional[float] = None,
 ) -> Path:
-    """Write clean 1440x2560 .ass subtitles (3-5 words/screen, no solid box, Outline=3, Shadow=2)."""
+    """Write clean 1440x2560 .ass subtitles (enlarged slightly at fixed MarginV=430) + dynamic hook & CTA."""
     output_ass_path = Path(output_ass_path)
     output_ass_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -365,7 +372,11 @@ def generate_ass_subtitles(
                 phrases.append((st, max(st + 0.2, en), chunk))
 
     font_name, bold_flag = _select_subtitle_font()
+    safe_font_size = max(44, min(92, int(font_size or DEFAULT_SUBTITLE_FONT_SIZE)))
 
+    # Keep exact subtitle position (Alignment=2, MarginL=110, MarginR=110, MarginV=430) unchanged
+    # HookBanner renders in upper safe zone (Alignment=8, MarginV=290) for first ~3.5s
+    # CTA renders neatly below main subtitles (Alignment=2, MarginV=295) during final ~5.5s
     header = f"""[Script Info]
 Title: AvianAutoStudio Documentary Subtitles
 ScriptType: v4.00+
@@ -376,16 +387,49 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},54,&H00F5F5F5,&H0000F5D4,&H00000000,&H80000000,{bold_flag},0,0,0,100,100,0.4,0,1,2.5,1.5,2,110,110,430,1
+Style: Default,{font_name},{safe_font_size},&H00F5F5F5,&H0000F5D4,&H00000000,&H80000000,{bold_flag},0,0,0,100,100,0.4,0,1,3.0,1.8,2,110,110,430,1
+Style: HookBanner,{font_name},52,&H00D4F500,&H00FFFFFF,&H000D0806,&HA00D0806,-1,0,0,0,100,100,1.0,0,1,3.5,2.0,8,100,100,290,1
+Style: CTA,{font_name},42,&H0000D4FF,&H00FFFFFF,&H000D0806,&HA00D0806,-1,0,0,0,100,100,0.8,0,1,3.0,1.8,2,90,90,295,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
+
+    # Resolve video duration for hook/CTA timing windows
+    inferred_dur = float(total_audio_duration or 0.0)
+    if inferred_dur <= 0.0:
+        if fallback_segments:
+            inferred_dur = max(s.seg_end for s in fallback_segments)
+        elif phrases:
+            inferred_dur = max(en for _, en, _ in phrases)
+
+    clean_hook = _escape_ass_text(video_hook).upper()
+    if clean_hook and (inferred_dur <= 0.0 or inferred_dur >= 4.0):
+        hook_end = min(3.75, inferred_dur - 0.5) if inferred_dur > 4.0 else 3.65
+        lines.append(
+            f"Dialogue: 1,{_format_ass_time(0.15)},{_format_ass_time(hook_end)},HookBanner,,0,0,0,,{{\\fad(250,450)}}{clean_hook}\n"
+        )
+
     for st, en, text in phrases:
         lines.append(
             f"Dialogue: 0,{_format_ass_time(st)},{_format_ass_time(en)},Default,,0,0,0,,{_escape_ass_text(text)}\n"
         )
+
+    clean_cta = _escape_ass_text(cta_overlay).upper()
+    if clean_cta and inferred_dur >= 8.0:
+        cta_end = max(0.5, inferred_dur - 0.25)
+        # Anchor CTA to closing_shot tail (~last 5.8s)
+        closing_start = (
+            fallback_segments[-1].seg_start
+            if fallback_segments and len(fallback_segments) >= 2
+            else max(0.0, cta_end - 5.8)
+        )
+        cta_start = max(closing_start, cta_end - 5.8)
+        if cta_end - cta_start >= 1.5:
+            lines.append(
+                f"Dialogue: 1,{_format_ass_time(cta_start)},{_format_ass_time(cta_end)},CTA,,0,0,0,,{{\\fad(400,400)}}♥  {clean_cta}\n"
+            )
 
     output_ass_path.write_text("".join(lines), encoding="utf-8")
     return output_ass_path
@@ -394,8 +438,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 class SubtitleEngine:
     """Local faster-whisper transcription engine with Audio-First 6-segment aligner."""
 
-    def __init__(self, db: DatabaseManager) -> None:
+    def __init__(self, db: DatabaseManager, font_size: int = DEFAULT_SUBTITLE_FONT_SIZE) -> None:
         self.db = db
+        self.font_size = int(font_size or DEFAULT_SUBTITLE_FONT_SIZE)
         self._model_lock = threading.Lock()
         self._model: Any = None
         self._device_label: str = "cpu/int8"
@@ -493,6 +538,8 @@ class SubtitleEngine:
         total_audio_duration: float,
         script_segments: Sequence[ScriptSegment],
         output_ass_path: Path,
+        video_hook: str = "",
+        cta_overlay: str = "",
         cancel_event: Optional[asyncio.Event] = None,
     ) -> SubtitleBuildResult:
         """Run local faster-whisper word-level transcription, align 6 segments, and build .ass."""
@@ -605,6 +652,10 @@ class SubtitleEngine:
             words,
             output_ass_path,
             fallback_segments=aligned,
+            font_size=self.font_size,
+            video_hook=video_hook,
+            cta_overlay=cta_overlay,
+            total_audio_duration=effective_duration,
         )
 
         summary = ", ".join(f"{a.action_tag}={a.seg_duration:.1f}s" for a in aligned)
