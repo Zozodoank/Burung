@@ -1,0 +1,608 @@
+"""FastAPI server, WebSocket /ws/live hub, static preview serving, and studio REST controls."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import socket
+import subprocess
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+
+from dotenv import load_dotenv
+from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from app import (
+    CONFIG_PATH,
+    DB_PATH,
+    OUTPUT_DIR,
+    PROJECT_ROOT,
+    STATIC_DIR,
+    TEMP_DIR,
+    ensure_project_dirs,
+    get_augmented_env,
+    get_ubuntu_system_info,
+    is_headless_linux,
+    resolve_binary,
+)
+from app.db import DatabaseManager
+from app.fonts import select_subtitle_font
+from app.quota_guard import FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI, QuotaGuard
+from app.script_tts_engine import ScriptTTSEngine
+from app.species_manager import SpeciesManager
+from app.subtitle_engine import SubtitleEngine
+from app.video_renderer import VideoRenderer, format_caption_text
+from app.vision_judge import VisionJudge
+from app.worker import StudioWorker
+from app.youtube_scout import YouTubeScout
+
+# Load local .env variables if present
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+
+_VIRTUAL_IFACE_PREFIXES = (
+    "lo",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "lxdbr",
+    "incusbr",
+    "cni",
+    "flannel",
+    "podman",
+    "cali",
+)
+
+
+def get_studio_port() -> int:
+    raw = os.getenv("STUDIO_PORT", "8765").strip()
+    try:
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    except ValueError:
+        pass
+    return 8765
+
+
+def get_lan_urls(port: Optional[int] = None) -> list[str]:
+    """Discover local Wi-Fi / Ethernet / Hotspot LAN IPv4 addresses on Ubuntu for Android access."""
+    resolved_port = get_studio_port() if port is None else int(port)
+    ips: list[str] = []
+
+    def _add_ip(addr: str) -> None:
+        cleaned = (addr or "").strip()
+        if (
+            cleaned
+            and not cleaned.startswith(("127.", "169.254.", "0."))
+            and cleaned not in ips
+        ):
+            ips.append(cleaned)
+
+    # 1. Kernel default outbound route check (no network packets sent)
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            _add_ip(sock.getsockname()[0])
+        finally:
+            sock.close()
+    except OSError:
+        pass
+
+    # 2. Ubuntu/Linux iproute2 inspection (works even on offline Wi-Fi/Hotspot LANs)
+    ip_bin = resolve_binary("ip")
+    if os.name != "nt" and ip_bin:
+        try:
+            proc = subprocess.run(
+                [ip_bin, "-4", "-o", "addr", "show", "scope", "global"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+                check=False,
+                env=get_augmented_env(),
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    # Format: "2: wlp2s0    inet 192.168.1.42/24 brd ... scope global ..."
+                    m = re.match(r"^\d+:\s+([^\s:]+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/", line.strip())
+                    if not m:
+                        continue
+                    iface, addr = m.group(1), m.group(2)
+                    if iface.startswith(_VIRTUAL_IFACE_PREFIXES):
+                        continue
+                    _add_ip(addr)
+        except Exception:
+            pass
+
+    # 3. Hostname resolution fallback
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            _add_ip(str(info[4][0]))
+    except OSError:
+        pass
+
+    return [f"http://{ip}:{resolved_port}" for ip in ips]
+
+
+class TTSModeRequest(BaseModel):
+    mode: str = Field(..., description="'auto_local' or 'strict_gemini'")
+
+
+class ExpandSpeciesRequest(BaseModel):
+    count: int = Field(default=200, ge=10, le=500)
+
+
+class LiveConnectionManager:
+    """Thread-safe WebSocket broadcaster for real-time Neon Control Center updates."""
+
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._clients.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    async def broadcast(self, event_type: str, data: Any) -> None:
+        if not self._clients:
+            return
+        payload = {"type": event_type, "data": data}
+        dead: list[WebSocket] = []
+        for client in list(self._clients):
+            try:
+                await client.send_json(payload)
+            except Exception:
+                dead.append(client)
+        for ws in dead:
+            self._clients.discard(ws)
+
+    def broadcast_threadsafe(self, event_type: str, data: Any) -> None:
+        if self._loop is None or self._loop.is_closed() or not self._clients:
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(self.broadcast(event_type, data), self._loop)
+        except Exception:
+            pass
+
+
+class StudioContainer:
+    """Holds initialized service singletons for the FastAPI app lifecycle."""
+
+    def __init__(self) -> None:
+        self.ws_manager = LiveConnectionManager()
+        self.db = DatabaseManager(DB_PATH)
+        self.quota_guard: Optional[QuotaGuard] = None
+        self.species_manager: Optional[SpeciesManager] = None
+        self.youtube_scout: Optional[YouTubeScout] = None
+        self.vision_judge: Optional[VisionJudge] = None
+        self.script_tts_engine: Optional[ScriptTTSEngine] = None
+        self.subtitle_engine: Optional[SubtitleEngine] = None
+        self.video_renderer: Optional[VideoRenderer] = None
+        self.worker: Optional[StudioWorker] = None
+        self._ticker_task: Optional[asyncio.Task[None]] = None
+        self._system_info_cache: Optional[dict[str, Any]] = None
+
+    def startup(self, loop: asyncio.AbstractEventLoop) -> None:
+        ensure_project_dirs()
+        self.ws_manager.bind_loop(loop)
+
+        self.db.initialize()
+        self.db.set_log_hook(
+            lambda log_entry: self.ws_manager.broadcast_threadsafe("log", log_entry)
+        )
+        self.db.recover_from_crash(TEMP_DIR)
+
+        self.quota_guard = QuotaGuard(
+            db=self.db,
+            config_path=CONFIG_PATH,
+            on_state_change=lambda snap: self.ws_manager.broadcast_threadsafe(
+                "quota_update", snap
+            ),
+        )
+        self.species_manager = SpeciesManager(db=self.db, quota_guard=self.quota_guard)
+        self.species_manager.ensure_seeded()
+
+        settings = self.quota_guard.settings
+        res = settings.get("target_resolution", [1440, 2560])
+        fps = int(settings.get("fps", 30))
+        enc_pref = settings.get("encoder_preference")
+
+        self.youtube_scout = YouTubeScout(db=self.db)
+        self.vision_judge = VisionJudge(db=self.db, quota_guard=self.quota_guard)
+        self.script_tts_engine = ScriptTTSEngine(db=self.db, quota_guard=self.quota_guard)
+        self.subtitle_engine = SubtitleEngine(db=self.db)
+        self.video_renderer = VideoRenderer(
+            db=self.db,
+            target_resolution=(int(res[0]), int(res[1])),
+            fps=fps,
+            encoder_preference=enc_pref,
+        )
+        self.worker = StudioWorker(
+            db=self.db,
+            quota_guard=self.quota_guard,
+            species_manager=self.species_manager,
+            youtube_scout=self.youtube_scout,
+            vision_judge=self.vision_judge,
+            script_tts_engine=self.script_tts_engine,
+            subtitle_engine=self.subtitle_engine,
+            video_renderer=self.video_renderer,
+            on_event=self.ws_manager.broadcast_threadsafe,
+        )
+        self._system_info_cache = get_ubuntu_system_info()
+        self.db.add_log(
+            "INFO",
+            "SYSTEM",
+            f"AvianAutoStudio ready on {self._system_info_cache.get('distro_name', 'Linux')} "
+            f"(Python {self._system_info_cache.get('python_version', '?')}) | "
+            f"Species queued: {self.db.get_species_count()} | "
+            f"Encoder: {self.video_renderer.encoder.codec} [{self.video_renderer.encoder.badge}].",
+        )
+        self._ticker_task = loop.create_task(self._cooldown_ticker(), name="quota_ticker")
+
+    async def shutdown(self) -> None:
+        if self._ticker_task is not None and not self._ticker_task.done():
+            self._ticker_task.cancel()
+            try:
+                await self._ticker_task
+            except asyncio.CancelledError:
+                pass
+        if self.worker is not None and self.worker.is_running():
+            await self.worker.force_stop()
+
+    async def _cooldown_ticker(self) -> None:
+        """Broadcast live 1-second quota countdown ticks including final COOLDOWN -> ACTIVE transition."""
+        prev_had_cooldown = False
+        while True:
+            await asyncio.sleep(1.0)
+            if self.quota_guard is None:
+                continue
+            snap = self.quota_guard.get_snapshot()
+            has_cooldown = any(
+                m["status"] == "COOLDOWN"
+                for pool in snap["pools"].values()
+                for m in pool
+            )
+            if has_cooldown or prev_had_cooldown:
+                await self.ws_manager.broadcast("quota_update", snap)
+            prev_had_cooldown = has_cooldown
+
+    def build_system_health(self, *, refresh: bool = False) -> dict[str, Any]:
+        if refresh or self._system_info_cache is None:
+            self._system_info_cache = get_ubuntu_system_info()
+        info = dict(self._system_info_cache)
+        info["js_runtime"] = (
+            self.youtube_scout._detect_js_runtime() if self.youtube_scout is not None else None
+        )
+        font_name, _bold = select_subtitle_font()
+        info["subtitle_font"] = font_name
+        if self.video_renderer is not None:
+            info["encoder"] = {
+                "codec": self.video_renderer.encoder.codec,
+                "badge": self.video_renderer.encoder.badge,
+            }
+        return info
+
+    def build_full_snapshot(self) -> dict[str, Any]:
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        api_key_ready = bool(api_key and api_key != "your_gemini_api_key_here")
+        return {
+            "api_key_configured": api_key_ready,
+            "network_urls": get_lan_urls(),
+            "system": self.build_system_health(),
+            "worker": self.worker.get_worker_snapshot() if self.worker else {},
+            "kpis": self.db.get_kpis(),
+            "quota": self.quota_guard.get_snapshot() if self.quota_guard else {},
+            "outputs": self.db.get_recent_outputs(20),
+            "logs": self.db.get_recent_logs(120),
+        }
+
+
+studio = StudioContainer()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    loop = asyncio.get_running_loop()
+    studio.startup(loop)
+    try:
+        yield
+    finally:
+        await studio.shutdown()
+
+
+app = FastAPI(
+    title="AvianAutoStudio — 1440p Smart Router Control Center",
+    version="2.1.0",
+    lifespan=lifespan,
+)
+
+# Ensure static & preview directories exist before mounting
+ensure_project_dirs()
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/temp", StaticFiles(directory=str(TEMP_DIR)), name="temp")
+app.mount("/output", StaticFiles(directory=str(OUTPUT_DIR)), name="output")
+
+
+@app.get("/", include_in_schema=False)
+async def serve_dashboard() -> FileResponse:
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="Dashboard index.html not found")
+    return FileResponse(str(index_path))
+
+
+@app.get("/api/status")
+async def get_status() -> dict[str, Any]:
+    return studio.build_full_snapshot()
+
+
+@app.get("/api/system/health")
+async def get_system_health() -> dict[str, Any]:
+    return studio.build_system_health(refresh=True)
+
+
+@app.post("/api/batch/start")
+async def start_batch() -> dict[str, Any]:
+    if studio.worker is None:
+        raise HTTPException(status_code=503, detail="Worker not initialized")
+    result = await studio.worker.start_batch()
+    await studio.ws_manager.broadcast("snapshot", studio.build_full_snapshot())
+    return result
+
+
+@app.post("/api/batch/stop-after-current")
+async def stop_after_current() -> dict[str, Any]:
+    if studio.worker is None:
+        raise HTTPException(status_code=503, detail="Worker not initialized")
+    result = await studio.worker.stop_after_current()
+    await studio.ws_manager.broadcast("worker_state", studio.worker.get_worker_snapshot())
+    return result
+
+
+@app.post("/api/batch/force-stop")
+async def force_stop() -> dict[str, Any]:
+    if studio.worker is None:
+        raise HTTPException(status_code=503, detail="Worker not initialized")
+    result = await studio.worker.force_stop()
+    await studio.ws_manager.broadcast("snapshot", studio.build_full_snapshot())
+    return result
+
+
+@app.post("/api/tts/mode")
+async def update_tts_mode(req: TTSModeRequest) -> dict[str, Any]:
+    if studio.quota_guard is None:
+        raise HTTPException(status_code=503, detail="QuotaGuard not initialized")
+    mode = req.mode.strip().lower()
+    if mode not in (FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI):
+        raise HTTPException(
+            status_code=400,
+            detail="mode must be 'auto_local' or 'strict_gemini'",
+        )
+    applied = studio.quota_guard.set_tts_fallback_mode(mode)
+    return {
+        "ok": True,
+        "tts_fallback_mode": applied,
+        "quota": studio.quota_guard.get_snapshot(),
+    }
+
+
+@app.post("/api/species/expand")
+async def expand_species(
+    req: Optional[ExpandSpeciesRequest] = Body(default=None),
+) -> dict[str, Any]:
+    if studio.species_manager is None:
+        raise HTTPException(status_code=503, detail="SpeciesManager not initialized")
+    count = req.count if req is not None else 200
+    try:
+        result = await studio.species_manager.expand_species_pool(batch_size=count)
+        await studio.ws_manager.broadcast("kpi_update", studio.db.get_kpis())
+        return {"ok": True, **result, "kpis": studio.db.get_kpis()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/quota/reset")
+async def reset_quota() -> dict[str, Any]:
+    if studio.quota_guard is None:
+        raise HTTPException(status_code=503, detail="QuotaGuard not initialized")
+    studio.quota_guard.reset_daily_quotas("Operator dashboard reset")
+    if studio.worker is not None:
+        studio.worker.clear_auto_stop_state()
+    await studio.ws_manager.broadcast("snapshot", studio.build_full_snapshot())
+    return {"ok": True, "quota": studio.quota_guard.get_snapshot()}
+
+
+@app.get("/api/outputs")
+async def get_outputs(limit: int = 20) -> dict[str, Any]:
+    safe_limit = max(1, min(100, limit))
+    return {"outputs": studio.db.get_recent_outputs(safe_limit)}
+
+
+def _resolve_safe_output_file(target: Path) -> Path:
+    resolved = target.resolve()
+    output_root = OUTPUT_DIR.resolve()
+    try:
+        resolved.relative_to(output_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Path outside output directory") from exc
+    if not resolved.exists() or not resolved.is_file():
+        raise HTTPException(status_code=404, detail=f"File not found: {resolved.name}")
+    return resolved
+
+
+@app.get("/api/outputs/{render_id}/caption")
+async def get_output_caption(render_id: int) -> dict[str, Any]:
+    """Return structured title, caption, and hashtags ready for 1-tap copy on Android/Desktop."""
+    row = studio.db.get_render_by_id(render_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Render record not found")
+
+    meta_path = _resolve_safe_output_file(Path(str(row["metadata_path"])))
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    title = str(meta.get("title") or row.get("common_name") or "").strip()
+    description = str(meta.get("description") or "").strip()
+    hashtags = [str(t).strip() for t in (meta.get("hashtags") or []) if str(t).strip()]
+    caption_block, full_txt = format_caption_text(
+        title=title, description=description, hashtags=hashtags
+    )
+    return {
+        "render_id": render_id,
+        "title": title,
+        "description": caption_block,
+        "hashtags": hashtags,
+        "hashtags_line": " ".join(hashtags),
+        "full_text": full_txt,
+    }
+
+
+@app.get("/api/outputs/{render_id}/download/{asset_type}")
+async def download_output_asset(render_id: int, asset_type: str) -> FileResponse:
+    """Serve mp4, cover, thumbnail (titled), or caption.txt with Content-Disposition: attachment for Android."""
+    row = studio.db.get_render_by_id(render_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Render record not found")
+
+    mp4_path = Path(str(row["mp4_path"]))
+    out_dir = mp4_path.parent
+    slug = mp4_path.stem.replace("_1440p", "")
+
+    kind = asset_type.strip().lower()
+    if kind == "mp4":
+        file_path = _resolve_safe_output_file(mp4_path)
+        return FileResponse(
+            str(file_path),
+            media_type="video/mp4",
+            filename=file_path.name,
+        )
+    if kind == "cover":
+        file_path = _resolve_safe_output_file(Path(str(row["cover_path"])))
+        return FileResponse(
+            str(file_path),
+            media_type="image/jpeg",
+            filename=f"{slug}_cover_clean.jpg",
+        )
+    if kind == "thumbnail":
+        titled = out_dir / "thumbnail_titled.jpg"
+        chosen = titled if titled.exists() else Path(str(row["cover_path"]))
+        file_path = _resolve_safe_output_file(chosen)
+        return FileResponse(
+            str(file_path),
+            media_type="image/jpeg",
+            filename=f"{slug}_thumbnail.jpg",
+        )
+    if kind == "caption":
+        cap_file = out_dir / "caption.txt"
+        if not cap_file.exists():
+            # Generate caption.txt on the fly for older renders
+            meta_p = _resolve_safe_output_file(Path(str(row["metadata_path"])))
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            _, full_txt = format_caption_text(
+                title=str(meta.get("title") or ""),
+                description=str(meta.get("description") or ""),
+                hashtags=meta.get("hashtags") or [],
+            )
+            cap_file.write_text(full_txt, encoding="utf-8")
+        file_path = _resolve_safe_output_file(cap_file)
+        return FileResponse(
+            str(file_path),
+            media_type="text/plain; charset=utf-8",
+            filename=f"{slug}_caption.txt",
+        )
+
+    raise HTTPException(
+        status_code=400,
+        detail="asset_type must be one of: mp4, cover, thumbnail, caption",
+    )
+
+
+@app.post("/api/outputs/{render_id}/open-folder")
+async def open_output_folder(render_id: int) -> dict[str, Any]:
+    row = studio.db.get_render_by_id(render_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Render record not found")
+
+    mp4_path = Path(str(row["mp4_path"])).resolve()
+    folder = mp4_path.parent
+    output_root = OUTPUT_DIR.resolve()
+
+    # Security check: only allow opening folders inside AvianAutoStudio/output/
+    try:
+        folder.relative_to(output_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Path outside output directory") from exc
+
+    if not folder.exists():
+        raise HTTPException(status_code=404, detail=f"Folder does not exist: {folder}")
+
+    try:
+        if os.name == "nt":
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        else:
+            if is_headless_linux():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Host is running headless (no desktop GUI display). Output folder: {folder}",
+                )
+            xdg_open = resolve_binary("xdg-open")
+            if xdg_open:
+                opener_cmd = [xdg_open, str(folder)]
+            else:
+                gio_bin = resolve_binary("gio")
+                if not gio_bin:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"xdg-open not installed (sudo apt install xdg-utils). Output folder: {folder}",
+                    )
+                opener_cmd = [gio_bin, "open", str(folder)]
+            subprocess.Popen(
+                opener_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                shell=False,
+                env=get_augmented_env(),
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to open folder: {exc}") from exc
+
+    return {"ok": True, "opened": str(folder)}
+
+
+@app.get("/api/logs")
+async def get_logs(limit: int = 120) -> dict[str, Any]:
+    safe_limit = max(1, min(500, limit))
+    return {"logs": studio.db.get_recent_logs(safe_limit)}
+
+
+@app.websocket("/ws/live")
+async def websocket_live(ws: WebSocket) -> None:
+    await studio.ws_manager.connect(ws)
+    try:
+        await ws.send_json({"type": "snapshot", "data": studio.build_full_snapshot()})
+        while True:
+            # Keep connection alive and accept optional ping messages from dashboard
+            msg = await ws.receive_text()
+            if msg.strip().lower() == "ping":
+                await ws.send_json({"type": "pong"})
+    except WebSocketDisconnect:
+        studio.ws_manager.disconnect(ws)
+    except Exception:
+        studio.ws_manager.disconnect(ws)

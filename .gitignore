@@ -1,0 +1,34 @@
+# Python & Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment secrets & browser cookies
+.env
+cookies.txt
+*cookies*.txt
+
+# Runtime SQLite WAL state
+data/studio.db
+data/studio.db-wal
+data/studio.db-shm
+
+# Downloaded AI models & generated media
+assets/models/*.onnx
+assets/models/*.bin
+assets/models/*.part
+assets/ambience/auto_forest_pink_ambience.wav
+output/*
+!output/.gitkeep
+temp/*
+!temp/.gitkeep
+
+# OS & editor clutter
+.DS_Store
+*.swp
+*.swo
+*~
