@@ -262,7 +262,7 @@
         <div class="neon-card rounded-xl p-4">
           <div class="text-xs font-mono uppercase tracking-wider text-[#8B9BB4]">Skipped Low Footage</div>
           <div id="kpiSkipped" class="mt-1.5 font-mono text-3xl font-bold text-[#FFB800]">0</div>
-          <div class="mt-1 text-[11px] text-[#8B9BB4]">Failed &ge;50% clean or &ge;75s gate</div>
+          <div class="mt-1 text-[11px] text-[#8B9BB4]">Failed &ge;50% clean, &ge;110s or unique gate</div>
         </div>
         <div class="neon-card rounded-xl p-4">
           <div class="text-xs font-mono uppercase tracking-wider text-[#8B9BB4]">Pending Species Queue</div>
@@ -405,19 +405,19 @@
               </div>
             </div>
 
-            <!-- Bar 2: Accumulated Clean Footage >= 75s -->
+            <!-- Bar 2: Accumulated Clean Footage >= 110s -->
             <div class="rounded-xl bg-[#06080D] border border-[#00F5D4]/20 p-3.5 space-y-2">
               <div class="flex items-center justify-between font-mono text-xs">
-                <span class="text-[#8B9BB4]">Accumulated Clean Footage (&ge; 75s)</span>
-                <span id="accumSecValue" class="font-bold text-[#00F5D4]">0.0s / 75s</span>
+                <span id="accumTargetTitle" class="text-[#8B9BB4]">Accumulated Clean Footage (&ge; 110s)</span>
+                <span id="accumSecValue" class="font-bold text-[#00F5D4]">0.0s / 110s</span>
               </div>
               <div class="w-full h-3 rounded-full bg-[#0D121F] border border-white/10 overflow-hidden">
                 <div id="accumSecBar" class="h-full rounded-full transition-all duration-300 bg-[#00F5D4]" style="width: 0%"></div>
               </div>
               <div class="flex justify-between font-mono text-[10px] text-[#8B9BB4]">
                 <span>0s</span>
-                <span>MIN 3.5s/CLIP</span>
-                <span>75s TARGET</span>
+                <span>MIN 3.5s/CLIP · 0% REPEAT</span>
+                <span id="accumTargetAxis">110s TARGET</span>
               </div>
             </div>
           </div>
@@ -882,9 +882,13 @@
       }
 
       const minClean = Number(ins.min_clean_percent ?? 50);
-      const targetSec = Number(ins.target_clean_duration_sec ?? 75);
+      const targetSec = Number(ins.target_clean_duration_sec ?? 110);
       const cleanPct = Number(ins.weighted_clean_percent ?? 0);
       const accumSec = Number(ins.accumulated_seconds ?? 0);
+      const accumTitleEl = document.getElementById('accumTargetTitle');
+      const accumAxisEl = document.getElementById('accumTargetAxis');
+      if (accumTitleEl) accumTitleEl.textContent = `Accumulated Clean Footage (\u2265 ${targetSec}s)`;
+      if (accumAxisEl) accumAxisEl.textContent = `${targetSec}s TARGET`;
 
       const cleanVal = document.getElementById('cleanPctValue');
       const cleanBar = document.getElementById('cleanPctBar');
@@ -924,7 +928,7 @@
       }
 
       listEl.innerHTML = cands.map(c => {
-        const badgeColor = c.accepted ? '#39FF14' : (c.usable_seconds >= 15 ? '#FFB800' : '#FF2A85');
+        const badgeColor = c.accepted ? '#39FF14' : (c.usable_seconds >= 20 ? '#FFB800' : '#FF2A85');
         const label = c.verdict ? c.verdict.toUpperCase() : (c.accepted ? 'ACCEPTED' : 'REJECTED');
         return `
           <div class="rounded-lg bg-[#0D121F] border border-white/10 px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5">

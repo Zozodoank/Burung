@@ -34,13 +34,18 @@ from app.db import DatabaseManager
 from app.fonts import load_pil_font
 from app.script_tts_engine import DocumentaryScript
 from app.subtitle_engine import AlignedSegment
+from app.vision_judge import find_duplicate_shot_indices, is_shot_visually_duplicate
 from app.youtube_scout import DownloadedClipSegment
 
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
 
 
 class DirtyFootageRejectedError(RuntimeError):
-    """Raised when Pass 1 zero-tolerance shot audit finds zero verified-clean shots."""
+    """Raised when Pass 1 zero-tolerance shot audit rejects footage or cannot replace without repetition."""
+
+
+class InsufficientUniqueFootageError(DirtyFootageRejectedError):
+    """Raised when unique unused clean footage cannot cover the narration without repeating scenes."""
 
 
 @dataclass(frozen=True)
@@ -299,59 +304,309 @@ def split_segment_into_shot_durations(
     return shots
 
 
+INTER_SHOT_GAP_SEC = 0.15
+MIN_SUBSPLIT_SHOT_SEC = 2.0
+
+
+def _deoverlap_downloaded_clips(
+    downloaded_clips: Sequence[DownloadedClipSegment],
+    min_usable_sec: float = MIN_SUBSPLIT_SHOT_SEC,
+) -> list[DownloadedClipSegment]:
+    """Ensure input clip spans on the same local file never overlap in time."""
+    if not downloaded_clips:
+        return []
+
+    by_file: dict[str, list[DownloadedClipSegment]] = {}
+    file_order: list[str] = []
+    for clip in downloaded_clips:
+        key = str(clip.file_path)
+        if key not in by_file:
+            by_file[key] = []
+            file_order.append(key)
+        by_file[key].append(clip)
+
+    cleaned: list[DownloadedClipSegment] = []
+    for key in file_order:
+        group = sorted(
+            by_file[key],
+            key=lambda c: (float(c.local_start_sec), -float(c.visual_quality_score)),
+        )
+        last_end = -1.0
+        for clip in group:
+            start = max(float(clip.local_start_sec), last_end)
+            end = float(clip.local_end_sec)
+            if end - start < min_usable_sec:
+                continue
+            shift = start - float(clip.local_start_sec)
+            cleaned.append(
+                DownloadedClipSegment(
+                    file_path=clip.file_path,
+                    video_id=clip.video_id,
+                    action_tag=clip.action_tag,
+                    visual_quality_score=clip.visual_quality_score,
+                    local_start_sec=round(start, 3),
+                    local_end_sec=round(end, 3),
+                    source_start_sec=round(float(clip.source_start_sec) + shift, 3),
+                    source_end_sec=round(float(clip.source_end_sec), 3),
+                )
+            )
+            last_end = end
+    return cleaned
+
+
+def estimate_effective_unique_footage_sec(
+    downloaded_clips: Sequence[DownloadedClipSegment],
+    *,
+    min_clip_sec: float = 3.5,
+    per_clip_overhead_sec: float = 0.35,
+) -> float:
+    """Estimate realistic packable unique footage seconds after de-overlapping and cut-gap overhead."""
+    unique_clips = _deoverlap_downloaded_clips(downloaded_clips, min_usable_sec=min_clip_sec)
+    return round(
+        sum(max(0.0, c.duration - per_clip_overhead_sec) for c in unique_clips),
+        2,
+    )
+
+
+def pop_fresh_reserve_span(
+    reserve_clips: list[DownloadedClipSegment],
+    target_dur: float,
+    *,
+    preferred_action_tag: str = "",
+    avoid_video_ids: Sequence[str] = (),
+    gap_sec: float = INTER_SHOT_GAP_SEC,
+) -> Optional[tuple[DownloadedClipSegment, float]]:
+    """Pop a strictly unused, never-repeated span of exact target_dur from reserve_clips (mutates pool)."""
+    dur = max(0.5, float(target_dur))
+    eligible = [
+        i
+        for i, clip in enumerate(reserve_clips)
+        if (clip.local_end_sec - clip.local_start_sec) >= dur - 0.02
+    ]
+    if not eligible:
+        return None
+
+    avoid_set = set(avoid_video_ids)
+
+    def _rank(idx: int) -> tuple[Any, ...]:
+        clip = reserve_clips[idx]
+        avail = clip.local_end_sec - clip.local_start_sec
+        rem = avail - dur
+        # Avoid creating awkward 1.2..3.7s stranded stubs when cleaner fits exist
+        frag_penalty = 0 if (rem >= 3.8 or rem <= 1.2) else 1
+        return (
+            0 if (preferred_action_tag and clip.action_tag == preferred_action_tag) else 1,
+            0 if clip.video_id not in avoid_set else 1,
+            frag_penalty,
+            -clip.visual_quality_score,
+            -avail,
+        )
+
+    chosen_idx = min(eligible, key=_rank)
+    clip = reserve_clips[chosen_idx]
+    trim_start = round(float(clip.local_start_sec), 3)
+    span_end = min(float(clip.local_end_sec), round(trim_start + dur, 3))
+
+    popped = DownloadedClipSegment(
+        file_path=clip.file_path,
+        video_id=clip.video_id,
+        action_tag=clip.action_tag,
+        visual_quality_score=clip.visual_quality_score,
+        local_start_sec=trim_start,
+        local_end_sec=round(span_end, 3),
+        source_start_sec=clip.source_start_sec,
+        source_end_sec=round(clip.source_start_sec + (span_end - trim_start), 3),
+    )
+
+    next_start = round(trim_start + dur + gap_sec, 3)
+    if clip.local_end_sec - next_start >= MIN_SUBSPLIT_SHOT_SEC:
+        shift = next_start - clip.local_start_sec
+        reserve_clips[chosen_idx] = DownloadedClipSegment(
+            file_path=clip.file_path,
+            video_id=clip.video_id,
+            action_tag=clip.action_tag,
+            visual_quality_score=clip.visual_quality_score,
+            local_start_sec=next_start,
+            local_end_sec=clip.local_end_sec,
+            source_start_sec=round(clip.source_start_sec + shift, 3),
+            source_end_sec=clip.source_end_sec,
+        )
+    else:
+        reserve_clips.pop(chosen_idx)
+
+    return popped, trim_start
+
+
+def plan_visual_shots_with_reserve(
+    aligned_segments: Sequence[AlignedSegment],
+    downloaded_clips: Sequence[DownloadedClipSegment],
+    *,
+    inter_shot_gap_sec: float = INTER_SHOT_GAP_SEC,
+) -> tuple[list[PlannedShot], list[DownloadedClipSegment]]:
+    """Map Audio-First durations onto strictly non-repeating unique clip spans + return unused reserve pool."""
+    unique_clips = _deoverlap_downloaded_clips(downloaded_clips, min_usable_sec=MIN_SUBSPLIT_SHOT_SEC)
+    if not unique_clips:
+        raise InsufficientUniqueFootageError("No valid downloaded HD clips available for visual planning.")
+
+    clip_cursors: dict[int, float] = {
+        idx: float(clip.local_start_sec) for idx, clip in enumerate(unique_clips)
+    }
+    clip_use_counts: dict[int, int] = {idx: 0 for idx in range(len(unique_clips))}
+    prev_clip_idx: Optional[int] = None
+
+    def _remaining(idx: int) -> float:
+        return max(0.0, float(unique_clips[idx].local_end_sec) - clip_cursors[idx])
+
+    def _pick_single_clip(action_tag: str, shot_dur: float, *, exclude_idx: Optional[int] = None) -> Optional[int]:
+        eligible = [
+            i
+            for i in range(len(unique_clips))
+            if i != exclude_idx and _remaining(i) >= shot_dur - 0.02
+        ]
+        if not eligible:
+            return None
+
+        def _rank(i: int) -> tuple[Any, ...]:
+            clip = unique_clips[i]
+            avail = _remaining(i)
+            rem_after = avail - shot_dur
+            frag_penalty = 0 if (rem_after >= 3.8 or rem_after <= 1.2) else 1
+            same_as_prev = 1 if (prev_clip_idx is not None and i == prev_clip_idx) else 0
+            tag_miss = 0 if clip.action_tag == action_tag else 1
+            return (
+                0 if (tag_miss == 0 and same_as_prev == 0) else 1,
+                same_as_prev,
+                tag_miss,
+                clip_use_counts[i],
+                frag_penalty,
+                -clip.visual_quality_score,
+                -avail,
+            )
+
+        return min(eligible, key=_rank)
+
+    def _consume_clip(idx: int, dur: float) -> float:
+        nonlocal prev_clip_idx
+        clip = unique_clips[idx]
+        trim_start = round(clip_cursors[idx], 3)
+        clip_cursors[idx] = min(
+            float(clip.local_end_sec),
+            round(trim_start + dur + inter_shot_gap_sec, 3),
+        )
+        clip_use_counts[idx] += 1
+        prev_clip_idx = idx
+        return trim_start
+
+    def _find_clean_subsplit(action_tag: str, shot_dur: float) -> Optional[list[tuple[int, float]]]:
+        """If no single clip holds shot_dur, split across 2 distinct unused clips (>= 2.0s each) without repeating."""
+        if shot_dur < MIN_SUBSPLIT_SHOT_SEC * 2.0:
+            return None
+        # Try taking a clean slice from any clip with >= 2.0s remaining such that another clip holds the remainder
+        candidates = sorted(
+            [i for i in range(len(unique_clips)) if _remaining(i) >= MIN_SUBSPLIT_SHOT_SEC],
+            key=lambda i: (
+                0 if (prev_clip_idx is not None and i != prev_clip_idx) else 1,
+                0 if unique_clips[i].action_tag == action_tag else 1,
+                -_remaining(i),
+            ),
+        )
+        for first_idx in candidates:
+            max_first = min(_remaining(first_idx), shot_dur - MIN_SUBSPLIT_SHOT_SEC)
+            if max_first < MIN_SUBSPLIT_SHOT_SEC:
+                continue
+            # Prefer a balanced split when possible, capped by first clip's remaining footage
+            first_dur = round(min(max_first, max(MIN_SUBSPLIT_SHOT_SEC, shot_dur / 2.0)), 3)
+            second_dur = round(shot_dur - first_dur, 3)
+            if second_dur < MIN_SUBSPLIT_SHOT_SEC:
+                continue
+            second_idx = _pick_single_clip(action_tag, second_dur, exclude_idx=first_idx)
+            if second_idx is not None:
+                return [(first_idx, first_dur), (second_idx, second_dur)]
+            # Also try using almost all of first_idx so second_dur becomes smaller
+            first_dur_max = round(max_first, 3)
+            second_dur_min = round(shot_dur - first_dur_max, 3)
+            if second_dur_min >= MIN_SUBSPLIT_SHOT_SEC:
+                second_idx = _pick_single_clip(action_tag, second_dur_min, exclude_idx=first_idx)
+                if second_idx is not None:
+                    return [(first_idx, first_dur_max), (second_idx, second_dur_min)]
+        return None
+
+    total_required = sum(max(0.5, float(seg.seg_duration)) for seg in aligned_segments)
+    planned: list[PlannedShot] = []
+
+    for seg_idx, seg in enumerate(aligned_segments):
+        shot_durs = split_segment_into_shot_durations(seg.seg_duration)
+        for sdur in shot_durs:
+            chosen_idx = _pick_single_clip(seg.action_tag, sdur)
+            if chosen_idx is not None:
+                trim_start = _consume_clip(chosen_idx, sdur)
+                planned.append(
+                    PlannedShot(
+                        segment_index=seg_idx,
+                        action_tag=seg.action_tag,
+                        clip=unique_clips[chosen_idx],
+                        trim_start=trim_start,
+                        duration=sdur,
+                    )
+                )
+                continue
+
+            subsplit = _find_clean_subsplit(seg.action_tag, sdur)
+            if subsplit is not None:
+                for sub_idx, sub_dur in subsplit:
+                    trim_start = _consume_clip(sub_idx, sub_dur)
+                    planned.append(
+                        PlannedShot(
+                            segment_index=seg_idx,
+                            action_tag=seg.action_tag,
+                            clip=unique_clips[sub_idx],
+                            trim_start=trim_start,
+                            duration=sub_dur,
+                        )
+                    )
+                continue
+
+            planned_so_far = sum(p.duration for p in planned)
+            rem_pool = sum(_remaining(i) for i in range(len(unique_clips)))
+            raise InsufficientUniqueFootageError(
+                f"Insufficient unique non-repeating footage: need {total_required:.1f}s narration "
+                f"(stalled at {planned_so_far:.1f}s needing {sdur:.1f}s shot; only {rem_pool:.1f}s fragmented unused left). "
+                f"Refusing to repeat or loop clips."
+            )
+
+    # Collect strictly disjoint, never-used tail spans into reserve pool for dirty/duplicate shot replacement
+    reserve_clips: list[DownloadedClipSegment] = []
+    for idx, clip in enumerate(unique_clips):
+        rem_start = round(clip_cursors[idx], 3)
+        rem_end = float(clip.local_end_sec)
+        if rem_end - rem_start >= MIN_SUBSPLIT_SHOT_SEC:
+            shift = rem_start - float(clip.local_start_sec)
+            reserve_clips.append(
+                DownloadedClipSegment(
+                    file_path=clip.file_path,
+                    video_id=clip.video_id,
+                    action_tag=clip.action_tag,
+                    visual_quality_score=clip.visual_quality_score,
+                    local_start_sec=rem_start,
+                    local_end_sec=round(rem_end, 3),
+                    source_start_sec=round(float(clip.source_start_sec) + shift, 3),
+                    source_end_sec=round(float(clip.source_end_sec), 3),
+                )
+            )
+
+    reserve_clips.sort(
+        key=lambda c: (c.duration >= 5.5, c.visual_quality_score, c.duration),
+        reverse=True,
+    )
+    return planned, reserve_clips
+
+
 def plan_visual_shots(
     aligned_segments: Sequence[AlignedSegment],
     downloaded_clips: Sequence[DownloadedClipSegment],
 ) -> list[PlannedShot]:
-    """Map Audio-First segment durations onto downloaded HD clips matching action_tag without repetition."""
-    if not downloaded_clips:
-        raise ValueError("No downloaded HD clips available for visual planning")
-
-    # Track current playback cursor inside each downloaded clip so shots advance naturally
-    clip_cursors: dict[int, float] = {
-        idx: clip.local_start_sec for idx, clip in enumerate(downloaded_clips)
-    }
-    clip_use_counts: dict[int, int] = {idx: 0 for idx in range(len(downloaded_clips))}
-
-    def _pick_clip_for_shot(action_tag: str, shot_dur: float) -> tuple[int, float]:
-        # Priority 1: Matching action_tag with sufficient remaining unused footage
-        ranked = sorted(
-            range(len(downloaded_clips)),
-            key=lambda i: (
-                0 if downloaded_clips[i].action_tag == action_tag else 1,
-                0 if (downloaded_clips[i].local_end_sec - clip_cursors[i]) >= shot_dur else 1,
-                clip_use_counts[i],
-                -downloaded_clips[i].visual_quality_score,
-            ),
-        )
-        chosen_idx = ranked[0]
-        clip = downloaded_clips[chosen_idx]
-        cursor = clip_cursors[chosen_idx]
-
-        # If remaining tail is shorter than shot_dur, seek to fresh tail or wrap cleanly to clip start
-        if clip.local_end_sec - cursor < shot_dur:
-            tail_start = max(clip.local_start_sec, clip.local_end_sec - shot_dur)
-            cursor = tail_start if (tail_start > clip.local_start_sec and cursor > clip.local_start_sec) else clip.local_start_sec
-
-        clip_cursors[chosen_idx] = min(clip.local_end_sec, cursor + shot_dur)
-        clip_use_counts[chosen_idx] += 1
-        return chosen_idx, round(cursor, 3)
-
-    planned: list[PlannedShot] = []
-    for seg_idx, seg in enumerate(aligned_segments):
-        shot_durs = split_segment_into_shot_durations(seg.seg_duration)
-        for sdur in shot_durs:
-            c_idx, trim_start = _pick_clip_for_shot(seg.action_tag, sdur)
-            planned.append(
-                PlannedShot(
-                    segment_index=seg_idx,
-                    action_tag=seg.action_tag,
-                    clip=downloaded_clips[c_idx],
-                    trim_start=trim_start,
-                    duration=sdur,
-                )
-            )
-
+    """Map Audio-First segment durations onto strictly non-repeating unique downloaded HD clips."""
+    planned, _ = plan_visual_shots_with_reserve(aligned_segments, downloaded_clips)
     return planned
 
 
@@ -874,12 +1129,70 @@ class VideoRenderer:
         shots_dir = job_dir / "shots"
         shots_dir.mkdir(parents=True, exist_ok=True)
 
-        planned_shots = plan_visual_shots(aligned_segments, downloaded_clips)
+        planned_shots, reserve_clips = plan_visual_shots_with_reserve(
+            aligned_segments, downloaded_clips
+        )
+        reserve_total_sec = sum(c.duration for c in reserve_clips)
         self.db.add_log(
             "INFO",
             "RENDER",
-            f"Rendering {len(planned_shots)} Audio-First shots ({self.width}x{self.height} @ {self.fps}fps, -an)...",
+            f"Rendering {len(planned_shots)} strictly unique Audio-First shots "
+            f"({self.width}x{self.height} @ {self.fps}fps, -an | reserve unused pool: {reserve_total_sec:.1f}s across {len(reserve_clips)} span(s))...",
         )
+
+        async def _render_single_shot_file(
+            *,
+            clip: DownloadedClipSegment,
+            trim_start: float,
+            duration: float,
+            out_path: Path,
+            label: str,
+        ) -> None:
+            clip_avail = max(0.0, float(clip.local_end_sec) - float(trim_start))
+            if clip_avail + 0.05 < float(duration):
+                raise InsufficientUniqueFootageError(
+                    f"{label} requires {duration:.2f}s but clip only has {clip_avail:.2f}s unused (looping forbidden)."
+                )
+            cmd = build_shot_ffmpeg_cmd(
+                encoder=self.encoder,
+                clip_path=clip.file_path,
+                trim_start=trim_start,
+                duration=duration,
+                loop_input=False,
+                width=self.width,
+                height=self.height,
+                fps=self.fps,
+                output_path=out_path,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            rc, _, stderr = await run_tracked_subprocess(
+                cmd,
+                timeout=180.0,
+                cancel_event=cancel_event,
+            )
+            if (rc != 0 or not out_path.exists()) and self.encoder.codec != CPU_FALLBACK_ENCODER.codec:
+                self._fallback_to_cpu_encoder(stderr.strip() or f"exit code {rc}")
+                cmd = build_shot_ffmpeg_cmd(
+                    encoder=self.encoder,
+                    clip_path=clip.file_path,
+                    trim_start=trim_start,
+                    duration=duration,
+                    loop_input=False,
+                    width=self.width,
+                    height=self.height,
+                    fps=self.fps,
+                    output_path=out_path,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                rc, _, stderr = await run_tracked_subprocess(
+                    cmd,
+                    timeout=180.0,
+                    cancel_event=cancel_event,
+                )
+            if rc != 0 or not out_path.exists():
+                raise RuntimeError(
+                    f"{label} standardization failed ({self.encoder.codec}): {stderr.strip()[:220]}"
+                )
 
         rendered_shot_paths: list[Path] = []
         hook_shot_path: Optional[Path] = None
@@ -891,174 +1204,178 @@ class VideoRenderer:
                 raise asyncio.CancelledError("Render cancelled during shot standardization")
 
             shot_out = shots_dir / f"shot_{idx:03d}.mp4"
-            clip_avail = max(0.5, shot.clip.local_end_sec - shot.trim_start)
-            loop_input = clip_avail + 0.05 < shot.duration
-
-            cmd = build_shot_ffmpeg_cmd(
-                encoder=self.encoder,
-                clip_path=shot.clip.file_path,
+            await _render_single_shot_file(
+                clip=shot.clip,
                 trim_start=shot.trim_start,
                 duration=shot.duration,
-                loop_input=loop_input,
-                width=self.width,
-                height=self.height,
-                fps=self.fps,
-                output_path=shot_out,
-                ffmpeg_bin=ffmpeg_bin,
+                out_path=shot_out,
+                label=f"Shot {idx + 1}",
             )
-            rc, _, stderr = await run_tracked_subprocess(
-                cmd,
-                timeout=180.0,
-                cancel_event=cancel_event,
-            )
-            if (rc != 0 or not shot_out.exists()) and self.encoder.codec != CPU_FALLBACK_ENCODER.codec:
-                self._fallback_to_cpu_encoder(stderr.strip() or f"exit code {rc}")
-                cmd = build_shot_ffmpeg_cmd(
-                    encoder=self.encoder,
-                    clip_path=shot.clip.file_path,
-                    trim_start=shot.trim_start,
-                    duration=shot.duration,
-                    loop_input=loop_input,
-                    width=self.width,
-                    height=self.height,
-                    fps=self.fps,
-                    output_path=shot_out,
-                    ffmpeg_bin=ffmpeg_bin,
-                )
-                rc, _, stderr = await run_tracked_subprocess(
-                    cmd,
-                    timeout=180.0,
-                    cancel_event=cancel_event,
-                )
-
-            if rc != 0 or not shot_out.exists():
-                raise RuntimeError(
-                    f"Shot {idx + 1} standardization failed ({self.encoder.codec}): {stderr.strip()[:220]}"
-                )
             rendered_shot_paths.append(shot_out)
 
             if (idx + 1) == 1 or (idx + 1) % 3 == 0 or (idx + 1) == total_shots:
                 self.db.add_log(
                     "INFO",
                     "RENDER",
-                    f"Prepared shot {idx + 1}/{total_shots} ({shot.action_tag}, {shot.duration:.1f}s)...",
+                    f"Prepared unique shot {idx + 1}/{total_shots} ({shot.action_tag}, {shot.duration:.1f}s)...",
                 )
 
             if hook_shot_path is None and shot.action_tag == "hook_behavior":
                 hook_shot_path = shot_out
                 hook_shot_dur = shot.duration
 
-        # Final zero-tolerance shot gate BEFORE cover extraction and Pass 2 burn-in:
-        # audit 3 frames (start/middle/end) of EVERY rendered shot so NO human face or source text can slip in.
+        # Final zero-tolerance + zero-repetition shot gate BEFORE cover extraction and Pass 2 burn-in:
+        # 1. Audit 3 frames (start/middle/end) of EVERY rendered shot for zero humans & zero source text/graphics.
+        # 2. Run perceptual phash dedup across all rendered shots to catch any B-roll replays from source videos.
+        # 3. Replace ANY flagged shot ONLY from strictly unused fresh reserve_clips (NEVER clone an existing shot!).
         shot_durations = [s.duration for s in planned_shots]
         verified_clean_indices = list(range(len(rendered_shot_paths)))
+        duplicate_shots_blocked = 0
+        reserve_replacements_used = 0
+
         if vision_judge is not None and hasattr(vision_judge, "audit_rendered_shots"):
+            shot_phashes: dict[int, list[Any]] = {}
             shot_verdicts = await vision_judge.audit_rendered_shots(
                 species=species,
                 shot_paths=rendered_shot_paths,
                 shot_durations=shot_durations,
                 job_dir=job_dir,
+                audit_label="shot_gate",
+                out_shot_phashes=shot_phashes,
                 cancel_event=cancel_event,
                 on_cooldown_wait=on_cooldown_wait,
                 cost_tracker=cost_tracker,
             )
-            verified_clean_indices = [i for i, (ok, _) in sorted(shot_verdicts.items()) if ok]
-            dirty_entries = [(i, reason) for i, (ok, reason) in sorted(shot_verdicts.items()) if not ok]
+            vision_clean_indices = [i for i, (ok, _) in sorted(shot_verdicts.items()) if ok]
+            dirty_map = {i: reason for i, (ok, reason) in sorted(shot_verdicts.items()) if not ok}
 
-            if dirty_entries:
-                if not verified_clean_indices:
-                    reasons_str = "; ".join(f"shot#{i + 1}:{r}" for i, r in dirty_entries[:4])
-                    raise DirtyFootageRejectedError(
-                        f"All {len(rendered_shot_paths)} rendered shots failed zero-leak human/text gate ({reasons_str})."
-                    )
+            # Detect visually duplicate scenes among Vision-clean shots (e.g., B-roll replayed inside source doc)
+            clean_phashes = {i: shot_phashes[i] for i in vision_clean_indices if i in shot_phashes}
+            dup_map = find_duplicate_shot_indices(clean_phashes)
+            duplicate_shots_blocked = len(dup_map)
 
+            flagged_entries: list[tuple[int, str]] = []
+            for s_idx in range(len(rendered_shot_paths)):
+                if s_idx in dirty_map:
+                    flagged_entries.append((s_idx, dirty_map[s_idx]))
+                elif s_idx in dup_map:
+                    flagged_entries.append((s_idx, f"visual_duplicate_of_shot#{dup_map[s_idx] + 1}"))
+
+            flagged_set = {idx for idx, _ in flagged_entries}
+            verified_clean_indices = [
+                i for i in range(len(rendered_shot_paths)) if i not in flagged_set
+            ]
+            kept_phashes: dict[int, list[Any]] = {
+                i: shot_phashes[i] for i in verified_clean_indices if i in shot_phashes
+            }
+
+            if flagged_entries:
                 self.db.add_log(
                     "WARNING",
                     "RENDER",
-                    f"Zero-leak shot gate flagged {len(dirty_entries)}/{len(rendered_shot_paths)} shot(s) "
-                    f"with human/text/artifact -> replacing automatically from {len(verified_clean_indices)} verified-clean shot(s)...",
+                    f"Final shot gate flagged {len(flagged_entries)}/{len(rendered_shot_paths)} shot(s) "
+                    f"(dirty={len(dirty_map)}, duplicate={len(dup_map)}) -> replacing strictly from FRESH unused "
+                    f"reserve footage ({sum(c.duration for c in reserve_clips):.1f}s available, zero cloning)...",
                 )
-                donor_cursor = 0
-                for d_idx, reason in dirty_entries:
-                    # Pick a verified-clean donor shot that differs from adjacent neighbors when possible
-                    donor_idx = verified_clean_indices[donor_cursor % len(verified_clean_indices)]
-                    donor_cursor += 1
-                    donor_path = rendered_shot_paths[donor_idx]
-                    donor_dur = shot_durations[donor_idx]
-                    target_dur = shot_durations[d_idx]
-                    repl_out = shots_dir / f"shot_{d_idx:03d}_clean_repl.mp4"
+                for bad_idx, reason in flagged_entries:
+                    target_dur = shot_durations[bad_idx]
+                    orig_shot = planned_shots[bad_idx]
+                    replaced = False
 
-                    repl_in: list[str] = []
-                    if donor_dur + 0.05 < target_dur:
-                        repl_in.extend(["-stream_loop", "-1"])
-                    repl_in.extend(["-i", str(donor_path)])
+                    for attempt in range(1, 5):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise asyncio.CancelledError("Render cancelled during fresh reserve replacement")
 
-                    repl_cmd: list[str] = [
-                        ffmpeg_bin,
-                        "-y",
-                        "-nostdin",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        *self.encoder.global_input_args,
-                        *repl_in,
-                        "-t",
-                        f"{target_dur:.3f}",
-                        "-an",
-                    ]
-                    if self.encoder.vf_suffix:
-                        repl_cmd.extend(["-vf", self.encoder.vf_suffix.lstrip(",")])
-                    repl_cmd.extend(self.encoder.effective_intermediate_args())
-                    if self.encoder.output_pix_fmt:
-                        repl_cmd.extend(["-pix_fmt", self.encoder.output_pix_fmt])
-                    repl_cmd.extend(["-r", str(self.fps), str(repl_out)])
+                        popped = pop_fresh_reserve_span(
+                            reserve_clips,
+                            target_dur,
+                            preferred_action_tag=orig_shot.action_tag,
+                            avoid_video_ids=(orig_shot.clip.video_id,),
+                        )
+                        if popped is None:
+                            break
 
-                    r_rc, _, r_err = await run_tracked_subprocess(
-                        repl_cmd,
-                        timeout=120.0,
-                        cancel_event=cancel_event,
-                    )
-                    if r_rc != 0 or not repl_out.exists():
-                        # CPU fallback for replacement re-time
-                        cpu_cmd = [
-                            ffmpeg_bin,
-                            "-y",
-                            "-nostdin",
-                            "-hide_banner",
-                            "-loglevel",
-                            "error",
-                            *repl_in,
-                            "-t",
-                            f"{target_dur:.3f}",
-                            "-an",
-                            *CPU_FALLBACK_ENCODER.effective_intermediate_args(),
-                            "-pix_fmt",
-                            "yuv420p",
-                            "-r",
-                            str(self.fps),
-                            str(repl_out),
-                        ]
-                        r_rc, _, r_err = await run_tracked_subprocess(
-                            cpu_cmd,
-                            timeout=120.0,
+                        res_clip, res_start = popped
+                        repl_out = shots_dir / f"shot_{bad_idx:03d}_reserve_{attempt}.mp4"
+                        await _render_single_shot_file(
+                            clip=res_clip,
+                            trim_start=res_start,
+                            duration=target_dur,
+                            out_path=repl_out,
+                            label=f"Reserve replacement shot #{bad_idx + 1} (try {attempt})",
+                        )
+
+                        repl_phashes: dict[int, list[Any]] = {}
+                        repl_verdicts = await vision_judge.audit_rendered_shots(
+                            species=species,
+                            shot_paths=[repl_out],
+                            shot_durations=[target_dur],
+                            job_dir=job_dir,
+                            audit_label=f"repl_{bad_idx:03d}_{attempt}",
+                            out_shot_phashes=repl_phashes,
                             cancel_event=cancel_event,
+                            on_cooldown_wait=on_cooldown_wait,
+                            cost_tracker=cost_tracker,
                         )
-                    if r_rc != 0 or not repl_out.exists():
-                        raise RuntimeError(
-                            f"Failed to replace dirty shot #{d_idx + 1}: {r_err.strip()[:160]}"
-                        )
+                        repl_ok, repl_reason = repl_verdicts.get(0, (False, "unverified_reserve"))
+                        cand_hashes = repl_phashes.get(0, [])
+                        if not repl_ok:
+                            self.db.add_log(
+                                "WARNING",
+                                "VISION",
+                                f"Reserve candidate #{attempt} for shot #{bad_idx + 1} rejected by zero-leak gate ({repl_reason}); trying next fresh span...",
+                            )
+                            continue
 
-                    rendered_shot_paths[d_idx] = repl_out
-                    self.db.add_log(
-                        "INFO",
-                        "RENDER",
-                        f"Replaced dirty shot #{d_idx + 1} ({reason}) with verified-clean shot #{donor_idx + 1} ({target_dur:.1f}s).",
-                    )
+                        dup_existing = next(
+                            (
+                                k_idx
+                                for k_idx, k_hashes in kept_phashes.items()
+                                if is_shot_visually_duplicate(cand_hashes, k_hashes)
+                            ),
+                            None,
+                        )
+                        if dup_existing is not None:
+                            self.db.add_log(
+                                "WARNING",
+                                "VISION",
+                                f"Reserve candidate #{attempt} for shot #{bad_idx + 1} visually duplicates shot #{dup_existing + 1}; trying next fresh span...",
+                            )
+                            continue
+
+                        rendered_shot_paths[bad_idx] = repl_out
+                        planned_shots[bad_idx] = PlannedShot(
+                            segment_index=orig_shot.segment_index,
+                            action_tag=orig_shot.action_tag,
+                            clip=res_clip,
+                            trim_start=res_start,
+                            duration=target_dur,
+                        )
+                        if cand_hashes:
+                            kept_phashes[bad_idx] = cand_hashes
+                        verified_clean_indices.append(bad_idx)
+                        verified_clean_indices.sort()
+                        reserve_replacements_used += 1
+                        replaced = True
+                        self.db.add_log(
+                            "INFO",
+                            "RENDER",
+                            f"Replaced flagged shot #{bad_idx + 1} ({reason}) with FRESH unique reserve span "
+                            f"[{res_clip.video_id} @ {res_start:.1f}s, {target_dur:.1f}s] — 100% clean & non-repeating.",
+                        )
+                        break
+
+                    if not replaced:
+                        raise DirtyFootageRejectedError(
+                            f"Cannot replace flagged shot #{bad_idx + 1} ({reason}) without repeating an existing scene: "
+                            f"unused verified-clean reserve footage exhausted ({sum(c.duration for c in reserve_clips):.1f}s left)."
+                        )
             else:
                 self.db.add_log(
                     "INFO",
                     "VISION",
-                    f"Final shot gate PASSED 100% ({len(rendered_shot_paths)}/{len(rendered_shot_paths)} shots clean: 0 humans, 0 source text).",
+                    f"Final shot gate PASSED 100% ({len(rendered_shot_paths)}/{len(rendered_shot_paths)} shots clean & unique: "
+                    f"0 humans, 0 source text, 0 repeated scenes).",
                 )
 
         # Guarantee cover.jpg comes strictly from a verified-clean shot (preferring hook_behavior)
@@ -1271,6 +1588,10 @@ class VideoRenderer:
                 "encoder_badge": self.encoder.badge,
                 "ambience_used": ambience_path.name,
                 "music_used": music_path.name if music_path else None,
+                "unique_shots_count": len(rendered_shot_paths),
+                "duplicate_shots_blocked": duplicate_shots_blocked,
+                "reserve_replacements_used": reserve_replacements_used,
+                "scene_repetition_policy": "strict_zero_repeat",
             },
             "segments": [
                 {

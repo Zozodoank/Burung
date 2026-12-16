@@ -243,7 +243,9 @@ def test_contact_sheet_phash_dedup_and_candidate_accumulation(tmp_path: Path) ->
     assert len(clips) == 2
     assert round(sum(c.duration for c in clips), 1) == 51.0
 
-    # Test complementary accumulation: Cand #1 (38% / 32s) + Cand #2 (64% / 51s) -> 54.0% / 83s PASS
+    # Test complementary accumulation with anti-repeat >= 110s target:
+    # Cand #1 (38% / 32s) + Cand #2 (64% / 51s) -> 83s (< 110s) still insufficient;
+    # adding Cand #3 (72% / 42s) -> 125s & 60.0% weighted clean -> PASS
     db = DatabaseManager(tmp_path / "studio.db")
     db.initialize()
     qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
@@ -254,14 +256,14 @@ def test_contact_sheet_phash_dedup_and_candidate_accumulation(tmp_path: Path) ->
         video_id="vid1",
         video_url="https://youtube.com/watch?v=vid1",
         title="Wild Bird 1",
-        duration_sec=100.0,
+        duration_sec=180.0,
         grid_path=grid_a,
         grid_web_url="/temp/grid_a.jpg",
         clean_percentage=38.0,
         usable_seconds=32.0,
         reject_reasons=["watermark in second half"],
         usable_clips=[
-            UsableClip("vid1", "https://youtube.com/watch?v=vid1", 100.0, 10.0, 42.0, "habitat_life", 8.0)
+            UsableClip("vid1", "https://youtube.com/watch?v=vid1", 180.0, 10.0, 42.0, "habitat_life", 8.0)
         ],
         verdict="partial_used",
         vision_model_used="gemini-3.5-flash-lite",
@@ -271,7 +273,7 @@ def test_contact_sheet_phash_dedup_and_candidate_accumulation(tmp_path: Path) ->
         video_id="vid2",
         video_url="https://youtube.com/watch?v=vid2",
         title="Wild Bird 2",
-        duration_sec=120.0,
+        duration_sec=200.0,
         grid_path=grid_b,
         grid_web_url="/temp/grid_b.jpg",
         clean_percentage=64.0,
@@ -281,13 +283,33 @@ def test_contact_sheet_phash_dedup_and_candidate_accumulation(tmp_path: Path) ->
         verdict="partial_used",
         vision_model_used="gemini-3.5-flash-lite",
     )
+    cand3 = EvaluatedCandidate(
+        index=3,
+        video_id="vid3",
+        video_url="https://youtube.com/watch?v=vid3",
+        title="Wild Bird 3",
+        duration_sec=220.0,
+        grid_path=grid_b,
+        grid_web_url="/temp/grid_b.jpg",
+        clean_percentage=72.0,
+        usable_seconds=42.0,
+        reject_reasons=[],
+        usable_clips=[
+            UsableClip("vid3", "https://youtube.com/watch?v=vid3", 220.0, 15.0, 57.0, "physical_detail", 9.0)
+        ],
+        verdict="partial_used",
+        vision_model_used="gemini-3.5-flash-lite",
+    )
 
     res1 = judge.evaluate_accumulation([cand1])
     assert res1.passed is False
     res2 = judge.evaluate_accumulation([cand1, cand2])
-    assert res2.passed is True
+    assert res2.passed is False
     assert res2.total_usable_seconds == 83.0
-    assert res2.weighted_clean_percent >= 50.0
+    res3 = judge.evaluate_accumulation([cand1, cand2, cand3])
+    assert res3.passed is True
+    assert res3.total_usable_seconds == 125.0
+    assert res3.weighted_clean_percent >= 50.0
 
 
 def test_youtube_scout_title_filters_and_queries() -> None:
@@ -365,22 +387,23 @@ def test_whisper_aligner_ass_generator_and_audio_first_shot_planner(tmp_path: Pa
     assert all(3.79 <= s <= 5.51 for s in boundary_shots)
     assert abs(sum(boundary_shots) - 11.4) < 0.01
 
-    # Verify visual shot planner across all 6 aligned segments
-    fake_clip = tmp_path / "hd.mp4"
-    fake_clip.write_bytes(b"0000")
-    dl_clips = [
-        DownloadedClipSegment(
-            file_path=fake_clip,
-            video_id="vidA",
-            action_tag=tag,
-            visual_quality_score=8.5,
-            local_start_sec=1.5,
-            local_end_sec=20.0,
-            source_start_sec=10.0,
-            source_end_sec=28.5,
+    # Verify visual shot planner across all 6 aligned segments using 6 distinct HD clips
+    dl_clips: list[DownloadedClipSegment] = []
+    for idx, tag in enumerate(ACTION_TAGS):
+        clip_path = tmp_path / f"hd_{idx}.mp4"
+        clip_path.write_bytes(b"0000")
+        dl_clips.append(
+            DownloadedClipSegment(
+                file_path=clip_path,
+                video_id=f"vidA_{idx}",
+                action_tag=tag,
+                visual_quality_score=8.5,
+                local_start_sec=1.5,
+                local_end_sec=20.0,
+                source_start_sec=10.0 + idx * 25.0,
+                source_end_sec=28.5 + idx * 25.0,
+            )
         )
-        for tag in ACTION_TAGS
-    ]
     planned = plan_visual_shots(aligned, dl_clips)
     assert len(planned) >= 12
     assert abs(sum(p.duration for p in planned) - total_dur) < 0.05
@@ -990,8 +1013,18 @@ def test_zero_leak_frame_carving_blank_detection_and_fail_closed_parser(tmp_path
 
     audit_sheet = build_audit_sheet_9x16([rich_img, black_img, rich_img], tmp_path / "audit.jpg")
     assert audit_sheet.exists()
+    # Verify audit sheet uses pure zero-badge tiles (no yellow #01 badge painted on top-left corner of tile 1)
+    with Image.open(audit_sheet) as a_img:
+        top_left_px = a_img.getpixel((14, 14))
+        assert not (top_left_px[0] > 200 and top_left_px[1] > 160 and top_left_px[2] < 80)
 
     # 3. Fail-closed parser: missing tile, human=True, text=True, or has_bird=False MUST reject
+    # Also verify bare JSON list format is accepted cleanly
+    bare_parsed = VisionJudge.parse_tile_audit_payload(
+        [{"tile": 1, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": True, "reason": ""}],
+        tile_count=1,
+    )
+    assert len(bare_parsed) == 1 and bare_parsed[0].clean is True
     parsed = VisionJudge.parse_tile_audit_payload(
         {
             "tiles": [
@@ -1027,3 +1060,361 @@ def test_zero_leak_frame_carving_blank_detection_and_fail_closed_parser(tmp_path
     assert spans[0] == (0.0, 6.35)
     # Right span starts safely AFTER dirty frame at 11.0s (>= 13.0 + 0.65 = 13.65)
     assert spans[1] == (13.65, 24.0)
+
+
+def test_non_repeating_shot_planner_never_wraps_or_overlaps(tmp_path: Path) -> None:
+    """Verify plan_visual_shots_with_reserve strictly forbids wrapping, overlaps, and reserve collisions."""
+    from app.subtitle_engine import AlignedSegment
+    from app.video_renderer import (
+        InsufficientUniqueFootageError,
+        estimate_effective_unique_footage_sec,
+        plan_visual_shots_with_reserve,
+        pop_fresh_reserve_span,
+    )
+
+    aligned = [
+        AlignedSegment(
+            action_tag=tag,
+            text=f"Segment narration for {tag}",
+            seg_start=round(i * 11.0, 2),
+            seg_end=round((i + 1) * 11.0, 2),
+        )
+        for i, tag in enumerate(ACTION_TAGS)
+    ]  # Total narration = 66.0s
+
+    # Supply 6 distinct clips x 18.0s = 108.0s total unique footage
+    clips: list[DownloadedClipSegment] = []
+    for idx, tag in enumerate(ACTION_TAGS):
+        fp = tmp_path / f"clip_{idx}.mp4"
+        fp.write_bytes(b"00")
+        clips.append(
+            DownloadedClipSegment(
+                file_path=fp,
+                video_id=f"vid_{idx}",
+                action_tag=tag,
+                visual_quality_score=8.5,
+                local_start_sec=0.0,
+                local_end_sec=18.0,
+                source_start_sec=10.0,
+                source_end_sec=28.0,
+            )
+        )
+
+    assert estimate_effective_unique_footage_sec(clips) > 100.0
+    planned, reserve = plan_visual_shots_with_reserve(aligned, clips)
+    assert abs(sum(p.duration for p in planned) - 66.0) < 0.05
+    assert sum(r.duration for r in reserve) >= 35.0
+
+    # Check ZERO overlap across ALL planned shots + reserve intervals on every file
+    intervals_by_file: dict[str, list[tuple[float, float, str]]] = {}
+    for p in planned:
+        assert p.trim_start + p.duration <= p.clip.local_end_sec + 0.02
+        intervals_by_file.setdefault(str(p.clip.file_path), []).append(
+            (p.trim_start, round(p.trim_start + p.duration, 3), "planned")
+        )
+    for r in reserve:
+        intervals_by_file.setdefault(str(r.file_path), []).append(
+            (r.local_start_sec, r.local_end_sec, "reserve")
+        )
+
+    for fkey, ivs in intervals_by_file.items():
+        ivs.sort(key=lambda x: x[0])
+        for a, b in zip(ivs, ivs[1:]):
+            assert b[0] >= a[1] + 0.10, f"Overlap or missing gap on {fkey}: {a} vs {b}"
+
+    # Verify pop_fresh_reserve_span consumes strictly forward without repeating and stops when dry
+    popped_spans: list[tuple[str, float, float]] = []
+    while True:
+        item = pop_fresh_reserve_span(reserve, 4.5, preferred_action_tag="hook_behavior")
+        if item is None:
+            break
+        r_clip, r_start = item
+        popped_spans.append((str(r_clip.file_path), r_start, round(r_start + 4.5, 3)))
+    assert len(popped_spans) >= 5
+    # Verify no two popped reserve spans overlap
+    by_f: dict[str, list[tuple[float, float]]] = {}
+    for fk, s, e in popped_spans:
+        by_f.setdefault(fk, []).append((s, e))
+    for fk, ivs in by_f.items():
+        ivs.sort()
+        for a, b in zip(ivs, ivs[1:]):
+            assert b[0] >= a[1] + 0.10
+
+    # Verify InsufficientUniqueFootageError is raised when narration exceeds unique footage (NEVER wraps!)
+    short_clips = clips[:2]  # Only 36.0s total vs 66.0s narration
+    with pytest.raises(InsufficientUniqueFootageError):
+        plan_visual_shots_with_reserve(aligned, short_clips)
+
+    # Verify duplicate overlapping segments on the SAME file are de-overlapped cleanly
+    dup_same_file = [
+        DownloadedClipSegment(clips[0].file_path, "v1", "hook_behavior", 9.0, 0.0, 15.0, 0.0, 15.0),
+        DownloadedClipSegment(clips[0].file_path, "v1", "habitat_life", 8.0, 0.0, 15.0, 0.0, 15.0),
+    ]
+    assert estimate_effective_unique_footage_sec(dup_same_file) < 15.0
+
+
+def test_perceptual_shot_dedup_and_cross_clip_replay_filter(tmp_path: Path) -> None:
+    """Verify perceptual phash deduplication catches replayed B-roll scenes across shots and clips."""
+    from app.vision_judge import (
+        compute_image_phash,
+        filter_cross_clip_duplicate_frames,
+        find_duplicate_shot_indices,
+    )
+
+    def _draw_scene(path: Path, kind: str) -> Path:
+        im = Image.new("RGB", (270, 480), color=(20, 40, 30))
+        d = ImageDraw.Draw(im)
+        if kind == "scene_a":
+            d.rectangle([0, 0, 270, 220], fill=(30, 120, 200))
+            d.ellipse([40, 150, 230, 390], fill=(220, 170, 40))
+            d.polygon([(30, 460), (140, 240), (250, 460)], fill=(15, 70, 25))
+        elif kind == "scene_a_replay":
+            # Same scene with slight compression / luminance shift (simulated B-roll replay)
+            d.rectangle([0, 0, 270, 220], fill=(34, 124, 204))
+            d.ellipse([42, 152, 231, 391], fill=(224, 173, 44))
+            d.polygon([(30, 460), (140, 240), (250, 460)], fill=(18, 72, 28))
+        elif kind == "scene_b":
+            d.rectangle([0, 0, 270, 480], fill=(180, 60, 40))
+            for y in range(20, 460, 55):
+                d.rectangle([20, y, 250, y + 25], fill=(240, 240, 220))
+        else:  # scene_c
+            d.rectangle([0, 0, 270, 480], fill=(230, 230, 235))
+            d.line([(0, 0), (270, 480)], fill=(10, 10, 15), width=26)
+            d.line([(270, 0), (0, 480)], fill=(10, 10, 15), width=26)
+            d.ellipse([85, 180, 185, 280], fill=(20, 160, 90))
+        im.save(path, format="JPEG", quality=92)
+        return path
+
+    ha = compute_image_phash(_draw_scene(tmp_path / "a.jpg", "scene_a"))
+    ha_rep = compute_image_phash(_draw_scene(tmp_path / "a_rep.jpg", "scene_a_replay"))
+    hb = compute_image_phash(_draw_scene(tmp_path / "b.jpg", "scene_b"))
+    hc = compute_image_phash(_draw_scene(tmp_path / "c.jpg", "scene_c"))
+    assert ha is not None and ha_rep is not None and hb is not None and hc is not None
+
+    # Shot #2 replays Shot #0; Shots #1 and #3 are genuinely distinct
+    dup_map = find_duplicate_shot_indices(
+        {
+            0: [ha, ha, ha],
+            1: [hb, hb, hb],
+            2: [ha_rep, ha_rep, ha_rep],
+            3: [hc, hc, hc],
+        }
+    )
+    assert dup_map == {2: 0}
+
+    # Cross-clip replay filter: clip #0 keeps continuous identical frames; clip #1 replay of clip #0 is dropped
+    filtered_flags, dup_count = filter_cross_clip_duplicate_frames(
+        [[ha, ha, ha], [hb, ha_rep, hc]],
+        [[True, True, True], [True, True, True]],
+        strict_hamming=6,
+    )
+    assert filtered_flags[0] == [True, True, True]
+    assert filtered_flags[1] == [True, False, True]
+    assert dup_count == 1
+
+
+def test_source_duration_thresholds_and_adaptive_script_word_budget(tmp_path: Path) -> None:
+    """Verify >= 150s source duration filter, settings thresholds, and adaptive script word budget."""
+    from app.script_tts_engine import ScriptTTSEngine, compute_script_word_budget
+
+    assert YouTubeScout.is_source_duration_allowed(49.0) is False
+    assert YouTubeScout.is_source_duration_allowed(120.0) is False
+    assert YouTubeScout.is_source_duration_allowed(149.9) is False
+    assert YouTubeScout.is_source_duration_allowed(150.0) is True
+    assert YouTubeScout.is_source_duration_allowed(420.0) is True
+    assert YouTubeScout.is_source_duration_allowed(900.0) is True
+    assert YouTubeScout.is_source_duration_allowed(901.0) is False
+
+    db = DatabaseManager(tmp_path / "studio.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    judge = VisionJudge(db=db, quota_guard=qg)
+    assert judge.min_source_video_duration_sec == 150.0
+    assert judge.target_clean_duration_sec == 110.0
+    assert judge.min_verified_clean_sec == 70.0
+    assert judge.min_output_duration_sec == 55.0
+
+    lo_short, hi_short, seg_lo_s, seg_hi_s = compute_script_word_budget(55.0)
+    lo_long, hi_long, seg_lo_l, seg_hi_l = compute_script_word_budget(82.0)
+    assert 90 <= lo_short < hi_short <= 120
+    assert 140 <= lo_long < hi_long <= 175
+    assert hi_short < lo_long
+    assert seg_hi_s < seg_hi_l
+
+    eng = ScriptTTSEngine(db=db, quota_guard=qg)
+    sp = {"common_name": "Harpy Eagle", "scientific_name": "Harpia harpyja", "category": "raptor"}
+    prompt_short = eng._build_script_prompt(
+        sp,
+        hook_archetype=("shocking_stat", "Open with a stat."),
+        cta_angle=("wonder_invite", "Invite like & subscribe."),
+        target_duration_sec=55.0,
+    )
+    assert f"between {lo_short} and {hi_short} words" in prompt_short
+    assert "scenes never repeat" in prompt_short
+
+
+def test_render_fresh_reserve_only_replacement_and_abort_when_dry(tmp_path: Path) -> None:
+    """End-to-end FFmpeg test: replace dirty/duplicate shots ONLY from fresh reserve, abort if reserve dry."""
+    import subprocess
+
+    import imagehash
+    import numpy as np
+    import soundfile as sf
+
+    from app import OUTPUT_DIR, resolve_binary
+    from app.script_tts_engine import DocumentaryScript
+    from app.subtitle_engine import AlignedSegment
+    from app.video_renderer import DirtyFootageRejectedError, VideoRenderer
+
+    ffmpeg_bin = resolve_binary("ffmpeg")
+    if not ffmpeg_bin:
+        pytest.skip("ffmpeg not available")
+
+    # Build 2 distinct synthetic 12-second 360x640 test clips via FFmpeg (fast < 1s)
+    clip_a = tmp_path / "src_a.mp4"
+    clip_b = tmp_path / "src_b.mp4"
+    subprocess.run(
+        [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=15:duration=12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(clip_a)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "smptebars=size=360x640:rate=15:duration=12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(clip_b)],
+        check=True,
+        capture_output=True,
+    )
+
+    # Build 8s master narration WAV + minimal .ass
+    wav_path = tmp_path / "narr.wav"
+    sr = 24000
+    t = np.linspace(0.0, 8.0, sr * 8, endpoint=False, dtype=np.float32)
+    sf.write(str(wav_path), 0.1 * np.sin(2 * np.pi * 220 * t), sr, subtype="PCM_16")
+    ass_path = generate_ass_subtitles(
+        [WordTiming("Wild", 0.2, 1.0), WordTiming("eagle", 1.2, 2.2), WordTiming("flies", 2.4, 3.5)],
+        tmp_path / "subtitles.ass",
+        total_audio_duration=8.0,
+    )
+
+    aligned = [
+        AlignedSegment("hook_behavior", "Wild eagle.", 0.0, 4.0),
+        AlignedSegment("habitat_life", "Over canopy.", 4.0, 8.0),
+    ]
+    script = DocumentaryScript(
+        title="Test Non-Repeating Eagle",
+        description="A wild eagle test. #WildBirds",
+        hashtags=["#WildBirds"],
+        segments=[ScriptSegment("hook_behavior", "Wild eagle."), ScriptSegment("habitat_life", "Over canopy.")],
+        script_model_used="test-model",
+        total_words=4,
+        video_hook="Silent Apex Hunter",
+        thumbnail_hook="Built For The Canopy",
+        cta_overlay="Like & Subscribe",
+    )
+    species = {"id": 999, "common_name": "Pytest Nonrepeat Eagle", "scientific_name": "Aquila testus", "category": "raptor"}
+
+    db = DatabaseManager(tmp_path / "render.db")
+    db.initialize()
+    renderer = VideoRenderer(db=db, target_resolution=(360, 640), fps=15, encoder_preference=["libx264"])
+
+    # Fake judge: on initial shot_gate flags shot #1 as dirty; on replacement approves it with a distinct hash
+    h_distinct_0 = imagehash.hex_to_hash("0000000000000000")
+    h_distinct_1 = imagehash.hex_to_hash("ffffffffffffffff")
+    h_distinct_repl = imagehash.hex_to_hash("0f0f0f0f0f0f0f0f")
+
+    class _MockVisionJudge:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def audit_rendered_shots(
+            self,
+            *,
+            shot_paths,
+            audit_label="shot_gate",
+            out_shot_phashes=None,
+            **_kwargs,
+        ):
+            self.calls.append(audit_label)
+            if audit_label == "shot_gate":
+                if out_shot_phashes is not None:
+                    out_shot_phashes[0] = [h_distinct_0, h_distinct_0, h_distinct_0]
+                    out_shot_phashes[1] = [h_distinct_1, h_distinct_1, h_distinct_1]
+                return {0: (True, ""), 1: (False, "human_face")}
+            if out_shot_phashes is not None:
+                out_shot_phashes[0] = [h_distinct_repl, h_distinct_repl, h_distinct_repl]
+            return {0: (True, "")}
+
+    # Case A: Plenty of unused reserve footage -> replaces shot #1 from fresh reserve cleanly
+    dl_rich = [
+        DownloadedClipSegment(clip_a, "vidA", "hook_behavior", 9.0, 0.0, 11.5, 0.0, 11.5),
+        DownloadedClipSegment(clip_b, "vidB", "habitat_life", 8.8, 0.0, 11.5, 0.0, 11.5),
+    ]
+    judge_ok = _MockVisionJudge()
+    out_dir_to_clean: Path | None = None
+    try:
+        res = asyncio.run(
+            renderer.render_final_short(
+                species=species,
+                script=script,
+                aligned_segments=aligned,
+                downloaded_clips=dl_rich,
+                master_wav_path=wav_path,
+                ass_path=ass_path,
+                audio_duration_sec=8.0,
+                job_dir=tmp_path / "job_ok",
+                clean_score_avg=85.0,
+                candidates_used=2,
+                source_video_ids=["vidA", "vidB"],
+                vision_model_used="test-vision",
+                tts_engine_used="test-tts",
+                vision_judge=judge_ok,
+            )
+        )
+        out_dir_to_clean = res.output_dir
+        assert res.mp4_path.exists()
+        assert any(c.startswith("repl_001_") for c in judge_ok.calls)
+        meta = json.loads(res.metadata_path.read_text(encoding="utf-8"))
+        assert meta["technical"]["reserve_replacements_used"] == 1
+        assert meta["technical"]["scene_repetition_policy"] == "strict_zero_repeat"
+    finally:
+        if out_dir_to_clean is not None and out_dir_to_clean.parent == OUTPUT_DIR:
+            safe_cleanup(out_dir_to_clean)
+
+    # Verify Stage 2 balanced clip selection spreads long monolithic videos across full timeline & caps at ~180s
+    from app.youtube_scout import select_clips_for_download
+
+    long_doc = [
+        UsableClip("doc1", "https://youtube.com/watch?v=doc1", 540.0, 5.0, 530.0, "habitat_life", 9.0)
+    ]
+    picked = select_clips_for_download(long_doc, max_total_sec=180.0)
+    assert len(picked) >= 5
+    assert 150.0 <= sum(c.duration for c in picked) <= 186.0
+    # Must span from early to late in the 540s video (not just first 180s) and never overlap
+    assert picked[0].start_sec < 30.0
+    assert picked[-1].end_sec > 480.0
+    for a, b in zip(picked, picked[1:]):
+        assert b.start_sec >= a.end_sec
+
+    # Case B: Zero reserve left (clips exactly 4.05s each for two 4.0s shots) -> MUST abort instead of cloning!
+    dl_tight = [
+        DownloadedClipSegment(clip_a, "vidA", "hook_behavior", 9.0, 0.0, 4.1, 0.0, 4.1),
+        DownloadedClipSegment(clip_b, "vidB", "habitat_life", 8.8, 0.0, 4.1, 0.0, 4.1),
+    ]
+    with pytest.raises(DirtyFootageRejectedError, match="without repeating"):
+        asyncio.run(
+            renderer.render_final_short(
+                species=species,
+                script=script,
+                aligned_segments=aligned,
+                downloaded_clips=dl_tight,
+                master_wav_path=wav_path,
+                ass_path=ass_path,
+                audio_duration_sec=8.0,
+                job_dir=tmp_path / "job_dry",
+                clean_score_avg=85.0,
+                candidates_used=2,
+                source_video_ids=["vidA", "vidB"],
+                vision_model_used="test-vision",
+                tts_engine_used="test-tts",
+                vision_judge=_MockVisionJudge(),
+            )
+        )

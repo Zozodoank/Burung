@@ -106,6 +106,95 @@ class DownloadedClipSegment:
         return max(0.0, self.local_end_sec - self.local_start_sec)
 
 
+def select_clips_for_download(
+    clips: Sequence[UsableClip],
+    *,
+    max_total_sec: float = 180.0,
+    max_single_slice_sec: float = 34.0,
+) -> list[UsableClip]:
+    """Select diverse non-overlapping clips capped at ~max_total_sec to maximize scene variety & cut scrub API cost."""
+    valid = [c for c in clips if c.duration >= 3.5]
+    if not valid:
+        return []
+
+    total_all = sum(c.duration for c in valid)
+    if total_all <= max_total_sec + 10.0:
+        return list(valid)
+
+    # Break very long monolithic spans (e.g. 500s continuous doc) into evenly distributed slices across timeline
+    expanded: list[UsableClip] = []
+    for clip in valid:
+        if clip.duration <= max_single_slice_sec * 1.4:
+            expanded.append(clip)
+            continue
+        # Distribute slices evenly across the entire clip timeline so opening, middle, and ending scenes are covered
+        num_slices = min(6, max(2, int(round(min(clip.duration, max_total_sec) / 28.0))))
+        slice_len = min(max_single_slice_sec, clip.duration / num_slices)
+        if num_slices == 1 or clip.duration <= slice_len:
+            expanded.append(clip)
+            continue
+        usable_span = clip.duration - slice_len
+        step = usable_span / max(1, num_slices - 1)
+        last_end = -1.0
+        for k in range(num_slices):
+            s_start = round(clip.start_sec + k * step, 2)
+            s_start = max(s_start, last_end)
+            s_end = round(min(clip.end_sec, s_start + slice_len), 2)
+            if s_end - s_start >= 3.5:
+                expanded.append(
+                    UsableClip(
+                        video_id=clip.video_id,
+                        video_url=clip.video_url,
+                        video_duration=clip.video_duration,
+                        start_sec=s_start,
+                        end_sec=s_end,
+                        action_tag=clip.action_tag,
+                        visual_quality_score=clip.visual_quality_score,
+                    )
+                )
+                last_end = s_end
+
+    # Round-robin across action_tags (highest quality first) until reaching max_total_sec
+    buckets: dict[str, list[UsableClip]] = {}
+    for clip in sorted(expanded, key=lambda c: (-c.visual_quality_score, c.start_sec)):
+        buckets.setdefault(clip.action_tag, []).append(clip)
+
+    selected: list[UsableClip] = []
+    accum = 0.0
+    tag_keys = list(buckets.keys())
+    while tag_keys and accum < max_total_sec:
+        next_keys: list[str] = []
+        for tag in tag_keys:
+            if accum >= max_total_sec:
+                break
+            q = buckets[tag]
+            if not q:
+                continue
+            cand = q.pop(0)
+            rem = max_total_sec - accum
+            if cand.duration <= rem + 6.0:
+                selected.append(cand)
+                accum += cand.duration
+            elif rem >= 6.0:
+                trimmed = UsableClip(
+                    video_id=cand.video_id,
+                    video_url=cand.video_url,
+                    video_duration=cand.video_duration,
+                    start_sec=cand.start_sec,
+                    end_sec=round(cand.start_sec + rem, 2),
+                    action_tag=cand.action_tag,
+                    visual_quality_score=cand.visual_quality_score,
+                )
+                selected.append(trimmed)
+                accum += trimmed.duration
+            if q:
+                next_keys.append(tag)
+        tag_keys = next_keys
+
+    selected.sort(key=lambda c: (c.video_id, c.start_sec))
+    return selected
+
+
 class YouTubeScout:
     """2-stage bandwidth-saving YouTube scout: low-res 9:16 sampling -> partial HD download."""
 
@@ -251,6 +340,20 @@ class YouTubeScout:
         return not any(word in lower for word in FORBIDDEN_TITLE_KEYWORDS)
 
     @staticmethod
+    def is_source_duration_allowed(
+        duration_sec: float,
+        *,
+        min_duration_sec: float = 150.0,
+        max_duration_sec: float = 900.0,
+    ) -> bool:
+        """Enforce minimum source duration (>= 150s / 2.5 min) so unique non-repeating clips are abundant."""
+        try:
+            dur = float(duration_sec)
+        except (TypeError, ValueError):
+            return False
+        return float(min_duration_sec) <= dur <= float(max_duration_sec)
+
+    @staticmethod
     def build_queries(species: dict[str, Any]) -> list[str]:
         common = str(species["common_name"]).strip()
         scientific = str(species["scientific_name"]).strip()
@@ -301,6 +404,9 @@ class YouTubeScout:
         self,
         video_id: str,
         cancel_event: Optional[asyncio.Event] = None,
+        *,
+        min_duration_sec: float = 150.0,
+        max_duration_sec: float = 900.0,
     ) -> Optional[ScoutCandidateMeta]:
         """Verify >=1080p availability (preferring 1440p/2160p) and locate <=480p stream URL."""
         url = f"https://www.youtube.com/watch?v={video_id}"
@@ -339,7 +445,14 @@ class YouTubeScout:
 
         duration = float(info.get("duration") or 0.0)
         title = str(info.get("title") or "").strip()
-        if duration < 50.0 or duration > 900.0 or not self.is_title_allowed(title):
+        if (
+            not self.is_source_duration_allowed(
+                duration,
+                min_duration_sec=min_duration_sec,
+                max_duration_sec=max_duration_sec,
+            )
+            or not self.is_title_allowed(title)
+        ):
             return None
 
         formats = info.get("formats") or []
@@ -576,12 +689,15 @@ class YouTubeScout:
         # Collect leads across rotated queries and verify >=1080p stream availability
         hd_candidates: list[ScoutCandidateMeta] = []
         target_hd_pool = vision_judge.max_candidates_per_species * 2
+        min_source_dur = float(getattr(vision_judge, "min_source_video_duration_sec", 150.0))
+        max_source_dur = float(getattr(vision_judge, "max_source_video_duration_sec", 900.0))
 
         for q_idx, query in enumerate(queries, start=1):
             self.db.add_log(
                 "INFO",
                 "SCOUT",
-                f"Query {q_idx}/{len(queries)} for {species['common_name']}: \"{query}\"",
+                f"Query {q_idx}/{len(queries)} for {species['common_name']} "
+                f"(source >= {int(min_source_dur)}s): \"{query}\"",
             )
             results = await self._search_flat_metadata(query, cancel_event=cancel_event)
             query_leads: list[dict[str, Any]] = []
@@ -599,12 +715,12 @@ class YouTubeScout:
                 if not self.is_title_allowed(title):
                     continue
                 if duration is not None:
-                    try:
-                        dur_f = float(duration)
-                        if dur_f < 50.0 or dur_f > 900.0:
-                            continue
-                    except (TypeError, ValueError):
-                        pass
+                    if not self.is_source_duration_allowed(
+                        duration,
+                        min_duration_sec=min_source_dur,
+                        max_duration_sec=max_source_dur,
+                    ):
+                        continue
 
                 query_leads.append(item)
                 raw_candidates.append(item)
@@ -615,7 +731,10 @@ class YouTubeScout:
                 if lead_idx > 0:
                     await asyncio.sleep(random.uniform(0.4, 0.9))
                 meta = await self._inspect_video_streams(
-                    str(lead["id"]), cancel_event=cancel_event
+                    str(lead["id"]),
+                    cancel_event=cancel_event,
+                    min_duration_sec=min_source_dur,
+                    max_duration_sec=max_source_dur,
                 )
                 if meta is not None:
                     hd_candidates.append(meta)
@@ -627,16 +746,17 @@ class YouTubeScout:
             self.db.add_log(
                 "WARNING",
                 "SCOUT",
-                f"No eligible YouTube candidates found for {species['common_name']}.",
+                f"No eligible YouTube candidates (>= {int(min_source_dur)}s) found for {species['common_name']}.",
             )
             return AccumulationResult(
                 passed=False,
                 weighted_clean_percent=0.0,
                 total_usable_seconds=0.0,
-                summary_reason="No eligible YouTube videos passed metadata filters.",
+                summary_reason=f"No eligible YouTube videos (>= {int(min_source_dur)}s) passed metadata filters.",
             )
 
-        hd_candidates.sort(key=lambda c: c.max_height, reverse=True)
+        # Prefer highest resolution first, then richer duration (capped at 480s) for maximum unique shot variety
+        hd_candidates.sort(key=lambda c: (c.max_height, min(c.duration_sec, 480.0)), reverse=True)
 
         if not hd_candidates:
             return AccumulationResult(
@@ -805,13 +925,25 @@ class YouTubeScout:
         clips: Sequence[UsableClip],
         job_dir: Path,
         cancel_event: Optional[asyncio.Event] = None,
+        *,
+        max_total_sec: float = 180.0,
     ) -> list[DownloadedClipSegment]:
         """Stage 2: Download ONLY approved HD timestamp segments (-1.5s / +1.5s margin, video-only)."""
         dl_dir = job_dir / "hd_clips"
         dl_dir.mkdir(parents=True, exist_ok=True)
         downloaded: list[DownloadedClipSegment] = []
 
-        for idx, clip in enumerate(clips):
+        selected_clips = select_clips_for_download(clips, max_total_sec=max_total_sec)
+        if len(selected_clips) != len(clips) or sum(c.duration for c in selected_clips) + 1.0 < sum(c.duration for c in clips):
+            self.db.add_log(
+                "INFO",
+                "SCOUT",
+                f"Balanced Stage 2 selection: {len(selected_clips)} diverse clip section(s) "
+                f"({sum(c.duration for c in selected_clips):.1f}s from {sum(c.duration for c in clips):.1f}s approved) "
+                f"for maximum scene variety & lean Vision scrub cost.",
+            )
+
+        for idx, clip in enumerate(selected_clips):
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Partial HD download cancelled")
 
@@ -830,7 +962,7 @@ class YouTubeScout:
             self.db.add_log(
                 "INFO",
                 "SCOUT",
-                f"Partial HD download [{idx + 1}/{len(clips)}] {clip.video_id} "
+                f"Partial HD download [{idx + 1}/{len(selected_clips)}] {clip.video_id} "
                 f"({section_arg}, {section_dur:.1f}s, fast stream-copy, tag={clip.action_tag})...",
             )
             format_spec = (

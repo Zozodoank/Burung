@@ -214,6 +214,18 @@ def _ensure_closing_has_cta(closing_text: str, species: dict[str, Any]) -> str:
     return f"{base} {fallback_cta}".strip()
 
 
+def compute_script_word_budget(target_duration_sec: float = 80.0) -> tuple[int, int, int, int]:
+    """Compute (min_words, max_words, min_seg_words, max_seg_words) for ~118 wpm narration + pauses."""
+    dur = max(45.0, min(90.0, float(target_duration_sec)))
+    # Reserve ~3.3s for natural inter-segment breaths (5 x 0.50s) and 0.80s tail pause
+    speech_sec = max(38.0, dur - 3.3)
+    min_words = max(85, int(round(speech_sec * 1.88)))
+    max_words = max(min_words + 16, int(round(speech_sec * 2.12)))
+    min_seg_words = max(12, (min_words // 6) - 3)
+    max_seg_words = max(min_seg_words + 8, (max_words // 6) + 5)
+    return min_words, max_words, min_seg_words, max_seg_words
+
+
 def _extract_hashtags(description: str, extra_tags: Any = None) -> list[str]:
     tags: list[str] = []
     if isinstance(extra_tags, list):
@@ -254,12 +266,17 @@ class ScriptTTSEngine:
         *,
         hook_archetype: tuple[str, str],
         cta_angle: tuple[str, str],
+        target_duration_sec: float = 80.0,
     ) -> str:
         acts_spec = "\n".join(
             f"  {i + 1}. {tag}" for i, tag in enumerate(ACTION_TAGS)
         )
         hook_name, hook_guide = hook_archetype
         cta_name, cta_guide = cta_angle
+        dur = max(45.0, min(90.0, float(target_duration_sec)))
+        min_words, max_words, min_seg_words, max_seg_words = compute_script_word_budget(dur)
+        dur_low = max(42, int(round(dur - 4.0)))
+        dur_high = min(90, int(round(dur + 4.0)))
         return (
             f"You are a master wildlife documentary writer crafting an intimate, captivating, warm "
             f"BBC Earth / David Attenborough style English narration for a 9:16 vertical mini-documentary.\n"
@@ -274,9 +291,9 @@ class ScriptTTSEngine:
             f"tailored specifically to {species['common_name']}.\n\n"
             f"REQUIREMENTS:\n"
             f"- Language: English, evocative, biologically accurate, calm and warm storytelling tone.\n"
-            f"- Total word count across all 6 segments MUST be strictly between 150 and 175 words "
-            f"(~75 to 88 seconds spoken at 115-125 words per minute).\n"
-            f"- Exactly 6 ordered segments, each 20 to 34 words, matching these exact action_tags in order:\n"
+            f"- Total word count across all 6 segments MUST be strictly between {min_words} and {max_words} words "
+            f"(~{dur_low} to {dur_high} seconds spoken at 115-125 words per minute; DO NOT exceed {max_words} words so video scenes never repeat).\n"
+            f"- Exactly 6 ordered segments, each {min_seg_words} to {max_seg_words} words, matching these exact action_tags in order:\n"
             f"{acts_spec}\n"
             f"- Do NOT include stage directions, brackets, bullet markers, or speaker labels in segment text.\n"
             f"- Also provide these dynamic content-matched fields:\n"
@@ -307,6 +324,7 @@ class ScriptTTSEngine:
         self,
         species: dict[str, Any],
         *,
+        target_duration_sec: float = 80.0,
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
@@ -321,6 +339,7 @@ class ScriptTTSEngine:
             species,
             hook_archetype=hook_archetype,
             cta_angle=cta_angle,
+            target_duration_sec=target_duration_sec,
         )
         client = genai.Client(api_key=api_key)
 

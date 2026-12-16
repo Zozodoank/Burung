@@ -232,48 +232,36 @@ def build_audit_sheet_9x16(
     output_path: Path,
     tile_size: tuple[int, int] = (270, 480),
 ) -> Path:
-    """Compose up to 16 frames (4x4 @ 1080x1920) with bold [#01]..[#16] badges for strict Vision audit."""
+    """Compose up to 16 pure 9:16 frames (4x4 reading-order grid) with ZERO drawn badges/text to prevent false positives."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     tw, th = tile_size
-    cols = 4
-    rows = max(1, min(4, (len(frame_paths) + cols - 1) // cols))
-    sheet = Image.new("RGB", (tw * cols, th * rows), color=(6, 8, 13))
-    font = _load_badge_font(size=22)
+    gap = 6
+    count = len(frame_paths)
+    cols = min(4, max(1, count))
+    rows = max(1, min(4, (count + cols - 1) // cols))
+    sheet_w = tw * cols + gap * (cols + 1)
+    sheet_h = th * rows + gap * (rows + 1)
+    sheet = Image.new("RGB", (sheet_w, sheet_h), color=(0, 0, 0))
     resampling = getattr(Image, "Resampling", Image).LANCZOS
 
     for idx in range(cols * rows):
         col = idx % cols
         row = idx // cols
-        x0 = col * tw
-        y0 = row * th
+        x0 = gap + col * (tw + gap)
+        y0 = gap + row * (th + gap)
 
-        if idx < len(frame_paths) and frame_paths[idx].exists():
+        if idx < count and frame_paths[idx].exists():
             try:
                 with Image.open(frame_paths[idx]) as img:
                     cropped = _center_crop_9x16(img.convert("RGB"))
                     tile = cropped.resize((tw, th), resampling)
             except Exception:
-                tile = Image.new("RGB", (tw, th), color=(13, 18, 31))
-
-            draw = ImageDraw.Draw(tile)
-            label = f"#{idx + 1:02d}"
-            bbox = draw.textbbox((0, 0), label, font=font)
-            text_w = bbox[2] - bbox[0]
-            text_h = bbox[3] - bbox[1]
-            pad_x, pad_y = 7, 4
-            draw.rectangle(
-                [(4, 4), (4 + text_w + pad_x * 2, 4 + text_h + pad_y * 2)],
-                fill=(6, 8, 13),
-                outline=(255, 184, 0),
-                width=2,
-            )
-            draw.text((4 + pad_x, 4 + pad_y - 1), label, fill=(255, 214, 70), font=font)
-            draw.rectangle([(0, 0), (tw - 1, th - 1)], outline=(30, 41, 59), width=1)
+                tile = Image.new("RGB", (tw, th), color=(0, 0, 0))
             sheet.paste(tile, (x0, y0))
         else:
-            blank = Image.new("RGB", (tw, th), color=(10, 14, 24))
+            blank = Image.new("RGB", (tw, th), color=(0, 0, 0))
             sheet.paste(blank, (x0, y0))
 
     sheet.save(output_path, format="JPEG", quality=90, optimize=True)
@@ -350,6 +338,99 @@ def is_perceptual_duplicate(
         if matched_frames >= majority_threshold:
             return True
     return False
+
+
+def compute_image_phash(frame_path: Path) -> Optional[imagehash.ImageHash]:
+    """Compute 64-bit perceptual hash (phash) of a single frame JPEG."""
+    try:
+        with Image.open(frame_path) as img:
+            return imagehash.phash(img.convert("RGB"))
+    except Exception:
+        return None
+
+
+def is_shot_visually_duplicate(
+    candidate_hashes: Sequence[imagehash.ImageHash],
+    reference_hashes: Sequence[imagehash.ImageHash],
+    *,
+    frame_hamming: int = 8,
+    strict_mid_hamming: int = 5,
+) -> bool:
+    """Return True if candidate shot visually duplicates reference shot (replayed B-roll / identical scene)."""
+    if not candidate_hashes or not reference_hashes:
+        return False
+
+    cand_mid = candidate_hashes[len(candidate_hashes) // 2]
+    if any((cand_mid - ref_h) <= strict_mid_hamming for ref_h in reference_hashes):
+        return True
+
+    matched = sum(
+        1
+        for ch in candidate_hashes
+        if any((ch - rh) <= frame_hamming for rh in reference_hashes)
+    )
+    return matched >= min(2, len(candidate_hashes))
+
+
+def find_duplicate_shot_indices(
+    shot_phashes: dict[int, Sequence[imagehash.ImageHash]],
+    *,
+    frame_hamming: int = 8,
+    strict_mid_hamming: int = 5,
+) -> dict[int, int]:
+    """Return {dup_shot_idx: original_shot_idx} for every shot visually duplicating an earlier kept shot."""
+    kept: list[tuple[int, Sequence[imagehash.ImageHash]]] = []
+    duplicates: dict[int, int] = {}
+    for s_idx in sorted(shot_phashes.keys()):
+        hashes = shot_phashes[s_idx]
+        if not hashes:
+            continue
+        dup_of: Optional[int] = None
+        for ref_idx, ref_hashes in kept:
+            if is_shot_visually_duplicate(
+                hashes,
+                ref_hashes,
+                frame_hamming=frame_hamming,
+                strict_mid_hamming=strict_mid_hamming,
+            ):
+                dup_of = ref_idx
+                break
+        if dup_of is not None:
+            duplicates[s_idx] = dup_of
+        else:
+            kept.append((s_idx, hashes))
+    return duplicates
+
+
+def filter_cross_clip_duplicate_frames(
+    clip_frame_hashes: Sequence[Sequence[Optional[imagehash.ImageHash]]],
+    clip_clean_flags: Sequence[Sequence[bool]],
+    *,
+    strict_hamming: int = 6,
+) -> tuple[list[list[bool]], int]:
+    """Mark clean frames in later clips as non-unique if they replay a frame from an earlier clip."""
+    filtered_flags: list[list[bool]] = []
+    prior_hashes: list[imagehash.ImageHash] = []
+    dup_count = 0
+
+    for hashes, flags in zip(clip_frame_hashes, clip_clean_flags):
+        clip_out: list[bool] = []
+        accepted_this_clip: list[imagehash.ImageHash] = []
+        for h, is_clean in zip(hashes, flags):
+            if not is_clean:
+                clip_out.append(False)
+                continue
+            if h is not None and prior_hashes and any((h - prev_h) <= strict_hamming for prev_h in prior_hashes):
+                clip_out.append(False)
+                dup_count += 1
+            else:
+                clip_out.append(True)
+                if h is not None:
+                    accepted_this_clip.append(h)
+        filtered_flags.append(clip_out)
+        prior_hashes.extend(accepted_this_clip)
+
+    return filtered_flags, dup_count
 
 
 def normalize_action_tag(tag: str) -> str:
@@ -459,6 +540,14 @@ class VisionJudge:
         self.quota_guard = quota_guard
 
     @property
+    def min_source_video_duration_sec(self) -> float:
+        return float(self.quota_guard.settings.get("min_source_video_duration_sec", 150.0))
+
+    @property
+    def max_source_video_duration_sec(self) -> float:
+        return float(self.quota_guard.settings.get("max_source_video_duration_sec", 900.0))
+
+    @property
     def min_clean_percent(self) -> float:
         return float(self.quota_guard.settings.get("min_clean_percent", 50))
 
@@ -468,11 +557,35 @@ class VisionJudge:
 
     @property
     def target_clean_duration_sec(self) -> float:
-        return float(self.quota_guard.settings.get("target_clean_duration_sec", 75))
+        return float(self.quota_guard.settings.get("target_clean_duration_sec", 110))
+
+    @property
+    def max_download_footage_sec(self) -> float:
+        return float(self.quota_guard.settings.get("max_download_footage_sec", 180.0))
 
     @property
     def min_candidate_contribution_sec(self) -> float:
-        return float(self.quota_guard.settings.get("min_candidate_contribution_sec", 15.0))
+        return float(self.quota_guard.settings.get("min_candidate_contribution_sec", 20.0))
+
+    @property
+    def min_verified_clean_sec(self) -> float:
+        return float(self.quota_guard.settings.get("min_verified_clean_sec", 70.0))
+
+    @property
+    def min_output_duration_sec(self) -> float:
+        return float(self.quota_guard.settings.get("min_output_duration_sec", 55.0))
+
+    @property
+    def target_output_duration_sec(self) -> float:
+        return float(self.quota_guard.settings.get("target_output_duration_sec", 80.0))
+
+    @property
+    def max_output_duration_sec(self) -> float:
+        return float(self.quota_guard.settings.get("max_output_duration_sec", 84.0))
+
+    @property
+    def unique_footage_reserve_ratio(self) -> float:
+        return float(self.quota_guard.settings.get("unique_footage_reserve_ratio", 0.78))
 
     @property
     def max_candidates_per_species(self) -> int:
@@ -626,7 +739,7 @@ class VisionJudge:
 
         models_used = list(dict.fromkeys(c.vision_model_used for c in evaluated if c.vision_model_used))
 
-        # Rule 1: Direct pass on Candidate #1 if clean >= 50% AND usable >= 75s
+        # Rule 1: Direct pass on Candidate #1 if clean >= min_clean_percent AND usable >= target_clean_duration_sec
         first = evaluated[0]
         if (
             len(evaluated) == 1
@@ -645,7 +758,7 @@ class VisionJudge:
                 summary_reason="Direct pass on Candidate #1.",
             )
 
-        # Rule 2: Complementary accumulation of candidates contributing >= 15s valid clean clips
+        # Rule 2: Complementary accumulation of candidates contributing >= min_candidate_contribution_sec
         contributors = [
             c
             for c in evaluated
@@ -659,7 +772,10 @@ class VisionJudge:
                 accepted_candidates=[],
                 all_evaluated=list(evaluated),
                 vision_models_used=models_used,
-                summary_reason="No candidate contributed >= 15s of valid clean 9:16 footage.",
+                summary_reason=(
+                    f"No candidate contributed >= {self.min_candidate_contribution_sec:.0f}s "
+                    f"of valid clean 9:16 footage."
+                ),
             )
 
         # Prefer highest-cleanliness subset if needed so a dirty candidate doesn't drag average below 50%
@@ -721,12 +837,25 @@ class VisionJudge:
         species: dict[str, Any],
         tile_count: int,
     ) -> str:
+        cols = min(4, max(1, tile_count))
+        rows = max(1, min(4, (tile_count + cols - 1) // cols))
+        row_map_parts: list[str] = []
+        for r in range(rows):
+            start_n = r * cols + 1
+            end_n = min(tile_count, (r + 1) * cols)
+            if start_n <= end_n:
+                nums = ",".join(str(n) for n in range(start_n, end_n + 1))
+                row_map_parts.append(f"Row {r + 1} = {nums}")
+        row_map = "; ".join(row_map_parts)
+
         return (
-            f"You are a ZERO-TOLERANCE quality gate auditing {tile_count} vertical 9:16 video frames "
-            f"(numbered #01 through #{tile_count:02d} in the top-left yellow badge) for a wild bird documentary "
-            f"about {species['common_name']} ({species['scientific_name']}).\n\n"
-            f"IMPORTANT: Ignore ONLY the tiny yellow top-left #01..#{tile_count:02d} badge we added.\n"
-            f"Inspect EVERY single numbered tile 1..{tile_count} independently and VERY carefully:\n"
+            f"You are a ZERO-TOLERANCE quality gate auditing a {cols}-column x {rows}-row grid of {tile_count} vertical 9:16 video frames "
+            f"separated by thin black grid lines (tiles 1 to {tile_count} strictly in reading order: {row_map}) "
+            f"for a wild bird documentary about {species['common_name']} ({species['scientific_name']}).\n\n"
+            f"IMPORTANT: There are NO badges, numbers, timestamps, or labels added by us onto any tile — "
+            f"ANY text, letters, numbers, captions, logos, watermarks, badges, or graphics visible anywhere inside a tile "
+            f"belong to the source video and MUST set has_text_or_graphic = true and clean = false.\n"
+            f"Inspect EVERY single tile 1..{tile_count} independently and VERY carefully:\n"
             f"- has_human = true if there is ANY human face, partial face, eye/mouth/ear, person, presenter, "
             f"wildlife photographer, hat, hand, arm, shoulder, shirt/clothing, camera strap, or human silhouette ANYWHERE in the tile.\n"
             f"- has_text_or_graphic = true if there is ANY text, letters, words, numbers, hardcoded subtitles, captions, "
@@ -736,7 +865,7 @@ class VisionJudge:
             f"in natural wild habitat (NOT in a metal cage, wire mesh, aviary, feeding bowl, or domestic farm yard).\n"
             f"- clean = true ONLY if has_human is false AND has_text_or_graphic is false AND has_bird is true AND the frame is sharp/usable.\n"
             f"- When in ANY doubt at all, set clean = false.\n\n"
-            f"Return STRICT JSON with key 'tiles' containing an object for EVERY tile from 1 to {tile_count}:\n"
+            f"Return STRICT JSON object with key 'tiles' containing an object for EVERY tile from 1 to {tile_count}:\n"
             f'{{"tiles": [{{"tile": 1, "clean": true, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "reason": ""}}]}}'
         )
 
@@ -747,7 +876,12 @@ class VisionJudge:
     ) -> list[FrameAuditVerdict]:
         """Fail-closed parser: every tile must explicitly pass all zero-tolerance checks."""
         by_tile: dict[int, dict[str, Any]] = {}
-        raw_tiles = raw_payload.get("tiles", []) if isinstance(raw_payload, dict) else []
+        if isinstance(raw_payload, dict):
+            raw_tiles = raw_payload.get("tiles", [])
+        elif isinstance(raw_payload, list):
+            raw_tiles = raw_payload
+        else:
+            raw_tiles = []
         if isinstance(raw_tiles, list):
             for item in raw_tiles:
                 if not isinstance(item, dict):
@@ -1012,11 +1146,32 @@ class VisionJudge:
         dirty_text = sum(1 for v in verdicts if v.has_text_or_graphic)
         dirty_total = sum(1 for v in verdicts if not v.clean)
 
+        # Compute phashes for all clean frames before cleanup so replayed B-roll across clips is stripped early
+        def _hash_clean_clips() -> tuple[list[list[Optional[imagehash.ImageHash]]], list[list[bool]]]:
+            per_clip_hashes: list[list[Optional[imagehash.ImageHash]]] = []
+            per_clip_flags: list[list[bool]] = []
+            for _, entries in clip_frame_meta:
+                c_hashes: list[Optional[imagehash.ImageHash]] = []
+                c_flags: list[bool] = []
+                for _, g_idx in entries:
+                    is_c = verdicts[g_idx].clean
+                    c_flags.append(is_c)
+                    c_hashes.append(compute_image_phash(all_frame_paths[g_idx]) if is_c else None)
+                per_clip_hashes.append(c_hashes)
+                per_clip_flags.append(c_flags)
+            return per_clip_hashes, per_clip_flags
+
+        per_clip_hashes, per_clip_flags = await asyncio.to_thread(_hash_clean_clips)
+        deduped_flags, cross_clip_dups = filter_cross_clip_duplicate_frames(
+            per_clip_hashes,
+            per_clip_flags,
+            strict_hamming=6,
+        )
+
         cleaned_segments: list[DownloadedClipSegment] = []
-        for c_idx, entries in clip_frame_meta:
+        for (c_idx, entries), flags in zip(clip_frame_meta, deduped_flags):
             clip = downloaded_clips[c_idx]
             timestamps = [ts for ts, _ in entries]
-            flags = [verdicts[g_idx].clean for _, g_idx in entries]
 
             clean_spans = carve_clean_spans_from_verdicts(
                 timestamps,
@@ -1044,11 +1199,12 @@ class VisionJudge:
         safe_cleanup(scrub_dir)
         clean_total_sec = sum(c.duration for c in cleaned_segments)
         self.db.add_log(
-            "INFO" if clean_total_sec >= 15.0 else "WARNING",
+            "INFO" if clean_total_sec >= self.min_verified_clean_sec else "WARNING",
             "VISION",
             f"Dense scrub complete: rejected {dirty_total}/{len(verdicts)} dirty frame(s) "
-            f"(human={dirty_humans}, text/graphic={dirty_text}) -> kept {len(cleaned_segments)} verified-clean "
-            f"sub-clip(s) totaling {clean_total_sec:.1f}s.",
+            f"(human={dirty_humans}, text/graphic={dirty_text}, cross-clip replay={cross_clip_dups}) -> "
+            f"kept {len(cleaned_segments)} verified-clean unique sub-clip(s) totaling {clean_total_sec:.1f}s "
+            f"(min required: {self.min_verified_clean_sec:.0f}s).",
         )
         return cleaned_segments
 
@@ -1059,15 +1215,18 @@ class VisionJudge:
         shot_paths: Sequence[Path],
         shot_durations: Sequence[float],
         job_dir: Path,
+        audit_label: str = "shot_gate",
+        out_shot_phashes: Optional[dict[int, list[imagehash.ImageHash]]] = None,
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
     ) -> dict[int, tuple[bool, str]]:
-        """Final pre-burn-in audit: inspect 3 frames (start, middle, end) of EVERY Pass 1 rendered shot."""
+        """Final pre-burn-in audit: inspect 3 frames (start, middle, end) + compute phashes for EVERY rendered shot."""
         if not shot_paths:
             return {}
 
-        audit_dir = job_dir / "shot_audit"
+        safe_label = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in audit_label) or "shot_gate"
+        audit_dir = job_dir / f"shot_audit_{safe_label}"
         audit_dir.mkdir(parents=True, exist_ok=True)
         ffmpeg_bin = resolve_binary_or_name("ffmpeg")
 
@@ -1108,18 +1267,34 @@ class VisionJudge:
                 all_frames.append(out_jpg)
             shot_frame_ranges.append((s_idx, indices))
 
+        if out_shot_phashes is not None:
+            def _compute_all_shot_phashes() -> dict[int, list[imagehash.ImageHash]]:
+                computed: dict[int, list[imagehash.ImageHash]] = {}
+                for s_idx, idxs in shot_frame_ranges:
+                    hashes: list[imagehash.ImageHash] = []
+                    for f_i in idxs:
+                        fp = all_frames[f_i]
+                        if fp.exists():
+                            h = compute_image_phash(fp)
+                            if h is not None:
+                                hashes.append(h)
+                    computed[s_idx] = hashes
+                return computed
+
+            out_shot_phashes.update(await asyncio.to_thread(_compute_all_shot_phashes))
+
         self.db.add_log(
             "INFO",
             "VISION",
-            f"Final shot gate: auditing {len(all_frames)} frames (3 per shot x {len(shot_paths)} shots) "
-            f"for zero humans & zero source text/graphics...",
+            f"Final shot gate [{safe_label}]: auditing {len(all_frames)} frames (3 per shot x {len(shot_paths)} shots) "
+            f"for zero humans, zero source text/graphics & perceptual uniqueness...",
         )
 
         verdicts = await self.audit_frames_zero_tolerance(
             species=species,
             frame_paths=all_frames,
             work_dir=audit_dir,
-            audit_label="shot_gate",
+            audit_label=safe_label,
             batch_size=16,
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,

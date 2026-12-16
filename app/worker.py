@@ -16,7 +16,12 @@ from app.quota_guard import GlobalAutoStopError, QuotaGuard
 from app.script_tts_engine import ScriptTTSEngine
 from app.species_manager import SpeciesManager
 from app.subtitle_engine import SubtitleEngine
-from app.video_renderer import DirtyFootageRejectedError, VideoRenderer
+from app.video_renderer import (
+    DirtyFootageRejectedError,
+    InsufficientUniqueFootageError,
+    VideoRenderer,
+    estimate_effective_unique_footage_sec,
+)
 from app.youtube_scout import YouTubeScout
 
 STATE_IDLE = "IDLE"
@@ -422,30 +427,47 @@ class StudioWorker:
             return
 
         # 2. Stage 2: Partial HD Download (ONLY approved clip timestamps, video-only)
+        min_verified_clean_sec = float(getattr(self.vision_judge, "min_verified_clean_sec", 70.0))
+        min_output_sec = float(getattr(self.vision_judge, "min_output_duration_sec", 55.0))
+        max_output_sec = float(getattr(self.vision_judge, "max_output_duration_sec", 84.0))
+        reserve_ratio = float(getattr(self.vision_judge, "unique_footage_reserve_ratio", 0.78))
+        min_clip_sec = float(getattr(self.vision_judge, "min_continuous_clip_sec", 3.5))
+
         self._set_status(
             state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
             stage="PARTIAL HD DOWNLOAD",
             banner=f"Downloading {len(acc_result.usable_clips)} clean HD clip section(s) for {name}...",
         )
+        max_download_sec = float(getattr(self.vision_judge, "max_download_footage_sec", 180.0))
         downloaded_clips = await self.youtube_scout.download_approved_sections(
             acc_result.usable_clips,
             job_dir=job_dir,
             cancel_event=self._cancel_event,
+            max_total_sec=max_download_sec,
         )
         downloaded_total = sum(c.duration for c in downloaded_clips)
-        if not downloaded_clips or downloaded_total < 12.0:
-            reason = f"Partial HD download yielded insufficient footage ({downloaded_total:.1f}s)."
+        if not downloaded_clips or downloaded_total < min_verified_clean_sec:
+            reason = (
+                f"Partial HD download yielded only {downloaded_total:.1f}s "
+                f"(need >= {min_verified_clean_sec:.0f}s unique footage to avoid scene repetition)."
+            )
             self.db.mark_species_skipped(species["id"], reason)
             self.db.add_log("WARNING", "SCOUT", f"Skipped [{name}]: {reason}")
+            if cost_tracker.summary()["total_api_calls"] > 0:
+                self.db.add_log(
+                    "INFO",
+                    "COST",
+                    f"Attempt API cost for skipped [{name}]: {cost_tracker.format_summary_line()}",
+                )
             return
 
         # 2b. Dense Zero-Tolerance Scrubbing of ALL downloaded HD clips (every 2.0s in 9:16)
-        # Carves out ANY human face, hardcoded text, watermark, equalizer bar, or black screen BEFORE script/TTS/render.
+        # Carves out ANY human face, hardcoded text, watermark, equalizer bar, black screen, or cross-clip replay BEFORE script/TTS/render.
         if hasattr(self.vision_judge, "scrub_downloaded_clips"):
             self._set_status(
                 state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
                 stage="ZERO-LEAK HD SCRUB",
-                banner=f"Scrubbing downloaded HD clips (every 2s) to block humans & source text for {name}...",
+                banner=f"Scrubbing downloaded HD clips (every 2s) to block humans, text & replays for {name}...",
             )
             downloaded_clips = await self.vision_judge.scrub_downloaded_clips(
                 species=species,
@@ -457,29 +479,54 @@ class StudioWorker:
                 cost_tracker=cost_tracker,
             )
             downloaded_total = sum(c.duration for c in downloaded_clips)
-            if not downloaded_clips or downloaded_total < 15.0:
-                reason = (
-                    f"Rejected after zero-leak HD scrub: only {downloaded_total:.1f}s of pure bird footage "
-                    f"remained after removing humans/text/graphics."
+
+        effective_supply = estimate_effective_unique_footage_sec(
+            downloaded_clips, min_clip_sec=min_clip_sec
+        )
+        min_packable_required = min_output_sec + 8.0
+        if (
+            not downloaded_clips
+            or downloaded_total < min_verified_clean_sec
+            or effective_supply < min_packable_required
+        ):
+            reason = (
+                f"Rejected after zero-leak & anti-repeat scrub: only {downloaded_total:.1f}s verified-clean "
+                f"({effective_supply:.1f}s packable unique footage); need >= {min_verified_clean_sec:.0f}s clean "
+                f"and >= {min_packable_required:.0f}s packable so scenes never repeat."
+            )
+            self.db.mark_species_skipped(species["id"], reason)
+            self.db.add_log("WARNING", "VISION", f"Skipped [{name}]: {reason}")
+            if cost_tracker.summary()["total_api_calls"] > 0:
+                self.db.add_log(
+                    "INFO",
+                    "COST",
+                    f"Attempt API cost for skipped [{name}]: {cost_tracker.format_summary_line()}",
                 )
-                self.db.mark_species_skipped(species["id"], reason)
-                self.db.add_log("WARNING", "VISION", f"Skipped [{name}]: {reason}")
-                if cost_tracker.summary()["total_api_calls"] > 0:
-                    self.db.add_log(
-                        "INFO",
-                        "COST",
-                        f"Attempt API cost for skipped [{name}]: {cost_tracker.format_summary_line()}",
-                    )
-                return
+            return
+
+        # Adapt script duration to stay safely below verified-clean unique footage supply (>= 22% reserve pool)
+        target_duration_sec = round(
+            min(max_output_sec, max(min_output_sec, effective_supply * reserve_ratio)),
+            1,
+        )
+        reserve_headroom = max(0.0, effective_supply - target_duration_sec)
+        self.db.add_log(
+            "INFO",
+            "SCRIPT",
+            f"Adaptive duration plan for [{name}]: {downloaded_total:.1f}s verified-clean "
+            f"({effective_supply:.1f}s packable) -> targeting {target_duration_sec:.1f}s narration "
+            f"(~{reserve_headroom:.1f}s unused reserve for 0% scene repetition).",
+        )
 
         # 3. Audio-First Step A: 6-Segment Documentary Scriptwriter (Script Pool)
         self._set_status(
             state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
             stage="SCRIPTWRITER",
-            banner=f"Crafting 6-segment BBC-style documentary script for {name}...",
+            banner=f"Crafting {target_duration_sec:.0f}s 6-segment BBC-style script for {name}...",
         )
         script = await self.script_tts_engine.generate_script(
             species,
+            target_duration_sec=target_duration_sec,
             cancel_event=self._cancel_event,
             on_cooldown_wait=self._handle_cooldown_wait,
             cost_tracker=cost_tracker,
@@ -550,7 +597,7 @@ class StudioWorker:
                 on_cooldown_wait=self._handle_cooldown_wait,
                 cancel_event=self._cancel_event,
             )
-        except DirtyFootageRejectedError as dirty_exc:
+        except (DirtyFootageRejectedError, InsufficientUniqueFootageError) as dirty_exc:
             self.db.mark_species_skipped(species["id"], str(dirty_exc))
             self.db.add_log("WARNING", "VISION", f"Aborted render for [{name}]: {dirty_exc}")
             if cost_tracker.summary()["total_api_calls"] > 0:
