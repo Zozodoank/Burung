@@ -90,7 +90,12 @@ if ! command -v git >/dev/null 2>&1; then
   exit 1
 fi
 
-# 1. Inisialisasi repo git jika belum ada
+# 1. Inisialisasi repo git jika belum ada, dan pastikan tidak sedang tertahan di tengah rebase/merge
+if [[ -d "$SCRIPT_DIR/.git/rebase-merge" || -d "$SCRIPT_DIR/.git/rebase-apply" ]]; then
+  echo "[WARN] Terdeteksi rebase yang belum selesai sebelumnya — membatalkan rebase lama agar repo bersih..."
+  git rebase --abort || true
+fi
+
 if [[ ! -d "$SCRIPT_DIR/.git" ]]; then
   echo "[1/5] Menginisialisasi repository Git baru (branch '${BRANCH_NAME}')..."
   git init -b "$BRANCH_NAME"
@@ -210,9 +215,14 @@ if git push -u origin "$BRANCH_NAME"; then
   echo "============================================================================"
 else
   echo ""
-  echo "[INFO] Push langsung ditolak (kemungkinan repo GitHub sudah punya commit awal seperti README)."
-  echo "       Mencoba sinkronisasi (git pull --rebase --allow-unrelated-histories) lalu push ulang..."
-  git pull --rebase --autostash --allow-unrelated-histories origin "$BRANCH_NAME"
+  echo "[INFO] Push langsung ditolak (ada commit baru di remote GitHub)."
+  echo "       Mencoba sinkronisasi (git pull --rebase --autostash) lalu push ulang..."
+  if ! git pull --rebase --autostash origin "$BRANCH_NAME"; then
+    echo "[WARN] Terjadi konflik saat rebase. Membatalkan rebase agar folder kerja tetap aman..."
+    git rebase --abort 2>/dev/null || true
+    echo "[ERROR] Silakan selesaikan konflik secara manual atau periksa 'git status'." >&2
+    exit 1
+  fi
   git push -u origin "$BRANCH_NAME"
   echo ""
   echo "============================================================================"

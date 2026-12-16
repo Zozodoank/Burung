@@ -27,7 +27,8 @@ output/*
 temp/*
 !temp/.gitkeep
 
-# OS & editor clutter
+# OS, desktop shortcuts & editor clutter
+*.desktop
 .DS_Store
 *.swp
 *.swo
