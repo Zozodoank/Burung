@@ -439,11 +439,15 @@ class StudioWorker:
             banner=f"Downloading {len(acc_result.usable_clips)} clean HD clip section(s) for {name}...",
         )
         max_download_sec = float(getattr(self.vision_judge, "max_download_footage_sec", 180.0))
+        max_download_height = int(
+            self.quota_guard.settings.get("max_download_height", self.video_renderer.width)
+        )
         downloaded_clips = await self.youtube_scout.download_approved_sections(
             acc_result.usable_clips,
             job_dir=job_dir,
             cancel_event=self._cancel_event,
             max_total_sec=max_download_sec,
+            max_height=max_download_height,
         )
         downloaded_total = sum(c.duration for c in downloaded_clips)
         if not downloaded_clips or downloaded_total < min_verified_clean_sec:
@@ -568,11 +572,11 @@ class StudioWorker:
             else narration.duration_sec
         )
 
-        # 6. Audio-First Step D: 1440x2560 GPU Render synced to Whisper durations + Ducking + Cover
+        # 6. Audio-First Step D: Vertical GPU/CPU Render synced to Whisper durations + Ducking + Cover
         self._set_status(
             state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
-            stage="RENDERING 1440P",
-            banner=f"Rendering 1440x2560 QHD Short ({effective_audio_dur:.1f}s) for {name} via {self.video_renderer.encoder.badge}...",
+            stage=f"RENDERING {self.video_renderer.width}P",
+            banner=f"Rendering {self.video_renderer.width}x{self.video_renderer.height} Short ({effective_audio_dur:.1f}s) for {name} via {self.video_renderer.encoder.badge}...",
         )
         vision_models_str = ", ".join(acc_result.vision_models_used) or "vision-pool"
         source_ids = [c.video_id for c in acc_result.accepted_candidates]

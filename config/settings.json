@@ -2,34 +2,34 @@
   "model_pools": {
     "vision": [
       {
-        "id": "gemini-3.5-flash-lite",
+        "id": "gemini-3.1-flash-lite",
         "rpm_limit": 15,
         "min_interval_sec": 4.5
       },
       {
-        "id": "gemini-3.1-flash-lite",
+        "id": "gemini-3.5-flash-lite",
         "rpm_limit": 15,
         "min_interval_sec": 4.5
       }
     ],
     "script": [
       {
-        "id": "gemini-3.8-flash",
-        "rpm_limit": 5,
-        "min_interval_sec": 13.0
-      },
-      {
         "id": "gemini-3.6-flash",
         "rpm_limit": 5,
         "min_interval_sec": 13.0
       },
       {
-        "id": "gemini-3.5-flash-lite",
+        "id": "gemini-3.8-flash",
+        "rpm_limit": 5,
+        "min_interval_sec": 13.0
+      },
+      {
+        "id": "gemini-3.1-flash-lite",
         "rpm_limit": 15,
         "min_interval_sec": 4.5
       },
       {
-        "id": "gemini-3.1-flash-lite",
+        "id": "gemini-3.5-flash-lite",
         "rpm_limit": 15,
         "min_interval_sec": 4.5
       }
@@ -93,9 +93,11 @@
   "max_output_duration_sec": 84.0,
   "unique_footage_reserve_ratio": 0.78,
   "max_candidates_per_species": 4,
+  "max_download_height": 1080,
+  "whisper_model": "base.en",
   "target_resolution": [
-    1440,
-    2560
+    1080,
+    1920
   ],
   "fps": 30,
   "subtitle_font_size": 64,

@@ -488,6 +488,69 @@ class DatabaseManager:
             finally:
                 conn.close()
 
+    def delete_render_record(self, render_id: int) -> Optional[dict[str, Any]]:
+        """Delete a single render_history row and clear matching species.output_dir pointer."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT rh.*, s.common_name, s.scientific_name, s.category
+                    FROM render_history rh
+                    LEFT JOIN species s ON s.id = rh.species_id
+                    WHERE rh.id = ?
+                    """,
+                    (render_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                record = dict(row)
+                conn.execute("DELETE FROM render_history WHERE id = ?", (render_id,))
+                mp4_parent = str(Path(str(record.get("mp4_path") or "")).parent)
+                if record.get("species_id") and mp4_parent:
+                    conn.execute(
+                        "UPDATE species SET output_dir = NULL WHERE id = ? AND output_dir = ?",
+                        (record["species_id"], mp4_parent),
+                    )
+                return record
+            finally:
+                conn.close()
+
+    def list_all_render_records(self) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT rh.*, s.common_name, s.scientific_name, s.category
+                    FROM render_history rh
+                    LEFT JOIN species s ON s.id = rh.species_id
+                    ORDER BY rh.id DESC
+                    """
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def has_other_render_in_folder(self, folder: Path, *, exclude_render_id: int) -> bool:
+        target_str = str(folder.resolve())
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT id, mp4_path FROM render_history WHERE id != ?",
+                    (exclude_render_id,),
+                ).fetchall()
+                for r in rows:
+                    try:
+                        if str(Path(str(r["mp4_path"])).resolve().parent) == target_str:
+                            return True
+                    except Exception:
+                        continue
+                return False
+            finally:
+                conn.close()
+
     def get_recent_outputs(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             conn = self._connect()

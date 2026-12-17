@@ -438,9 +438,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 class SubtitleEngine:
     """Local faster-whisper transcription engine with Audio-First 6-segment aligner."""
 
-    def __init__(self, db: DatabaseManager, font_size: int = DEFAULT_SUBTITLE_FONT_SIZE) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        font_size: int = DEFAULT_SUBTITLE_FONT_SIZE,
+        model_name: str = "base.en",
+    ) -> None:
         self.db = db
         self.font_size = int(font_size or DEFAULT_SUBTITLE_FONT_SIZE)
+        self.default_model_name = (model_name or "base.en").strip() or "base.en"
         self._model_lock = threading.Lock()
         self._model: Any = None
         self._device_label: str = "cpu/int8"
@@ -459,6 +465,8 @@ class SubtitleEngine:
             if self._model is not None and not (force_cpu and "cuda" in self._device_label):
                 return self._model, self._device_label
 
+            # Prevent huggingface_hub hf_xet silent stalls on Linux/ISP connections
+            os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
             try:
                 from faster_whisper import WhisperModel
             except (OSError, FileNotFoundError, ImportError) as exc:
@@ -470,7 +478,7 @@ class SubtitleEngine:
                     ) from exc
                 raise
 
-            model_name = os.getenv("WHISPER_MODEL", "small.en").strip() or "small.en"
+            model_name = os.getenv("WHISPER_MODEL", "").strip() or self.default_model_name
             device_pref = os.getenv("WHISPER_DEVICE", "auto").strip().lower() or "auto"
             use_cuda = False
             if not force_cpu and device_pref != "cpu":
@@ -558,6 +566,9 @@ class SubtitleEngine:
                 language="en",
                 word_timestamps=True,
                 vad_filter=False,
+                beam_size=1,
+                best_of=1,
+                condition_on_previous_text=False,
             )
             extracted: list[WordTiming] = []
             for seg in segments_iter:

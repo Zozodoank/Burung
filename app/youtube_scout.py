@@ -88,6 +88,54 @@ class ScoutCandidateMeta:
     duration_sec: float
     max_height: int
     lowres_stream_url: Optional[str] = None
+    hd_stream_url: Optional[str] = None
+    hd_stream_ext: str = "mp4"
+    hd_user_agent: Optional[str] = None
+
+
+def pick_best_hd_stream_format(
+    formats: Sequence[dict[str, Any]],
+    *,
+    max_height: int = 1080,
+) -> Optional[tuple[str, str, Optional[str]]]:
+    """Select the fastest direct HTTPS 1080p (or <=1440p) stream URL, preferring H.264 mp4 over heavy 4K AV1/VP9."""
+    cap = max(1080, min(1440, int(max_height)))
+    best_key: Optional[tuple[int, int, int, float]] = None
+    best_result: Optional[tuple[str, str, Optional[str]]] = None
+
+    for fmt in formats:
+        vcodec = str(fmt.get("vcodec") or "").lower()
+        if not vcodec or vcodec == "none":
+            continue
+        url = fmt.get("url")
+        if not url:
+            continue
+        proto = str(fmt.get("protocol") or "").lower()
+        if proto not in ("https", "http"):
+            continue
+        height = int(fmt.get("height") or 0)
+        if height < 1080 or height > max(cap, 1440):
+            continue
+
+        ext = str(fmt.get("ext") or "mp4").lower()
+        is_h264_mp4 = vcodec.startswith("avc1") and ext == "mp4"
+        within_target = height <= cap
+        tbr = float(fmt.get("tbr") or fmt.get("vbr") or 0.0)
+        # Prefer: target-height (1080p) -> H.264 MP4 (fast decode & range seek) -> MP4 container -> clean bitrate
+        rank_key = (
+            1 if within_target else 0,
+            2 if is_h264_mp4 else (1 if ext == "mp4" else 0),
+            1 if height == 1080 else 0,
+            tbr if tbr <= 12000 else (12000.0 - (tbr - 12000.0) * 0.01),
+        )
+        if best_key is None or rank_key > best_key:
+            best_key = rank_key
+            headers = fmt.get("http_headers") if isinstance(fmt.get("http_headers"), dict) else {}
+            ua = str(headers.get("User-Agent") or "").strip() or None
+            out_ext = "mp4" if is_h264_mp4 else ("mp4" if ext == "mp4" and not vcodec.startswith("vp9") else "mkv")
+            best_result = (str(url), out_ext, ua)
+
+    return best_result
 
 
 @dataclass
@@ -203,6 +251,7 @@ class YouTubeScout:
         self._last_search_ts: float = 0.0
         self._warned_missing_js_runtime: bool = False
         self._logged_auto_cookies: bool = False
+        self._hd_stream_cache: dict[str, tuple[str, str, Optional[str]]] = {}
 
     def _detect_js_runtime(self) -> Optional[str]:
         """Locate Deno, Node.js, or Bun on Ubuntu/Linux so yt-dlp unlocks 1080p/4K EJS streams."""
@@ -315,9 +364,9 @@ class YouTubeScout:
     async def _anti_bot_jitter(
         self, cancel_event: Optional[asyncio.Event] = None
     ) -> None:
-        """Enforce random 5-12 second jitter between yt-dlp search calls."""
+        """Enforce random 3-6.5 second jitter between yt-dlp search calls."""
         if self._last_search_ts > 0:
-            delay = random.uniform(5.0, 12.0)
+            delay = random.uniform(3.0, 6.5)
             elapsed = time.monotonic() - self._last_search_ts
             remaining = delay - elapsed
             if remaining > 0:
@@ -488,6 +537,10 @@ class YouTubeScout:
             )
             return None
 
+        hd_info = pick_best_hd_stream_format(formats, max_height=1080)
+        if hd_info is not None:
+            self._hd_stream_cache[video_id] = hd_info
+
         return ScoutCandidateMeta(
             video_id=video_id,
             url=url,
@@ -495,7 +548,44 @@ class YouTubeScout:
             duration_sec=duration,
             max_height=max_height,
             lowres_stream_url=best_lowres_url,
+            hd_stream_url=hd_info[0] if hd_info else None,
+            hd_stream_ext=hd_info[1] if hd_info else "mp4",
+            hd_user_agent=hd_info[2] if hd_info else None,
         )
+
+    async def _resolve_hd_stream_url(
+        self,
+        video_id: str,
+        video_url: str,
+        *,
+        max_height: int = 1080,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> Optional[tuple[str, str, Optional[str]]]:
+        """Resolve a direct HTTPS 1080p/<=1440p video stream URL ONCE per video_id for fast FFmpeg cuts."""
+        cmd = self._ytdlp_base_cmd() + [
+            "--dump-json",
+            "--no-playlist",
+            "--skip-download",
+            video_url,
+        ]
+        try:
+            rc, stdout, _ = await run_tracked_subprocess(
+                cmd,
+                timeout=40.0,
+                cancel_event=cancel_event,
+            )
+        except TimeoutError:
+            return None
+        if rc != 0 or not stdout.strip():
+            return None
+        try:
+            info = json.loads(stdout.splitlines()[0])
+        except (json.JSONDecodeError, IndexError):
+            return None
+        hd_info = pick_best_hd_stream_format(info.get("formats") or [], max_height=max_height)
+        if hd_info is not None:
+            self._hd_stream_cache[video_id] = hd_info
+        return hd_info
 
     async def _resolve_lowres_stream_url(
         self,
@@ -545,7 +635,7 @@ class YouTubeScout:
         extracted: list[tuple[float, Path]] = []
 
         if stream_url:
-            sem = asyncio.Semaphore(5)
+            sem = asyncio.Semaphore(6)
 
             async def _grab_remote(idx: int, ts: float) -> Optional[tuple[float, Path]]:
                 out_jpg = frames_dir / f"f_{idx:02d}.jpg"
@@ -576,7 +666,7 @@ class YouTubeScout:
                     try:
                         rc, _, _ = await run_tracked_subprocess(
                             cmd,
-                            timeout=20.0,
+                            timeout=12.0,
                             cancel_event=cancel_event,
                         )
                     except TimeoutError:
@@ -590,14 +680,14 @@ class YouTubeScout:
             )
             extracted = [r for r in results if r is not None]
 
-        # Fallback ONLY if direct stream seeking was blocked/failed (< 70% frames extracted)
-        min_direct = max(12, int(count * 0.7))
+        # Fallback ONLY if direct stream seeking yielded < 60% frames (15/25); preserve direct frames if fallback fails
+        min_direct = max(12, int(count * 0.6))
         if len(extracted) < min_direct:
             self.db.add_log(
                 "INFO",
                 "SCOUT",
                 f"Direct low-res stream seek yielded {len(extracted)}/{count} frames for {candidate.video_id}; "
-                f"using temporary 360p fallback...",
+                f"trying quick 360p fallback (45s cap)...",
             )
             temp_360_tpl = job_dir / f"lowres_{candidate.video_id}.%(ext)s"
             dl_cmd = self._ytdlp_base_cmd() + [
@@ -613,21 +703,21 @@ class YouTubeScout:
                 try:
                     rc, _, stderr = await run_tracked_subprocess(
                         dl_cmd,
-                        timeout=120.0,
+                        timeout=45.0,
                         cancel_event=cancel_event,
                     )
                 except TimeoutError:
                     self.db.add_log(
                         "WARNING",
                         "SCOUT",
-                        f"Temporary 360p fallback timed out for {candidate.video_id}; skipping candidate.",
+                        f"Temporary 360p fallback timed out after 45s for {candidate.video_id}; keeping {len(extracted)} direct frame(s).",
                     )
                     rc, stderr = -1, "timeout"
 
                 temp_files = sorted(job_dir.glob(f"lowres_{candidate.video_id}.*"))
                 if rc == 0 and temp_files:
                     local_src = temp_files[0]
-                    extracted = []
+                    fallback_extracted: list[tuple[float, Path]] = []
                     for idx, ts in enumerate(timestamps):
                         out_jpg = frames_dir / f"f_{idx:02d}.jpg"
                         cmd = [
@@ -650,13 +740,15 @@ class YouTubeScout:
                         try:
                             f_rc, _, _ = await run_tracked_subprocess(
                                 cmd,
-                                timeout=15.0,
+                                timeout=12.0,
                                 cancel_event=cancel_event,
                             )
                             if f_rc == 0 and out_jpg.exists() and out_jpg.stat().st_size > 1024:
-                                extracted.append((ts, out_jpg))
+                                fallback_extracted.append((ts, out_jpg))
                         except TimeoutError:
                             continue
+                    if len(fallback_extracted) > len(extracted):
+                        extracted = fallback_extracted
                 elif rc != -1:
                     self.db.add_log(
                         "WARNING",
@@ -687,8 +779,9 @@ class YouTubeScout:
         raw_candidates: list[dict[str, Any]] = []
 
         # Collect leads across rotated queries and verify >=1080p stream availability
+        # Inspect at most max_candidates + 1 HD videos (avoids wasting minutes probing 8 videos before judging #1)
         hd_candidates: list[ScoutCandidateMeta] = []
-        target_hd_pool = vision_judge.max_candidates_per_species * 2
+        target_hd_pool = vision_judge.max_candidates_per_species + 1
         min_source_dur = float(getattr(vision_judge, "min_source_video_duration_sec", 150.0))
         max_source_dur = float(getattr(vision_judge, "max_source_video_duration_sec", 900.0))
 
@@ -755,8 +848,8 @@ class YouTubeScout:
                 summary_reason=f"No eligible YouTube videos (>= {int(min_source_dur)}s) passed metadata filters.",
             )
 
-        # Prefer highest resolution first, then richer duration (capped at 480s) for maximum unique shot variety
-        hd_candidates.sort(key=lambda c: (c.max_height, min(c.duration_sec, 480.0)), reverse=True)
+        # Prefer clean >=1080p/1440p sources with richer duration (capped at 480s) for maximum unique shot variety
+        hd_candidates.sort(key=lambda c: (min(c.max_height, 1440), min(c.duration_sec, 480.0)), reverse=True)
 
         if not hd_candidates:
             return AccumulationResult(
@@ -920,6 +1013,69 @@ class YouTubeScout:
 
         return latest_result
 
+    async def _download_clip_direct_ffmpeg(
+        self,
+        *,
+        stream_url: str,
+        stream_ext: str,
+        user_agent: Optional[str],
+        pad_start: float,
+        section_dur: float,
+        out_base: Path,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> Optional[Path]:
+        """Fast single-resolve HTTP range-seek cut via FFmpeg (-c:v copy -an), bypassing repeated yt-dlp+Deno boots."""
+        ext = "mp4" if stream_ext == "mp4" else "mkv"
+        out_path = out_base.with_suffix(f".{ext}")
+        cmd: list[str] = [
+            resolve_binary_or_name("ffmpeg"),
+            "-y",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+        ]
+        if user_agent:
+            cmd.extend(["-user_agent", user_agent])
+        cmd.extend(
+            [
+                "-ss",
+                f"{pad_start:.2f}",
+                "-i",
+                stream_url,
+                "-t",
+                f"{section_dur:.2f}",
+                "-c:v",
+                "copy",
+                "-an",
+            ]
+        )
+        if ext == "mp4":
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(str(out_path))
+
+        timeout_sec = max(65.0, section_dur * 2.2)
+        try:
+            rc, _, _ = await run_tracked_subprocess(
+                cmd,
+                timeout=timeout_sec,
+                cancel_event=cancel_event,
+            )
+        except TimeoutError:
+            safe_cleanup(out_path)
+            return None
+
+        if rc == 0 and out_path.exists() and out_path.stat().st_size > 32_768:
+            return out_path
+        safe_cleanup(out_path)
+        return None
+
     async def download_approved_sections(
         self,
         clips: Sequence[UsableClip],
@@ -927,11 +1083,11 @@ class YouTubeScout:
         cancel_event: Optional[asyncio.Event] = None,
         *,
         max_total_sec: float = 180.0,
+        max_height: int = 1080,
     ) -> list[DownloadedClipSegment]:
-        """Stage 2: Download ONLY approved HD timestamp segments (-1.5s / +1.5s margin, video-only)."""
+        """Stage 2: Resolve HD stream URL ONCE per video_id -> fast concurrent FFmpeg cuts (yt-dlp fallback)."""
         dl_dir = job_dir / "hd_clips"
         dl_dir.mkdir(parents=True, exist_ok=True)
-        downloaded: list[DownloadedClipSegment] = []
 
         selected_clips = select_clips_for_download(clips, max_total_sec=max_total_sec)
         if len(selected_clips) != len(clips) or sum(c.duration for c in selected_clips) + 1.0 < sum(c.duration for c in clips):
@@ -943,90 +1099,161 @@ class YouTubeScout:
                 f"for maximum scene variety & lean Vision scrub cost.",
             )
 
-        for idx, clip in enumerate(selected_clips):
+        # Ensure every unique video_id has a cached direct 1080p/<=1440p stream URL (1 resolve per video, not per clip!)
+        resolved_streams: dict[str, Optional[tuple[str, str, Optional[str]]]] = {}
+        refreshed_vids: set[str] = set()
+        for clip in selected_clips:
+            if clip.video_id in resolved_streams:
+                continue
+            cached = self._hd_stream_cache.get(clip.video_id)
+            if cached is not None:
+                resolved_streams[clip.video_id] = cached
+            else:
+                resolved_streams[clip.video_id] = await self._resolve_hd_stream_url(
+                    clip.video_id,
+                    clip.video_url,
+                    max_height=max_height,
+                    cancel_event=cancel_event,
+                )
+                refreshed_vids.add(clip.video_id)
+
+        format_spec = (
+            f"bestvideo[height=1080][vcodec^=avc1][ext=mp4]/"
+            f"bestvideo[height>=1080][height<={max(1080, min(1440, max_height))}][ext=mp4]/"
+            f"bestvideo[height=1080]/"
+            f"bestvideo[height>=1080][height<=1440]/"
+            f"bestvideo[height>=1080]"
+        )
+
+        refresh_lock = asyncio.Lock()
+        sem = asyncio.Semaphore(2)
+        bot_gate_hit = False
+
+        async def _fetch_one(idx: int, clip: UsableClip) -> Optional[DownloadedClipSegment]:
+            nonlocal bot_gate_hit
+            if bot_gate_hit:
+                return None
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Partial HD download cancelled")
-
-            # Gentle anti-bot pacing between consecutive clip section downloads
-            if idx > 0:
-                await asyncio.sleep(random.uniform(2.5, 5.0))
 
             pad_start = max(0.0, clip.start_sec - 1.5)
             pad_end = min(clip.video_duration, clip.end_sec + 1.5)
             section_dur = pad_end - pad_start
             if section_dur < 3.5:
-                continue
+                return None
 
-            out_tpl = dl_dir / f"clip_{idx:02d}_{clip.video_id}.%(ext)s"
             section_arg = f"*{pad_start:.2f}-{pad_end:.2f}"
-            self.db.add_log(
-                "INFO",
-                "SCOUT",
-                f"Partial HD download [{idx + 1}/{len(selected_clips)}] {clip.video_id} "
-                f"({section_arg}, {section_dur:.1f}s, fast stream-copy, tag={clip.action_tag})...",
-            )
-            format_spec = (
-                "bestvideo[height>=1080][height<=2160][vcodec^=avc1][ext=mp4]/"
-                "bestvideo[height>=1080][height<=2160][ext=mp4]/"
-                "bestvideo[height>=1080][height<=2160]/"
-                "bestvideo[height>=1080]"
-            )
-            # Always use fast stream-copy (avoid --force-keyframes-at-cuts which software-reencodes 4K on CPU);
-            # clips are padded -1.5s/+1.5s and Pass 1 VideoRenderer re-encodes every shot frame-accurately.
-            cmd_fast = self._ytdlp_base_cmd() + [
-                "--no-playlist",
-                "--no-part",
-                "-f",
-                format_spec,
-                "--download-sections",
-                section_arg,
-                "-o",
-                str(out_tpl),
-                clip.video_url,
-            ]
+            out_base = dl_dir / f"clip_{idx:02d}_{clip.video_id}"
+            clip_file: Optional[Path] = None
 
-            rc = -1
-            stderr = ""
-            fast_timeout = max(180.0, section_dur * 3.5)
-            try:
-                rc, _, stderr = await run_tracked_subprocess(
-                    cmd_fast,
-                    timeout=fast_timeout,
-                    cancel_event=cancel_event,
-                )
-            except TimeoutError:
-                self.db.add_log(
-                    "WARNING",
-                    "SCOUT",
-                    f"Fast partial HD download timed out after {int(fast_timeout)}s for {clip.video_id} ({section_arg}).",
-                )
-                continue
+            async with sem:
+                if bot_gate_hit:
+                    return None
 
-            stderr_lower = stderr.lower()
-            if "sign in to confirm" in stderr_lower or "not a bot" in stderr_lower:
-                self.db.add_log(
-                    "ERROR",
-                    "SCOUT",
-                    "YouTube anti-bot gate triggered ('Sign in to confirm you're not a bot'). "
-                    "Set YTDLP_COOKIES_FILE (exported cookies.txt) or YTDLP_COOKIES_BROWSER=firefox in .env, "
-                    "then restart or re-start batch.",
-                )
-                break
+                # Fast Path: Direct FFmpeg HTTP range-seek stream-copy (0 extra yt-dlp/Deno boots!)
+                stream_info = resolved_streams.get(clip.video_id)
+                if stream_info is not None:
+                    self.db.add_log(
+                        "INFO",
+                        "SCOUT",
+                        f"Fast HD cut [{idx + 1}/{len(selected_clips)}] {clip.video_id} "
+                        f"({section_arg}, {section_dur:.1f}s, direct 1080p stream-copy, tag={clip.action_tag})...",
+                    )
+                    clip_file = await self._download_clip_direct_ffmpeg(
+                        stream_url=stream_info[0],
+                        stream_ext=stream_info[1],
+                        user_agent=stream_info[2],
+                        pad_start=pad_start,
+                        section_dur=section_dur,
+                        out_base=out_base,
+                        cancel_event=cancel_event,
+                    )
+                    # If cached Stage 1 URL expired, refresh ONCE per video_id and retry fast cut
+                    if clip_file is None:
+                        async with refresh_lock:
+                            if clip.video_id not in refreshed_vids:
+                                refreshed_vids.add(clip.video_id)
+                                resolved_streams[clip.video_id] = await self._resolve_hd_stream_url(
+                                    clip.video_id,
+                                    clip.video_url,
+                                    max_height=max_height,
+                                    cancel_event=cancel_event,
+                                )
+                        fresh_info = resolved_streams.get(clip.video_id)
+                        if fresh_info is not None and fresh_info != stream_info:
+                            clip_file = await self._download_clip_direct_ffmpeg(
+                                stream_url=fresh_info[0],
+                                stream_ext=fresh_info[1],
+                                user_agent=fresh_info[2],
+                                pad_start=pad_start,
+                                section_dur=section_dur,
+                                out_base=out_base,
+                                cancel_event=cancel_event,
+                            )
 
-            matches = sorted(dl_dir.glob(f"clip_{idx:02d}_{clip.video_id}.*"))
-            if rc != 0 or not matches:
-                self.db.add_log(
-                    "WARNING",
-                    "SCOUT",
-                    f"Partial HD download failed for {clip.video_id} ({section_arg}): {stderr.strip()[:160]}",
-                )
-                continue
+                # Reliable Fallback: yt-dlp --download-sections capped to 1080p/1440p (never bloated 4K) & 90s timeout
+                if clip_file is None:
+                    self.db.add_log(
+                        "INFO",
+                        "SCOUT",
+                        f"Partial HD fallback [{idx + 1}/{len(selected_clips)}] {clip.video_id} "
+                        f"({section_arg}, {section_dur:.1f}s, yt-dlp <=1440p, tag={clip.action_tag})...",
+                    )
+                    out_tpl = dl_dir / f"clip_{idx:02d}_{clip.video_id}.%(ext)s"
+                    cmd_fast = self._ytdlp_base_cmd() + [
+                        "--no-playlist",
+                        "--no-part",
+                        "-f",
+                        format_spec,
+                        "--download-sections",
+                        section_arg,
+                        "-o",
+                        str(out_tpl),
+                        clip.video_url,
+                    ]
+                    rc = -1
+                    stderr = ""
+                    fast_timeout = max(90.0, section_dur * 2.5)
+                    try:
+                        rc, _, stderr = await run_tracked_subprocess(
+                            cmd_fast,
+                            timeout=fast_timeout,
+                            cancel_event=cancel_event,
+                        )
+                    except TimeoutError:
+                        self.db.add_log(
+                            "WARNING",
+                            "SCOUT",
+                            f"Partial HD fallback timed out after {int(fast_timeout)}s for {clip.video_id} ({section_arg}).",
+                        )
+                        return None
 
-            clip_file = matches[0]
+                    stderr_lower = stderr.lower()
+                    if "sign in to confirm" in stderr_lower or "not a bot" in stderr_lower:
+                        bot_gate_hit = True
+                        self.db.add_log(
+                            "ERROR",
+                            "SCOUT",
+                            "YouTube anti-bot gate triggered ('Sign in to confirm you're not a bot'). "
+                            "Set YTDLP_COOKIES_FILE (exported cookies.txt) or YTDLP_COOKIES_BROWSER=firefox in .env, "
+                            "then restart or re-start batch.",
+                        )
+                        return None
+
+                    matches = sorted(dl_dir.glob(f"clip_{idx:02d}_{clip.video_id}.*"))
+                    if rc != 0 or not matches:
+                        self.db.add_log(
+                            "WARNING",
+                            "SCOUT",
+                            f"Partial HD download failed for {clip.video_id} ({section_arg}): {stderr.strip()[:160]}",
+                        )
+                        return None
+                    clip_file = matches[0]
+
             actual_dur = await self._probe_duration(clip_file, cancel_event=cancel_event)
             if actual_dur < 3.0:
                 safe_cleanup(clip_file)
-                continue
+                return None
 
             # Map the clean interior region inside the padded downloaded file,
             # accounting for any leading keyframe overshoot from fast stream-copy.
@@ -1042,20 +1269,21 @@ class YouTubeScout:
                 lead_trim = 0.0
                 local_end = actual_dur
 
-            downloaded.append(
-                DownloadedClipSegment(
-                    file_path=clip_file,
-                    video_id=clip.video_id,
-                    action_tag=clip.action_tag,
-                    visual_quality_score=clip.visual_quality_score,
-                    local_start_sec=round(lead_trim, 3),
-                    local_end_sec=round(local_end, 3),
-                    source_start_sec=clip.start_sec,
-                    source_end_sec=clip.end_sec,
-                )
+            return DownloadedClipSegment(
+                file_path=clip_file,
+                video_id=clip.video_id,
+                action_tag=clip.action_tag,
+                visual_quality_score=clip.visual_quality_score,
+                local_start_sec=round(lead_trim, 3),
+                local_end_sec=round(local_end, 3),
+                source_start_sec=clip.start_sec,
+                source_end_sec=clip.end_sec,
             )
 
-        return downloaded
+        results = await asyncio.gather(
+            *[_fetch_one(idx, clip) for idx, clip in enumerate(selected_clips)]
+        )
+        return [seg for seg in results if seg is not None]
 
     async def _probe_duration(
         self,

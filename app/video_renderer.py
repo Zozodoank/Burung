@@ -8,7 +8,7 @@ import math
 import os
 import random
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -57,6 +57,7 @@ class EncoderProfile:
     global_input_args: tuple[str, ...] = ()
     vf_suffix: str = ""
     output_pix_fmt: Optional[str] = "yuv420p"
+    ffmpeg_bin: Optional[str] = None
 
     def effective_intermediate_args(self) -> tuple[str, ...]:
         return self.intermediate_args if self.intermediate_args else self.ffmpeg_args
@@ -65,8 +66,8 @@ class EncoderProfile:
 CPU_FALLBACK_ENCODER = EncoderProfile(
     codec="libx264",
     badge="CPU",
-    ffmpeg_args=("-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-threads", "0"),
-    intermediate_args=("-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-threads", "0"),
+    ffmpeg_args=("-c:v", "libx264", "-preset", "superfast", "-crf", "20", "-threads", "0"),
+    intermediate_args=("-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-threads", "0"),
     output_pix_fmt="yuv420p",
 )
 
@@ -210,15 +211,41 @@ def build_encoder_probe_cmd(
     return cmd
 
 
+def discover_ffmpeg_binaries() -> list[str]:
+    """Return all distinct executable ffmpeg binaries on the host (supports system VA-API + static builds)."""
+    candidates: list[Optional[str]] = [
+        resolve_binary("ffmpeg"),
+        "/usr/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        str(Path.home() / ".local" / "bin" / "ffmpeg"),
+    ]
+    found: list[str] = []
+    seen_real: set[str] = set()
+    for raw in candidates:
+        if not raw:
+            continue
+        p = Path(raw)
+        if not (p.is_file() and os.access(p, os.X_OK)):
+            continue
+        try:
+            real_key = str(p.resolve())
+        except OSError:
+            real_key = str(p)
+        if real_key not in seen_real:
+            seen_real.add(real_key)
+            found.append(str(p))
+    return found
+
+
 def detect_best_encoder(
     preferred_order: Optional[Sequence[str]] = None,
     *,
-    target_resolution: tuple[int, int] = (1440, 2560),
+    target_resolution: tuple[int, int] = (1080, 1920),
     fps: int = 30,
 ) -> EncoderProfile:
-    """Run a real 5-frame target-resolution FFmpeg encode to pick NVENC -> VAAPI -> QSV -> AMF -> x264."""
-    ffmpeg_bin = resolve_binary("ffmpeg")
-    if not ffmpeg_bin:
+    """Run a real 5-frame target-resolution FFmpeg encode across installed ffmpeg binaries (NVENC/VAAPI/QSV/AMF/x264)."""
+    ffmpeg_bins = discover_ffmpeg_binaries()
+    if not ffmpeg_bins:
         return CPU_FALLBACK_ENCODER
 
     all_candidates = build_encoder_candidates()
@@ -252,20 +279,23 @@ def detect_best_encoder(
         run_kwargs["creationflags"] = CREATE_NO_WINDOW
 
     for profile in profiles:
-        cmd = build_encoder_probe_cmd(
-            profile,
-            target_resolution=target_resolution,
-            fps=fps,
-            ffmpeg_bin=ffmpeg_bin,
-        )
-        try:
-            proc = subprocess.run(cmd, **run_kwargs)
-            if proc.returncode == 0:
-                return profile
-        except Exception:
-            continue
+        # For hardware encoders, test every installed ffmpeg binary (e.g. /usr/bin/ffmpeg may match Ubuntu 22.04 libva)
+        bins_to_try = ffmpeg_bins if profile.codec != "libx264" else ffmpeg_bins[:1]
+        for ff_bin in bins_to_try:
+            cmd = build_encoder_probe_cmd(
+                profile,
+                target_resolution=target_resolution,
+                fps=fps,
+                ffmpeg_bin=ff_bin,
+            )
+            try:
+                proc = subprocess.run(cmd, **run_kwargs)
+                if proc.returncode == 0:
+                    return replace(profile, ffmpeg_bin=ff_bin)
+            except Exception:
+                continue
 
-    return CPU_FALLBACK_ENCODER
+    return replace(CPU_FALLBACK_ENCODER, ffmpeg_bin=ffmpeg_bins[0])
 
 
 # Backwards-compatible alias
@@ -922,7 +952,7 @@ def build_shot_ffmpeg_cmd(
     bin_path = ffmpeg_bin or resolve_binary_or_name("ffmpeg")
     vf_base = (
         f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2,"
-        f"scale={width}:{height}:flags=lanczos,"
+        f"scale={width}:{height}:flags=bicubic,"
         f"fps={fps},setsar=1,"
         f"eq=contrast=1.04:saturation=1.07:gamma=1.01"
     )
@@ -1120,7 +1150,7 @@ class VideoRenderer:
         cancel_event: Optional[asyncio.Event] = None,
     ) -> RenderOutput:
         """Render standardized 1440x2560 video synced to audio segments, mix 2-3 audio layers, extract cover."""
-        ffmpeg_bin = resolve_binary("ffmpeg")
+        ffmpeg_bin = self.encoder.ffmpeg_bin or resolve_binary("ffmpeg")
         if not ffmpeg_bin:
             raise RuntimeError(
                 "ffmpeg not found in PATH. Install it on Ubuntu via ./install_ubuntu.sh or: sudo apt install ffmpeg"
@@ -1402,7 +1432,7 @@ class VideoRenderer:
             out_dir = OUTPUT_DIR / f"{out_folder_name}_{suffix}"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        mp4_path = out_dir / f"{slug}_1440p.mp4"
+        mp4_path = out_dir / f"{slug}_{self.width}p.mp4"
         cover_path = out_dir / "cover.jpg"
         thumbnail_titled_path = out_dir / "thumbnail_titled.jpg"
         caption_path = out_dir / "caption.txt"
@@ -1481,7 +1511,7 @@ class VideoRenderer:
         self.db.add_log(
             "INFO",
             "RENDER",
-            f"Finalizing 1440p render with burned .ass subtitles & {mix_desc} via {self.encoder.codec}...",
+            f"Finalizing {self.width}p render with burned .ass subtitles & {mix_desc} via {self.encoder.codec}...",
         )
 
         cmd_final = build_final_ffmpeg_cmd(
@@ -1526,7 +1556,7 @@ class VideoRenderer:
 
         if rc != 0 or not mp4_path.exists():
             raise RuntimeError(
-                f"Final 1440p FFmpeg render failed ({self.encoder.codec}): {stderr.strip()[:260]}"
+                f"Final {self.width}p FFmpeg render failed ({self.encoder.codec}): {stderr.strip()[:260]}"
             )
 
         # Write ready-to-copy caption.txt + complete metadata.json deliverables
@@ -1620,7 +1650,7 @@ class VideoRenderer:
         self.db.add_log(
             "INFO",
             "RENDER",
-            f"Completed 1440p Short: {mp4_path.name} ({dur:.2f}s) -> {out_dir}",
+            f"Completed {self.width}p Short: {mp4_path.name} ({dur:.2f}s) -> {out_dir}",
         )
 
         return RenderOutput(

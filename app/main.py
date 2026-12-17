@@ -30,6 +30,7 @@ from app import (
     get_ubuntu_system_info,
     is_headless_linux,
     resolve_binary,
+    safe_cleanup,
 )
 from app.db import DatabaseManager
 from app.fonts import select_subtitle_font
@@ -226,7 +227,12 @@ class StudioContainer:
         self.vision_judge = VisionJudge(db=self.db, quota_guard=self.quota_guard)
         self.script_tts_engine = ScriptTTSEngine(db=self.db, quota_guard=self.quota_guard)
         sub_font_size = int(settings.get("subtitle_font_size", 64))
-        self.subtitle_engine = SubtitleEngine(db=self.db, font_size=sub_font_size)
+        whisper_model = str(settings.get("whisper_model", "base.en")).strip() or "base.en"
+        self.subtitle_engine = SubtitleEngine(
+            db=self.db,
+            font_size=sub_font_size,
+            model_name=whisper_model,
+        )
         self.video_renderer = VideoRenderer(
             db=self.db,
             target_resolution=(int(res[0]), int(res[1])),
@@ -480,7 +486,7 @@ async def download_output_asset(render_id: int, asset_type: str) -> FileResponse
 
     mp4_path = Path(str(row["mp4_path"]))
     out_dir = mp4_path.parent
-    slug = mp4_path.stem.replace("_1440p", "")
+    slug = re.sub(r"_(?:1080|1440|2160)p$", "", mp4_path.stem)
 
     kind = asset_type.strip().lower()
     if kind == "mp4":
@@ -529,6 +535,108 @@ async def download_output_asset(render_id: int, asset_type: str) -> FileResponse
         status_code=400,
         detail="asset_type must be one of: mp4, cover, thumbnail, caption",
     )
+
+
+def _resolve_safe_output_folder(mp4_path: Path) -> Optional[Path]:
+    """Resolve a render's output subfolder strictly inside OUTPUT_DIR (never OUTPUT_DIR itself)."""
+    output_root = OUTPUT_DIR.resolve()
+    try:
+        folder = mp4_path.resolve().parent
+        rel = folder.relative_to(output_root)
+    except ValueError:
+        return None
+    # Must be a subdirectory strictly beneath output/, never output/ itself
+    if not rel.parts:
+        return None
+    return folder
+
+
+@app.delete("/api/outputs/{render_id}")
+async def delete_output(render_id: int) -> dict[str, Any]:
+    """1-click delete: remove render record from SQLite and delete its output folder from disk."""
+    row = studio.db.get_render_by_id(render_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Render record not found")
+
+    folder = _resolve_safe_output_folder(Path(str(row["mp4_path"])))
+    other_uses_folder = (
+        folder is not None
+        and studio.db.has_other_render_in_folder(folder, exclude_render_id=render_id)
+    )
+
+    deleted = studio.db.delete_render_record(render_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Render record not found")
+
+    folder_removed = False
+    if folder is not None and folder.exists() and folder.is_dir() and not other_uses_folder:
+        folder_removed = safe_cleanup(folder)
+
+    label = str(deleted.get("common_name") or f"render #{render_id}")
+    folder_note = folder.name if (folder is not None and folder_removed) else "record only"
+    studio.db.add_log(
+        "INFO",
+        "SYSTEM",
+        f"Deleted completed job [{label}] (id={render_id}, cleaned: {folder_note}).",
+    )
+
+    outputs = studio.db.get_recent_outputs(20)
+    kpis = studio.db.get_kpis()
+    await studio.ws_manager.broadcast("outputs_update", {"outputs": outputs})
+    await studio.ws_manager.broadcast("kpi_update", kpis)
+    return {
+        "ok": True,
+        "deleted_id": render_id,
+        "label": label,
+        "deleted_folder": str(folder) if folder is not None else None,
+        "folder_removed": folder_removed,
+        "outputs": outputs,
+        "kpis": kpis,
+    }
+
+
+@app.delete("/api/outputs")
+async def delete_all_outputs() -> dict[str, Any]:
+    """Delete all completed render records and clean every output subfolder inside output/."""
+    records = studio.db.list_all_render_records()
+    deleted_records = 0
+    removed_folders = 0
+    output_root = OUTPUT_DIR.resolve()
+
+    for rec in records:
+        rid = int(rec["id"])
+        folder = _resolve_safe_output_folder(Path(str(rec["mp4_path"])))
+        if studio.db.delete_render_record(rid) is not None:
+            deleted_records += 1
+        if folder is not None and folder.exists() and folder.is_dir():
+            if safe_cleanup(folder):
+                removed_folders += 1
+
+    # Also clean any remaining orphan subfolders inside output/ while preserving .gitkeep
+    if output_root.is_dir():
+        for child in list(output_root.iterdir()):
+            if child.name == ".gitkeep":
+                continue
+            if child.is_dir():
+                if safe_cleanup(child):
+                    removed_folders += 1
+
+    studio.db.add_log(
+        "INFO",
+        "SYSTEM",
+        f"Cleared all completed outputs ({deleted_records} record(s), {removed_folders} folder(s) removed).",
+    )
+    outputs = studio.db.get_recent_outputs(20)
+    kpis = studio.db.get_kpis()
+    await studio.ws_manager.broadcast("outputs_update", {"outputs": outputs})
+    await studio.ws_manager.broadcast("kpi_update", kpis)
+    return {
+        "ok": True,
+        "deleted_records": deleted_records,
+        "removed_folders": removed_folders,
+        "outputs": outputs,
+        "kpis": kpis,
+    }
 
 
 @app.post("/api/outputs/{render_id}/open-folder")

@@ -1418,3 +1418,101 @@ def test_render_fresh_reserve_only_replacement_and_abort_when_dry(tmp_path: Path
                 vision_judge=_MockVisionJudge(),
             )
         )
+
+
+def test_speed_optimizations_stream_picker_1080p_whisper_and_503_cooldown(tmp_path: Path) -> None:
+    """Verify fast 1080p H.264 stream selection, 1080x1920 + base.en config, pool order, and 20s 503 cooldown."""
+    from app.youtube_scout import pick_best_hd_stream_format
+
+    formats = [
+        {"height": 2160, "vcodec": "av01.0.12M", "ext": "mp4", "protocol": "https", "tbr": 22000, "url": "https://cdn/4k.mp4"},
+        {"height": 1440, "vcodec": "vp9", "ext": "webm", "protocol": "https", "tbr": 9500, "url": "https://cdn/1440.webm"},
+        {"height": 1080, "vcodec": "avc1.640028", "ext": "mp4", "protocol": "https", "tbr": 3800, "url": "https://cdn/1080_h264.mp4", "http_headers": {"User-Agent": "TestUA"}},
+        {"height": 1080, "vcodec": "avc1.640028", "ext": "mp4", "protocol": "m3u8_native", "tbr": 4200, "url": "https://cdn/1080.m3u8"},
+    ]
+    picked = pick_best_hd_stream_format(formats, max_height=1080)
+    assert picked == ("https://cdn/1080_h264.mp4", "mp4", "TestUA")
+
+    # Fallback to 1440p webm (.mkv safe container) when no 1080p direct stream exists
+    picked_fb = pick_best_hd_stream_format(formats[:2], max_height=1080)
+    assert picked_fb == ("https://cdn/1440.webm", "mkv", None)
+
+    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    assert cfg["target_resolution"] == [1080, 1920]
+    assert cfg["whisper_model"] == "base.en"
+    assert cfg["model_pools"]["vision"][0]["id"] == "gemini-3.1-flash-lite"
+    assert cfg["model_pools"]["script"][0]["id"] == "gemini-3.6-flash"
+
+    db = DatabaseManager(tmp_path / "studio.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    t0 = time.monotonic()
+    qg.record_failure("vision", "gemini-3.5-flash-lite", FakeAPIError(503, "Service unavailable overloaded"))
+    st = qg.model_states["gemini-3.5-flash-lite"]
+    assert st.status == STATUS_COOLDOWN
+    assert st.was_in_cooldown is False
+    assert 15.0 <= (st.cooldown_until - t0) <= 22.0
+
+    eng = SubtitleEngine(db=db)
+    assert eng.default_model_name == "base.en"
+
+
+def test_delete_output_removes_db_record_and_disk_folder() -> None:
+    """Verify DELETE /api/outputs/{id} removes both render_history record and output subfolder safely."""
+    from fastapi.testclient import TestClient
+
+    from app import OUTPUT_DIR
+    from app.main import _resolve_safe_output_folder, app, studio
+
+    # Safety check: never allow resolving OUTPUT_DIR itself or any external path
+    assert _resolve_safe_output_folder(OUTPUT_DIR / "orphan.mp4") is None
+    assert _resolve_safe_output_folder(Path("/tmp/outside/video.mp4")) is None
+
+    test_out_dir = OUTPUT_DIR / "_pytest_delete_output_check"
+    test_out_dir.mkdir(parents=True, exist_ok=True)
+    fake_mp4 = test_out_dir / "eagle_1080p.mp4"
+    fake_cover = test_out_dir / "cover.jpg"
+    fake_thumb = test_out_dir / "thumbnail_titled.jpg"
+    fake_meta = test_out_dir / "metadata.json"
+    fake_mp4.write_bytes(b"mp4data")
+    fake_cover.write_bytes(b"jpgdata")
+    fake_thumb.write_bytes(b"thumbdata")
+    fake_meta.write_text(json.dumps({"title": "Delete Me Eagle"}), encoding="utf-8")
+
+    render_id = None
+    try:
+        with TestClient(app) as client:
+            render_id = studio.db.record_render_history(
+                species_id=1,
+                mp4_path=fake_mp4,
+                metadata_path=fake_meta,
+                cover_path=fake_cover,
+                duration_sec=60.0,
+                clean_score_avg=85.0,
+                candidates_used=1,
+                vision_model_used="test",
+                script_model_used="test",
+                tts_engine_used="test",
+                encoder_used="libx264",
+            )
+            assert studio.db.get_render_by_id(render_id) is not None
+
+            resp = client.delete(f"/api/outputs/{render_id}")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["ok"] is True
+            assert body["deleted_id"] == render_id
+            assert body["folder_removed"] is True
+            assert not test_out_dir.exists()
+            assert studio.db.get_render_by_id(render_id) is None
+            assert OUTPUT_DIR.exists()
+
+            # Deleting an already-deleted ID cleanly returns 404
+            resp_again = client.delete(f"/api/outputs/{render_id}")
+            assert resp_again.status_code == 404
+            render_id = None
+    finally:
+        if render_id is not None:
+            studio.db.delete_render_record(render_id)
+        if test_out_dir.exists():
+            safe_cleanup(test_out_dir)

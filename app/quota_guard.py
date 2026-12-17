@@ -395,12 +395,14 @@ class QuotaGuard:
             elif info["is_503"]:
                 if state.status != STATUS_COOLDOWN:
                     state.status = STATUS_COOLDOWN
-                    # Do NOT set was_in_cooldown=True on 503 overload so a future first RPM 429 isn't falsely exhausted
-                    state.cooldown_until = time.monotonic() + self.cooldown_seconds
+                    # Transient 503 overload uses a shorter 20s cooldown (separate from 65s 429 RPM quota)
+                    # and does NOT set was_in_cooldown=True so a future first RPM 429 isn't falsely exhausted
+                    overload_wait = min(self.cooldown_seconds, 20.0)
+                    state.cooldown_until = time.monotonic() + overload_wait
                     self.db.add_log(
                         "WARNING",
                         "QUOTA",
-                        f"[{pool_name.upper()}] {model_id} returned 503/overload -> COOLDOWN {int(self.cooldown_seconds)}s.",
+                        f"[{pool_name.upper()}] {model_id} returned 503/overload -> COOLDOWN {int(overload_wait)}s.",
                     )
 
             self._refresh_auto_stop_locked()

@@ -440,15 +440,26 @@
     <section class="grid grid-cols-1 xl:grid-cols-12 gap-4">
       <!-- Recent Outputs -->
       <div class="xl:col-span-6 neon-card rounded-xl p-4 flex flex-col max-h-[600px]">
-        <div class="flex items-center justify-between border-b border-[#00F5D4]/15 pb-2.5 mb-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#00F5D4]/15 pb-2.5 mb-3">
           <h2 class="font-mono text-xs font-bold uppercase tracking-widest text-[#00F5D4]">
-            // RECENT 1440P OUTPUTS (ANDROID DOWNLOAD &amp; COPY READY)
+            // RECENT OUTPUTS (DOWNLOAD &amp; COPY READY)
           </h2>
-          <span id="outputsCountBadge" class="font-mono text-[11px] text-[#8B9BB4]">0 renders</span>
+          <div class="flex items-center gap-2">
+            <span id="outputsCountBadge" class="font-mono text-[11px] text-[#8B9BB4]">0 renders</span>
+            <button
+              id="btnDeleteAllOutputs"
+              type="button"
+              onclick="deleteAllOutputs()"
+              class="hidden btn-neon font-mono text-[10px] font-bold px-2 py-1 rounded bg-[#FF2A85]/14 border border-[#FF2A85]/60 text-[#FF2A85] hover:bg-[#FF2A85]/25"
+              title="Hapus semua job selesai dan bersihkan seluruh folder output"
+            >
+              🗑 HAPUS SEMUA
+            </button>
+          </div>
         </div>
         <div id="recentOutputsList" class="space-y-3 overflow-y-auto terminal-scroll pr-1 flex-1">
           <div class="text-center text-xs font-mono text-[#8B9BB4]/75 py-10">
-            Completed 1440×2560 Shorts will appear here with 1-tap Download (MP4/Thumbnail/Cover) and Copy Caption buttons.
+            Completed Shorts will appear here with 1-tap Download (MP4/Thumbnail/Cover), Copy Caption, and 1-click Delete buttons.
           </div>
         </div>
       </div>
@@ -1044,12 +1055,17 @@
     function renderOutputs(outputs) {
       const container = document.getElementById('recentOutputsList');
       document.getElementById('outputsCountBadge').textContent = `${outputs.length} render(s)`;
+      const btnClearAll = document.getElementById('btnDeleteAllOutputs');
+      if (btnClearAll) {
+        if (outputs.length > 0) btnClearAll.classList.remove('hidden');
+        else btnClearAll.classList.add('hidden');
+      }
       state.outputsMap = {};
 
       if (!outputs.length) {
         container.innerHTML = `
           <div class="text-center text-xs font-mono text-[#8B9BB4]/75 py-10">
-            Completed 1440×2560 Shorts will appear here with 1-tap Download (MP4/Thumbnail/Cover) and Copy Caption buttons.
+            Completed Shorts will appear here with 1-tap Download (MP4/Thumbnail/Cover), Copy Caption, and 1-click Delete buttons.
           </div>`;
         return;
       }
@@ -1150,6 +1166,14 @@
                 title="Open output folder on Ubuntu host"
               >
                 📂 DIR
+              </button>
+              <button
+                type="button"
+                onclick="deleteOutput(${o.id}, this)"
+                class="btn-neon font-bold px-2.5 py-1.5 rounded-lg bg-[#FF2A85]/16 border border-[#FF2A85]/80 text-[#FF2A85] hover:bg-[#FF2A85]/28"
+                title="Hapus job ini sekaligus folder output di disk (1 klik)"
+              >
+                🗑 HAPUS
               </button>
             </div>
           </div>
@@ -1273,6 +1297,60 @@
         await apiPost(`/api/outputs/${renderId}/open-folder`);
       } catch (err) {
         alert(`Could not open folder: ${err.message}`);
+      }
+    }
+
+    async function deleteOutput(renderId, btnEl = null) {
+      const prevText = btnEl ? btnEl.textContent : '';
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = '...';
+      }
+      try {
+        const res = await fetch(`/api/outputs/${renderId}`, { method: 'DELETE' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+        }
+        if (Array.isArray(data.outputs)) renderOutputs(data.outputs);
+        if (data.kpis) renderKpis(data.kpis);
+        const label = data.label || `#${renderId}`;
+        showToast(data.folder_removed ? `✓ DIHAPUS: ${label} (+ folder output)` : `✓ DIHAPUS: ${label}`);
+      } catch (err) {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = prevText;
+        }
+        alert(`Gagal menghapus output: ${err.message}`);
+      }
+    }
+
+    async function deleteAllOutputs() {
+      if (!confirm('Hapus SEMUA job yang sudah selesai sekaligus seluruh folder di dalam output/?')) {
+        return;
+      }
+      const btn = document.getElementById('btnDeleteAllOutputs');
+      const prevText = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'MENGHAPUS...';
+      }
+      try {
+        const res = await fetch('/api/outputs', { method: 'DELETE' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+        }
+        if (Array.isArray(data.outputs)) renderOutputs(data.outputs);
+        if (data.kpis) renderKpis(data.kpis);
+        showToast(`✓ BERSIH: ${data.deleted_records || 0} job & ${data.removed_folders || 0} folder dihapus`);
+      } catch (err) {
+        alert(`Gagal menghapus semua output: ${err.message}`);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = prevText;
+        }
       }
     }
 
