@@ -2132,3 +2132,128 @@ def test_worker_multi_video_topup_and_render_rescue_same_species(tmp_path: Path)
         assert row["status"] == "completed"
     finally:
         conn.close()
+
+
+def test_strict_anti_ai_video_metadata_and_vision_gates() -> None:
+    """Verify AI-generated / CGI / synthetic videos are strictly rejected at title, metadata, Stage 1, and Stage 2 gates without false-blocking real wildlife."""
+    from app.vision_judge import sanitize_vision_payload
+    from app.youtube_scout import detect_ai_metadata_signal
+
+    # 1. Title & AI-slop farm pattern rejections
+    ai_titles = [
+        "Golden Pheasant 4K AI Documentary",
+        "Amazing Wild Birds Made With AI (Sora)",
+        "Mute Swan: 199 Days From Egg To Survivor",
+        "Snowy Owl 110 Days From Egg to First Flight! | Wild Bird Life Cycle",
+        "From Egg to Wild 100 Days of the Red Junglefowl Ancestor",
+        "130 Days of Growth: Red crowned Crane From Egg To Survival",
+        "Blue-Footed Booby Life Cycle: From Egg to Adult",
+        "Hyperrealistic 3D Animation Eagle Flight CGI",
+    ]
+    for title in ai_titles:
+        assert YouTubeScout.is_title_allowed(title) is False, f"Expected AI title blocked: {title}"
+
+    # 2. Authentic real wildlife titles (including words containing 'ai' like rainforest/fairywren/mountain/tail) MUST pass
+    real_titles = [
+        "The Remarkable Recovery of Hokkaido's Red-Crowned Cranes | 4K UHD | BBC Earth",
+        "Superb Fairywren 4K - Iconic Australian Birds",
+        "Splendid Fairywrens at Lake Joondalup",
+        "Harpy Eagle Wild Behavior in Amazon Rainforest Mountain Canopy 4K",
+        "The Bowerbird's Grand Performance! | Life Story | BBC Earth",
+        "Gannet life in Newfoundland, Canada",
+    ]
+    for title in real_titles:
+        assert YouTubeScout.is_title_allowed(title) is True, f"False positive on real title: {title}"
+
+    # 3. Full metadata AI disclosure checks (description, tags, channel, YouTube synthetic flag)
+    assert detect_ai_metadata_signal({"title": "Wild Owl 4K", "altered_or_synthetic_content": True}) is not None
+    assert (
+        detect_ai_metadata_signal(
+            {
+                "title": "Wild Owl 4K",
+                "description": "Visuals created with Google Veo 3 and Kling AI.",
+                "tags": ["owl", "nature"],
+                "channel": "Nature Explorer",
+            }
+        )
+        is not None
+    )
+    assert (
+        detect_ai_metadata_signal(
+            {
+                "title": "Wild Owl 4K",
+                "description": "Altered or synthetic content: sound or visuals were significantly edited or digitally generated.",
+            }
+        )
+        is not None
+    )
+    assert (
+        detect_ai_metadata_signal(
+            {
+                "title": "Wild Owl 4K",
+                "channel": "Survival Nest TV",
+                "description": "Relaxing owl documentary.",
+            }
+        )
+        is not None
+    )
+    assert (
+        detect_ai_metadata_signal(
+            {
+                "title": "Wild Owl 4K",
+                "channel": "BBC Earth",
+                "description": "Filmed in Hokkaido over three winters on RED camera.",
+                "tags": ["bbc earth", "snowy owl", "wildlife"],
+            }
+        )
+        is None
+    )
+
+    # 4. Stage 1 fail-closed sanitize_vision_payload forces 0% & [] whenever is_ai_generated is true
+    pct, reasons, clips = sanitize_vision_payload(
+        {
+            "is_ai_generated": True,
+            "clean_percentage": 96.0,
+            "reject_reasons": [],
+            "usable_clips": [{"start_sec": 10.0, "end_sec": 60.0, "action_tag": "habitat_life", "visual_quality_score": 9.5}],
+        },
+        video_id="ai_vid_1",
+        video_url="https://youtube.com/watch?v=ai_vid_1",
+        video_duration=200.0,
+    )
+    assert pct == 0.0
+    assert clips == []
+    assert any("ai_generated" in r for r in reasons)
+
+    # 5. Stage 2 & Final Shot Gate parse_tile_audit_payload rejects is_ai_or_cgi=True even if clean=True
+    verdicts = VisionJudge.parse_tile_audit_payload(
+        {
+            "tiles": [
+                {
+                    "tile": 1,
+                    "clean": True,
+                    "is_ai_or_cgi": True,
+                    "has_human": False,
+                    "has_text_or_graphic": False,
+                    "has_bird": True,
+                    "has_bird_face": True,
+                    "face_cropped": False,
+                    "reason": "",
+                },
+                {
+                    "tile": 2,
+                    "clean": True,
+                    "is_ai_or_cgi": False,
+                    "has_human": False,
+                    "has_text_or_graphic": False,
+                    "has_bird": True,
+                    "has_bird_face": True,
+                    "face_cropped": False,
+                    "reason": "",
+                },
+            ]
+        },
+        2,
+    )
+    assert verdicts[0].clean is False and verdicts[0].is_ai_or_cgi is True and "ai_or_cgi" in verdicts[0].reason
+    assert verdicts[1].clean is True and verdicts[1].is_ai_or_cgi is False

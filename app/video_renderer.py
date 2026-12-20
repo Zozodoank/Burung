@@ -1459,7 +1459,20 @@ class VideoRenderer:
                         ("crop" in reason_low or "edge" in reason_low or "border" in reason_low or "zoom" in reason_low)
                         and not any(
                             bad_tok in reason_low
-                            for bad_tok in ("human", "text", "graphic", "logo", "watermark", "duplicate", "no_bird_face", "no_wild_bird")
+                            for bad_tok in (
+                                "ai_or_cgi",
+                                "ai_generated",
+                                "cgi",
+                                "synthetic",
+                                "human",
+                                "text",
+                                "graphic",
+                                "logo",
+                                "watermark",
+                                "duplicate",
+                                "no_bird_face",
+                                "no_wild_bird",
+                            )
                         )
                     )
                     cur_plan = framing_plans.get(bad_idx, ShotFramingPlan())
