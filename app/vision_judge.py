@@ -1078,6 +1078,8 @@ class VisionJudge:
     def evaluate_accumulation(
         self,
         evaluated: Sequence[EvaluatedCandidate],
+        *,
+        target_clean_duration_override: Optional[float] = None,
     ) -> AccumulationResult:
         """Compute direct-pass or complementary multi-candidate accumulation status."""
         if not evaluated:
@@ -1088,14 +1090,19 @@ class VisionJudge:
                 summary_reason="No candidates evaluated.",
             )
 
+        target_sec = (
+            max(20.0, float(target_clean_duration_override))
+            if target_clean_duration_override is not None
+            else self.target_clean_duration_sec
+        )
         models_used = list(dict.fromkeys(c.vision_model_used for c in evaluated if c.vision_model_used))
 
-        # Rule 1: Direct pass on Candidate #1 if clean >= min_clean_percent AND usable >= target_clean_duration_sec
+        # Rule 1: Direct pass on Candidate #1 if clean >= min_clean_percent AND usable >= target_sec
         first = evaluated[0]
         if (
             len(evaluated) == 1
             and first.clean_percentage >= self.min_clean_percent
-            and first.usable_seconds >= self.target_clean_duration_sec
+            and first.usable_seconds >= target_sec
         ):
             first.accepted = True
             first.verdict = "approved"
@@ -1133,19 +1140,19 @@ class VisionJudge:
         selected = list(contributors)
         total_sec, weighted_clean = self._weighted_metrics(selected)
 
-        if total_sec >= self.target_clean_duration_sec and weighted_clean < self.min_clean_percent:
+        if total_sec >= target_sec and weighted_clean < self.min_clean_percent:
             ranked = sorted(contributors, key=lambda c: c.clean_percentage, reverse=True)
             subset: list[EvaluatedCandidate] = []
             for cand in ranked:
                 subset.append(cand)
                 s_sec, s_clean = self._weighted_metrics(subset)
-                if s_sec >= self.target_clean_duration_sec and s_clean >= self.min_clean_percent:
+                if s_sec >= target_sec and s_clean >= self.min_clean_percent:
                     selected = subset
                     total_sec, weighted_clean = s_sec, s_clean
                     break
 
         passed = (
-            total_sec >= self.target_clean_duration_sec
+            total_sec >= target_sec
             and weighted_clean >= self.min_clean_percent
         )
 
@@ -1162,7 +1169,7 @@ class VisionJudge:
             f"Passed via {len(selected)} candidate(s): {weighted_clean:.1f}% weighted clean / {total_sec:.1f}s."
             if passed
             else f"Accumulated {weighted_clean:.1f}% clean / {total_sec:.1f}s "
-            f"(need >= {self.min_clean_percent:.0f}% and >= {self.target_clean_duration_sec:.0f}s)."
+            f"(need >= {self.min_clean_percent:.0f}% and >= {target_sec:.0f}s)."
         )
 
         return AccumulationResult(

@@ -466,109 +466,215 @@ class StudioWorker:
             }
         )
 
-        # 1. Stage 1: Anti-bot YouTube Scout + Low-Res 9:16 Sampling + Vision Judge Accumulation
-        self._set_status(
-            state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
-            stage="SCOUT & VISION 9:16",
-            banner=f"[{species['category'].upper()}] Scouting & evaluating 9:16 footage for {name}...",
-        )
-        acc_result = await self.youtube_scout.scout_and_judge_species(
-            species=species,
-            job_id=job_id,
-            job_dir=job_dir,
-            vision_judge=self.vision_judge,
-            cancel_event=self._cancel_event,
-            on_inspector_update=self._handle_inspector_update,
-            on_cooldown_wait=self._handle_cooldown_wait,
-            cost_tracker=cost_tracker,
-        )
-
-        if not acc_result.passed:
-            self.db.mark_species_skipped(species["id"], acc_result.summary_reason)
-            self.db.add_log(
-                "WARNING",
-                "VISION",
-                f"Skipped [{name}] (skipped_low_footage): {acc_result.summary_reason}",
-            )
-            if cost_tracker.summary()["total_api_calls"] > 0:
-                self.db.add_log(
-                    "INFO",
-                    "COST",
-                    f"Attempt API cost for skipped [{name}]: {cost_tracker.format_summary_line()}",
-                )
-            return
-
-        # 2. Stage 2: Partial HD Download (ONLY approved clip timestamps, video-only)
+        # 1 & 2. Iterative Multi-Video Scout -> Partial HD Download -> Zero-Leak Scrub Loop
+        # Never discard clean clips if video #1 falls short (e.g. 59.5s < 70s): keep verified-clean clips
+        # and top up with additional videos of the SAME species (up to 3 rounds) until quota/duration is satisfied.
         min_verified_clean_sec = float(getattr(self.vision_judge, "min_verified_clean_sec", 70.0))
         min_output_sec = float(getattr(self.vision_judge, "min_output_duration_sec", 55.0))
         max_output_sec = float(getattr(self.vision_judge, "max_output_duration_sec", 84.0))
         reserve_ratio = float(getattr(self.vision_judge, "unique_footage_reserve_ratio", 0.78))
         min_clip_sec = float(getattr(self.vision_judge, "min_continuous_clip_sec", 3.5))
-
-        self._set_status(
-            state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
-            stage="PARTIAL HD DOWNLOAD",
-            banner=f"Downloading {len(acc_result.usable_clips)} clean HD clip section(s) for {name}...",
-        )
+        min_packable_required = min_output_sec + 8.0
         max_download_sec = float(getattr(self.vision_judge, "max_download_footage_sec", 180.0))
         max_download_height = int(
             self.quota_guard.settings.get("max_download_height", self.video_renderer.width)
         )
-        downloaded_clips = await self.youtube_scout.download_approved_sections(
-            acc_result.usable_clips,
-            job_dir=job_dir,
-            cancel_event=self._cancel_event,
-            max_total_sec=max_download_sec,
-            max_height=max_download_height,
-        )
-        downloaded_total = sum(c.duration for c in downloaded_clips)
-        if not downloaded_clips or downloaded_total < min_verified_clean_sec:
-            reason = (
-                f"Partial HD download yielded only {downloaded_total:.1f}s "
-                f"(need >= {min_verified_clean_sec:.0f}s unique footage to avoid scene repetition)."
-            )
-            self.db.mark_species_skipped(species["id"], reason)
-            self.db.add_log("WARNING", "SCOUT", f"Skipped [{name}]: {reason}")
-            if cost_tracker.summary()["total_api_calls"] > 0:
-                self.db.add_log(
-                    "INFO",
-                    "COST",
-                    f"Attempt API cost for skipped [{name}]: {cost_tracker.format_summary_line()}",
-                )
-            return
+        max_footage_rounds = max(1, int(self.quota_guard.settings.get("max_footage_rounds", 3)))
 
-        # 2b. Dense Zero-Tolerance Scrubbing of ALL downloaded HD clips (every 2.0s in 9:16)
-        # Carves out ANY human face, hardcoded text, watermark, equalizer bar, black screen, or cross-clip replay BEFORE script/TTS/render.
-        if hasattr(self.vision_judge, "scrub_downloaded_clips"):
+        downloaded_clips: list[Any] = []
+        contributing_candidates: list[Any] = []
+        vision_models_used: list[str] = []
+        tried_video_ids: set[str] = set()
+        shared_hash_sets: list[Any] = []
+        last_stage1_reason = "No eligible clean footage found."
+
+        async def _acquire_and_scrub_round(
+            *,
+            round_tag: str,
+            stage_banner: str,
+            target_stage1_sec: Optional[float],
+            max_dl_sec: float,
+            include_extended: bool,
+            max_cands: Optional[int],
+        ) -> tuple[Any, list[Any], list[Any]]:
             self._set_status(
                 state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
-                stage="ZERO-LEAK HD SCRUB",
-                banner=f"Scrubbing downloaded HD clips (every 2s) to block humans, text & replays for {name}...",
+                stage="SCOUT & VISION 9:16",
+                banner=stage_banner,
             )
-            downloaded_clips = await self.vision_judge.scrub_downloaded_clips(
+            round_acc = await self.youtube_scout.scout_and_judge_species(
                 species=species,
-                downloaded_clips=downloaded_clips,
+                job_id=job_id,
                 job_dir=job_dir,
-                sample_step_sec=2.0,
+                vision_judge=self.vision_judge,
                 cancel_event=self._cancel_event,
+                on_inspector_update=self._handle_inspector_update,
                 on_cooldown_wait=self._handle_cooldown_wait,
                 cost_tracker=cost_tracker,
+                exclude_video_ids=tried_video_ids,
+                prior_hash_sets=shared_hash_sets,
+                target_clean_sec_override=target_stage1_sec,
+                include_extended_queries=include_extended,
+                max_candidates_override=max_cands,
             )
-            downloaded_total = sum(c.duration for c in downloaded_clips)
+            for ev in round_acc.all_evaluated:
+                tried_video_ids.add(ev.video_id)
+            for m in round_acc.vision_models_used:
+                if m and m not in vision_models_used:
+                    vision_models_used.append(m)
 
-        effective_supply = estimate_effective_unique_footage_sec(
-            downloaded_clips, min_clip_sec=min_clip_sec
-        )
-        min_packable_required = min_output_sec + 8.0
+            if round_acc.passed:
+                round_cands = list(round_acc.accepted_candidates)
+                round_usable = list(round_acc.usable_clips)
+            else:
+                # Even if Stage 1 fell short of 110s, keep any genuinely clean candidate (>=50% & >=20s) to combine with next round!
+                round_cands = [
+                    c
+                    for c in round_acc.all_evaluated
+                    if c.clean_percentage >= self.vision_judge.min_clean_percent
+                    and c.usable_seconds >= self.vision_judge.min_candidate_contribution_sec
+                    and c.usable_clips
+                ]
+                round_usable = [clip for c in round_cands for clip in c.usable_clips]
+
+            if not round_usable:
+                return round_acc, [], []
+
+            round_dir = job_dir / round_tag
+            round_dir.mkdir(parents=True, exist_ok=True)
+            self._set_status(
+                state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
+                stage="PARTIAL HD DOWNLOAD",
+                banner=f"Downloading {len(round_usable)} clean HD clip section(s) for {name} ({round_tag})...",
+            )
+            round_dl = await self.youtube_scout.download_approved_sections(
+                round_usable,
+                job_dir=round_dir,
+                cancel_event=self._cancel_event,
+                max_total_sec=max_dl_sec,
+                max_height=max_download_height,
+            )
+            if not round_dl:
+                return round_acc, round_cands, []
+
+            if hasattr(self.vision_judge, "scrub_downloaded_clips"):
+                self._set_status(
+                    state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
+                    stage="ZERO-LEAK HD SCRUB",
+                    banner=f"Scrubbing downloaded HD clips ({round_tag}) to block humans, text & replays for {name}...",
+                )
+                round_clean = await self.vision_judge.scrub_downloaded_clips(
+                    species=species,
+                    downloaded_clips=round_dl,
+                    job_dir=round_dir,
+                    sample_step_sec=2.0,
+                    cancel_event=self._cancel_event,
+                    on_cooldown_wait=self._handle_cooldown_wait,
+                    cost_tracker=cost_tracker,
+                )
+            else:
+                round_clean = list(round_dl)
+
+            return round_acc, round_cands, round_clean
+
+        downloaded_total = 0.0
+        effective_supply = 0.0
+
+        for round_num in range(1, max_footage_rounds + 1):
+            is_topup = round_num > 1
+            deficit_sec = max(
+                min_verified_clean_sec - downloaded_total,
+                min_packable_required - effective_supply,
+            )
+            target_s1 = (
+                None
+                if not is_topup
+                else round(
+                    max(
+                        35.0,
+                        min(self.vision_judge.target_clean_duration_sec, deficit_sec * 2.2 + 15.0),
+                    ),
+                    1,
+                )
+            )
+            max_dl_this = (
+                max_download_sec
+                if not is_topup
+                else round(max(60.0, min(max_download_sec, deficit_sec * 2.6 + 25.0)), 1)
+            )
+            banner_txt = (
+                f"[{species['category'].upper()}] Scouting & evaluating 9:16 footage for {name}..."
+                if not is_topup
+                else f"[{species['category'].upper()}] Topping up {name} with more clean videos (+{deficit_sec:.0f}s needed, round {round_num}/{max_footage_rounds})..."
+            )
+
+            round_acc, round_cands, round_clean = await _acquire_and_scrub_round(
+                round_tag=f"round_{round_num}",
+                stage_banner=banner_txt,
+                target_stage1_sec=target_s1,
+                max_dl_sec=max_dl_this,
+                include_extended=is_topup,
+                max_cands=3 if is_topup else None,
+            )
+            last_stage1_reason = round_acc.summary_reason or last_stage1_reason
+
+            if round_clean:
+                downloaded_clips.extend(round_clean)
+                clean_vids = {c.video_id for c in round_clean}
+                for cand in round_cands:
+                    if cand.video_id in clean_vids and all(
+                        existing.video_id != cand.video_id for existing in contributing_candidates
+                    ):
+                        contributing_candidates.append(cand)
+                downloaded_total = sum(c.duration for c in downloaded_clips)
+                effective_supply = estimate_effective_unique_footage_sec(
+                    downloaded_clips, min_clip_sec=min_clip_sec
+                )
+                if is_topup:
+                    self.db.add_log(
+                        "INFO",
+                        "VISION",
+                        f"Top-up round {round_num}/{max_footage_rounds} for [{name}] added +{sum(c.duration for c in round_clean):.1f}s "
+                        f"-> accumulated {downloaded_total:.1f}s verified-clean ({effective_supply:.1f}s packable across {len(contributing_candidates)} video(s)).",
+                    )
+
+            if (
+                downloaded_clips
+                and downloaded_total >= min_verified_clean_sec
+                and effective_supply >= min_packable_required
+            ):
+                break
+
+            # Stop early if extended queries already found zero remaining eligible YouTube videos
+            if is_topup and not round_acc.all_evaluated:
+                break
+
+            if round_num < max_footage_rounds:
+                next_deficit = max(
+                    min_verified_clean_sec - downloaded_total,
+                    min_packable_required - effective_supply,
+                )
+                self.db.add_log(
+                    "INFO",
+                    "SCOUT",
+                    f"Keeping {downloaded_total:.1f}s verified-clean ({effective_supply:.1f}s packable) for [{name}] "
+                    f"and searching additional {name} videos to top up +{next_deficit:.1f}s "
+                    f"(round {round_num + 1}/{max_footage_rounds})...",
+                )
+
         if (
             not downloaded_clips
             or downloaded_total < min_verified_clean_sec
             or effective_supply < min_packable_required
         ):
             reason = (
-                f"Rejected after zero-leak & anti-repeat scrub: only {downloaded_total:.1f}s verified-clean "
-                f"({effective_supply:.1f}s packable unique footage); need >= {min_verified_clean_sec:.0f}s clean "
-                f"and >= {min_packable_required:.0f}s packable so scenes never repeat."
+                last_stage1_reason
+                if downloaded_total <= 0.0 and not contributing_candidates
+                else (
+                    f"Rejected after {max_footage_rounds} scout/top-up round(s): accumulated only {downloaded_total:.1f}s "
+                    f"verified-clean ({effective_supply:.1f}s packable unique footage across {len(contributing_candidates)} video(s)); "
+                    f"need >= {min_verified_clean_sec:.0f}s clean and >= {min_packable_required:.0f}s packable so scenes never repeat."
+                )
             )
             self.db.mark_species_skipped(species["id"], reason)
             self.db.add_log("WARNING", "VISION", f"Skipped [{name}]: {reason}")
@@ -580,6 +686,17 @@ class StudioWorker:
                 )
             return
 
+        # Compute weighted cleanliness across all contributing source videos
+        if contributing_candidates:
+            tot_cand_sec = sum(max(1.0, c.usable_seconds) for c in contributing_candidates)
+            weighted_clean_avg = round(
+                sum(c.clean_percentage * max(1.0, c.usable_seconds) for c in contributing_candidates)
+                / max(1.0, tot_cand_sec),
+                2,
+            )
+        else:
+            weighted_clean_avg = 100.0
+
         # Adapt script duration to stay safely below verified-clean unique footage supply (>= 22% reserve pool)
         target_duration_sec = round(
             min(max_output_sec, max(min_output_sec, effective_supply * reserve_ratio)),
@@ -590,8 +707,8 @@ class StudioWorker:
             "INFO",
             "SCRIPT",
             f"Adaptive duration plan for [{name}]: {downloaded_total:.1f}s verified-clean "
-            f"({effective_supply:.1f}s packable) -> targeting {target_duration_sec:.1f}s narration "
-            f"(~{reserve_headroom:.1f}s unused reserve for 0% scene repetition).",
+            f"({effective_supply:.1f}s packable across {max(1, len(contributing_candidates))} video(s)) -> "
+            f"targeting {target_duration_sec:.1f}s narration (~{reserve_headroom:.1f}s unused reserve for 0% scene repetition).",
         )
 
         # 3. Audio-First Step A: 6-Segment Documentary Scriptwriter (Script Pool)
@@ -657,47 +774,93 @@ class StudioWorker:
         )
 
         # 6. Audio-First Step D: Vertical GPU/CPU Render synced to Whisper durations + Ducking + Cover
-        self._set_status(
-            state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
-            stage=f"RENDERING {self.video_renderer.width}P",
-            banner=f"Rendering {self.video_renderer.width}x{self.video_renderer.height} Short ({effective_audio_dur:.1f}s) for {name} via {self.video_renderer.encoder.badge}...",
-        )
-        vision_models_str = ", ".join(acc_result.vision_models_used) or "vision-pool"
-        source_ids = [c.video_id for c in acc_result.accepted_candidates]
-
-        try:
-            render_out = await self.video_renderer.render_final_short(
-                species=species,
-                script=script,
-                aligned_segments=sub_result.aligned_segments,
-                downloaded_clips=downloaded_clips,
-                master_wav_path=narration.master_wav_path,
-                ass_path=sub_result.ass_path,
-                audio_duration_sec=effective_audio_dur,
-                job_dir=job_dir,
-                clean_score_avg=acc_result.weighted_clean_percent,
-                candidates_used=len(acc_result.accepted_candidates),
-                source_video_ids=source_ids,
-                vision_model_used=vision_models_str,
-                tts_engine_used=narration.tts_engine_used,
-                vision_judge=self.vision_judge,
-                cost_tracker=cost_tracker,
-                on_cooldown_wait=self._handle_cooldown_wait,
-                cancel_event=self._cancel_event,
+        # If final shot gate exhausts reserve (e.g. hidden text/watermark inside video #1), top up ONCE from another
+        # video of the SAME species and retry render reusing the already-paid Script + TTS + Whisper!
+        render_out = None
+        for render_attempt in range(1, 3):
+            self._set_status(
+                state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
+                stage=f"RENDERING {self.video_renderer.width}P",
+                banner=(
+                    f"Rendering {self.video_renderer.width}x{self.video_renderer.height} Short "
+                    f"({effective_audio_dur:.1f}s) for {name} via {self.video_renderer.encoder.badge}..."
+                ),
             )
-        except (DirtyFootageRejectedError, InsufficientUniqueFootageError) as dirty_exc:
-            self.db.mark_species_skipped(species["id"], str(dirty_exc))
-            self.db.add_log("WARNING", "VISION", f"Aborted render for [{name}]: {dirty_exc}")
-            if cost_tracker.summary()["total_api_calls"] > 0:
-                self.db.add_log(
-                    "INFO",
-                    "COST",
-                    f"Attempt API cost for aborted [{name}]: {cost_tracker.format_summary_line()}",
+            vision_models_str = ", ".join(vision_models_used) or "vision-pool"
+            source_ids = list(dict.fromkeys(c.video_id for c in downloaded_clips))
+            render_work_dir = job_dir if render_attempt == 1 else (job_dir / f"render_retry_{render_attempt}")
+            render_work_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                render_out = await self.video_renderer.render_final_short(
+                    species=species,
+                    script=script,
+                    aligned_segments=sub_result.aligned_segments,
+                    downloaded_clips=downloaded_clips,
+                    master_wav_path=narration.master_wav_path,
+                    ass_path=sub_result.ass_path,
+                    audio_duration_sec=effective_audio_dur,
+                    job_dir=render_work_dir,
+                    clean_score_avg=weighted_clean_avg,
+                    candidates_used=max(1, len(source_ids)),
+                    source_video_ids=source_ids,
+                    vision_model_used=vision_models_str,
+                    tts_engine_used=narration.tts_engine_used,
+                    vision_judge=self.vision_judge,
+                    cost_tracker=cost_tracker,
+                    on_cooldown_wait=self._handle_cooldown_wait,
+                    cancel_event=self._cancel_event,
                 )
+                break
+            except (DirtyFootageRejectedError, InsufficientUniqueFootageError) as dirty_exc:
+                if render_attempt == 1:
+                    self.db.add_log(
+                        "WARNING",
+                        "VISION",
+                        f"Render gate exhausted reserve for [{name}] ({dirty_exc}). "
+                        f"Scouting 1 additional clean {name} video to rescue render (reusing existing Script + TTS + Whisper)...",
+                    )
+                    _, rescue_cands, rescue_clean = await _acquire_and_scrub_round(
+                        round_tag="round_render_rescue",
+                        stage_banner=f"Scouting fresh backup {name} video to rescue render (no extra Script/TTS cost)...",
+                        target_stage1_sec=round(max(45.0, min(110.0, effective_audio_dur * 0.9)), 1),
+                        max_dl_sec=round(max(90.0, min(max_download_sec, effective_audio_dur * 1.4)), 1),
+                        include_extended=True,
+                        max_cands=3,
+                    )
+                    rescue_dur = sum(c.duration for c in rescue_clean)
+                    if rescue_clean and rescue_dur >= 20.0:
+                        # Prioritize brand-new clean clips ahead of previous footage so clean scenes come first
+                        downloaded_clips = list(rescue_clean) + list(downloaded_clips)
+                        rescue_vids = {c.video_id for c in rescue_clean}
+                        for cand in rescue_cands:
+                            if cand.video_id in rescue_vids and all(
+                                existing.video_id != cand.video_id for existing in contributing_candidates
+                            ):
+                                contributing_candidates.append(cand)
+                        self.db.add_log(
+                            "INFO",
+                            "VISION",
+                            f"Render rescue acquired +{rescue_dur:.1f}s fresh verified-clean {name} footage -> retrying render...",
+                        )
+                        continue
+
+                self.db.mark_species_skipped(species["id"], str(dirty_exc))
+                self.db.add_log("WARNING", "VISION", f"Aborted render for [{name}]: {dirty_exc}")
+                if cost_tracker.summary()["total_api_calls"] > 0:
+                    self.db.add_log(
+                        "INFO",
+                        "COST",
+                        f"Attempt API cost for aborted [{name}]: {cost_tracker.format_summary_line()}",
+                    )
+                return
+
+        if render_out is None:
             return
 
         # Recompute final cost summary AFTER final Pass 1 shot gate
         api_cost_summary = cost_tracker.summary()
+        vision_models_str = ", ".join(vision_models_used) or "vision-pool"
+        final_source_ids = list(dict.fromkeys(c.video_id for c in downloaded_clips))
 
         # 7. Persist completion and render_history (including per-job API cost) to SQLite
         self.db.record_render_history(
@@ -706,8 +869,8 @@ class StudioWorker:
             metadata_path=render_out.metadata_path,
             cover_path=render_out.cover_path,
             duration_sec=render_out.duration_sec,
-            clean_score_avg=acc_result.weighted_clean_percent,
-            candidates_used=len(acc_result.accepted_candidates),
+            clean_score_avg=weighted_clean_avg,
+            candidates_used=max(1, len(final_source_ids)),
             vision_model_used=vision_models_str,
             script_model_used=script.script_model_used,
             tts_engine_used=narration.tts_engine_used,

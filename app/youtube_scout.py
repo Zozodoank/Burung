@@ -442,14 +442,22 @@ class YouTubeScout:
         return float(min_duration_sec) <= dur <= float(max_duration_sec)
 
     @staticmethod
-    def build_queries(species: dict[str, Any]) -> list[str]:
+    def build_queries(species: dict[str, Any], *, include_extended: bool = False) -> list[str]:
         common = str(species["common_name"]).strip()
         scientific = str(species["scientific_name"]).strip()
-        return [
+        base = [
             f"{common} wildlife documentary 4k",
             f"{common} wild behavior nature",
             f"{scientific} in the wild",
         ]
+        if include_extended:
+            base.extend(
+                [
+                    f"{common} bird footage 4k nature",
+                    f"{common} close up wild animal",
+                ]
+            )
+        return base
 
     async def _search_flat_metadata(
         self,
@@ -831,18 +839,33 @@ class YouTubeScout:
         on_inspector_update: Optional[Callable[[dict[str, Any]], None]] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
+        exclude_video_ids: Optional[set[str]] = None,
+        prior_hash_sets: Optional[list[list[imagehash.ImageHash]]] = None,
+        target_clean_sec_override: Optional[float] = None,
+        include_extended_queries: bool = False,
+        max_candidates_override: Optional[int] = None,
     ) -> AccumulationResult:
-        """Stage 1: Search YouTube, sample 9:16 grids, phash dedup, and accumulate up to 4 candidates."""
-        queries = self.build_queries(species)
-        seen_ids: set[str] = set()
+        """Stage 1: Search YouTube, sample 9:16 grids, phash dedup, and accumulate candidates (supports multi-round top-up)."""
+        queries = self.build_queries(species, include_extended=include_extended_queries)
+        seen_ids: set[str] = set(exclude_video_ids or ())
         raw_candidates: list[dict[str, Any]] = []
 
         # Collect leads across rotated queries and verify >=1080p stream availability
         # Inspect at most max_candidates + 1 HD videos (avoids wasting minutes probing 8 videos before judging #1)
         hd_candidates: list[ScoutCandidateMeta] = []
-        target_hd_pool = vision_judge.max_candidates_per_species + 1
+        max_candidates = (
+            max(1, int(max_candidates_override))
+            if max_candidates_override is not None
+            else vision_judge.max_candidates_per_species
+        )
+        target_hd_pool = max_candidates + 1
         min_source_dur = float(getattr(vision_judge, "min_source_video_duration_sec", 150.0))
         max_source_dur = float(getattr(vision_judge, "max_source_video_duration_sec", 900.0))
+        effective_target_sec = (
+            max(20.0, float(target_clean_sec_override))
+            if target_clean_sec_override is not None
+            else vision_judge.target_clean_duration_sec
+        )
 
         for q_idx, query in enumerate(queries, start=1):
             self.db.add_log(
@@ -919,8 +942,9 @@ class YouTubeScout:
             )
 
         evaluated: list[EvaluatedCandidate] = []
-        prior_hash_sets: list[list[imagehash.ImageHash]] = []
-        max_candidates = vision_judge.max_candidates_per_species
+        shared_hashes: list[list[imagehash.ImageHash]] = (
+            prior_hash_sets if prior_hash_sets is not None else []
+        )
         latest_result = AccumulationResult(
             passed=False,
             weighted_clean_percent=0.0,
@@ -961,7 +985,7 @@ class YouTubeScout:
             # Clean raw single-frame JPEGs immediately; contact sheet is preserved for preview
             safe_cleanup(job_dir / f"frames_{cand.video_id}")
 
-            if is_perceptual_duplicate(frame_hashes, prior_hash_sets, max_hamming_distance=8):
+            if is_perceptual_duplicate(frame_hashes, shared_hashes, max_hamming_distance=8):
                 self.db.add_log(
                     "WARNING",
                     "SCOUT",
@@ -977,7 +1001,7 @@ class YouTubeScout:
                 )
                 continue
 
-            prior_hash_sets.append(frame_hashes)
+            shared_hashes.append(frame_hashes)
             cand_idx = len(evaluated) + 1
 
             # Broadcast preview immediately while Vision Pool evaluates the grid
@@ -1004,7 +1028,7 @@ class YouTubeScout:
                         "weighted_clean_percent": latest_result.weighted_clean_percent,
                         "accumulated_seconds": latest_result.total_usable_seconds,
                         "min_clean_percent": vision_judge.min_clean_percent,
-                        "target_clean_duration_sec": vision_judge.target_clean_duration_sec,
+                        "target_clean_duration_sec": effective_target_sec,
                     }
                 )
 
@@ -1024,7 +1048,10 @@ class YouTubeScout:
                 cost_tracker=cost_tracker,
             )
             evaluated.append(eval_cand)
-            latest_result = vision_judge.evaluate_accumulation(evaluated)
+            latest_result = vision_judge.evaluate_accumulation(
+                evaluated,
+                target_clean_duration_override=target_clean_sec_override,
+            )
 
             if on_inspector_update is not None:
                 on_inspector_update(
@@ -1050,7 +1077,7 @@ class YouTubeScout:
                         "weighted_clean_percent": latest_result.weighted_clean_percent,
                         "accumulated_seconds": latest_result.total_usable_seconds,
                         "min_clean_percent": vision_judge.min_clean_percent,
-                        "target_clean_duration_sec": vision_judge.target_clean_duration_sec,
+                        "target_clean_duration_sec": effective_target_sec,
                     }
                 )
 

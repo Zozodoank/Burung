@@ -1950,3 +1950,185 @@ def test_tts_gentle_duration_fit_prevents_footage_reserve_exhaustion(tmp_path: P
     fitted = asyncio.run(eng.fit_narration_duration(narr, max_duration_sec=42.0))
     assert fitted.duration_sec <= 42.6
     assert fitted.duration_sec >= 40.5
+
+
+def test_worker_multi_video_topup_and_render_rescue_same_species(tmp_path: Path) -> None:
+    """Verify worker keeps clean clips when video #1 falls short (<70s), tops up with video #2 of SAME species, and rescues render without re-paying Script/TTS."""
+    from types import SimpleNamespace
+
+    from app.script_tts_engine import DocumentaryScript, NarrationResult
+    from app.subtitle_engine import AlignedSegment, SubtitleBuildResult
+    from app.video_renderer import DirtyFootageRejectedError, RenderOutput
+    from app.vision_judge import AccumulationResult, EvaluatedCandidate, UsableClip
+    from app.worker import StudioWorker
+
+    db = DatabaseManager(tmp_path / "topup_worker.db")
+    db.initialize()
+    db.add_species_batch([("Snowy Owl", "Bubo scandiacus", "owl")])
+    species = db.claim_next_species(["owl"])
+    assert species is not None
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    judge = VisionJudge(db=db, quota_guard=qg)
+
+    # 1. Verify target_clean_duration_override allows lean top-up pass in Stage 1
+    topup_cand = EvaluatedCandidate(
+        index=1,
+        video_id="vid_topup",
+        video_url="https://youtube.com/watch?v=vid_topup",
+        title="Snowy Owl Topup",
+        duration_sec=200.0,
+        grid_path=tmp_path / "g.jpg",
+        grid_web_url="/temp/g.jpg",
+        clean_percentage=72.0,
+        usable_seconds=42.0,
+        reject_reasons=[],
+        usable_clips=[UsableClip("vid_topup", "u", 200.0, 10.0, 52.0, "habitat_life", 8.5)],
+        verdict="rejected",
+        vision_model_used="test-vision",
+    )
+    assert judge.evaluate_accumulation([topup_cand]).passed is False
+    assert judge.evaluate_accumulation([topup_cand], target_clean_duration_override=35.0).passed is True
+    assert len(YouTubeScout.build_queries(species, include_extended=True)) == 5
+
+    # 2. End-to-end StudioWorker._process_single_species multi-round top-up + render rescue
+    scout_calls: list[dict[str, Any]] = []
+    script_calls = 0
+    tts_calls = 0
+    render_calls = 0
+
+    def _make_cand(vid: str, sec: float) -> EvaluatedCandidate:
+        return EvaluatedCandidate(
+            index=1,
+            video_id=vid,
+            video_url=f"https://youtube.com/watch?v={vid}",
+            title=f"Snowy Owl {vid}",
+            duration_sec=240.0,
+            grid_path=tmp_path / f"{vid}.jpg",
+            grid_web_url=f"/temp/{vid}.jpg",
+            clean_percentage=75.0,
+            usable_seconds=sec,
+            reject_reasons=[],
+            usable_clips=[UsableClip(vid, f"https://youtube.com/watch?v={vid}", 240.0, 0.0, sec, "habitat_life", 8.8)],
+            verdict="approved",
+            vision_model_used="test-vision",
+            accepted=True,
+        )
+
+    class _MockScout:
+        async def scout_and_judge_species(
+            self,
+            *,
+            exclude_video_ids=None,
+            include_extended_queries=False,
+            target_clean_sec_override=None,
+            **_kwargs,
+        ):
+            excluded = set(exclude_video_ids or ())
+            scout_calls.append(
+                {
+                    "excluded": excluded,
+                    "extended": include_extended_queries,
+                    "target_override": target_clean_sec_override,
+                }
+            )
+            vid = f"snowy_v{len(scout_calls)}"
+            assert vid not in excluded
+            cand = _make_cand(vid, 120.0 if len(scout_calls) == 1 else 45.0)
+            return AccumulationResult(
+                passed=True,
+                weighted_clean_percent=75.0,
+                total_usable_seconds=cand.usable_seconds,
+                accepted_candidates=[cand],
+                all_evaluated=[cand],
+                vision_models_used=["test-vision"],
+                summary_reason="ok",
+            )
+
+        async def download_approved_sections(self, clips, job_dir, **_kwargs):
+            vid = clips[0].video_id
+            # Round 1 yields 59.5s (<70s!), Round 2 adds +30s (total 89.5s!), Round 3 (render rescue) adds +35s!
+            dur = 59.5 if vid == "snowy_v1" else (30.0 if vid == "snowy_v2" else 35.0)
+            f = Path(job_dir) / f"{vid}.mp4"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"fake")
+            return [DownloadedClipSegment(f, vid, "habitat_life", 8.8, 0.0, dur, 0.0, dur)]
+
+    async def _fake_scrub(*, downloaded_clips, **_kwargs):
+        return list(downloaded_clips)
+
+    judge.scrub_downloaded_clips = _fake_scrub  # type: ignore[method-assign]
+
+    class _MockScriptTTS:
+        async def generate_script(self, *_args, **_kwargs):
+            nonlocal script_calls
+            script_calls += 1
+            return DocumentaryScript(
+                title="Snowy Owl Mystery",
+                description="Arctic hunter. #SnowyOwl",
+                hashtags=["#SnowyOwl"],
+                segments=[ScriptSegment(tag, f"Line for {tag}.") for tag in ACTION_TAGS],
+                script_model_used="test-script",
+                total_words=110,
+            )
+
+        async def synthesize_master_narration(self, *, job_dir, **_kwargs):
+            nonlocal tts_calls
+            tts_calls += 1
+            wav = Path(job_dir) / "narration_master.wav"
+            wav.write_bytes(b"RIFF")
+            return NarrationResult(wav, wav, "test-tts", 60.0)
+
+    class _MockSubtitle:
+        async def transcribe_and_align(self, *, output_ass_path, **_kwargs):
+            Path(output_ass_path).write_text("[Script Info]\n", encoding="utf-8")
+            segs = [AlignedSegment(tag, "text", i * 10.0, (i + 1) * 10.0) for i, tag in enumerate(ACTION_TAGS)]
+            return SubtitleBuildResult(Path(output_ass_path), segs, [], "cpu", 60.0)
+
+    class _MockRenderer:
+        width = 1080
+        height = 1920
+        encoder = SimpleNamespace(badge="TEST", codec="libx264")
+
+        async def render_final_short(self, *, downloaded_clips, job_dir, source_video_ids, **_kwargs):
+            nonlocal render_calls
+            render_calls += 1
+            if render_calls == 1:
+                assert set(source_video_ids) == {"snowy_v1", "snowy_v2"}
+                raise DirtyFootageRejectedError("shot #8 dirty; reserve exhausted")
+            # Attempt #2 must include fresh snowy_v3 prioritized ahead of v1/v2!
+            assert downloaded_clips[0].video_id == "snowy_v3"
+            assert set(source_video_ids) == {"snowy_v3", "snowy_v1", "snowy_v2"}
+            out_dir = tmp_path / "out_snowy"
+            out_dir.mkdir(exist_ok=True)
+            mp4 = out_dir / "snowy_owl_1080p.mp4"
+            cov = out_dir / "cover.jpg"
+            meta = out_dir / "metadata.json"
+            for p in (mp4, cov, meta):
+                p.write_bytes(b"ok")
+            return RenderOutput(out_dir, mp4, cov, cov, out_dir / "caption.txt", meta, 60.0, "libx264")
+
+    worker = StudioWorker(
+        db=db,
+        quota_guard=qg,
+        species_manager=SpeciesManager(db, qg),
+        youtube_scout=_MockScout(),  # type: ignore[arg-type]
+        vision_judge=judge,
+        script_tts_engine=_MockScriptTTS(),  # type: ignore[arg-type]
+        subtitle_engine=_MockSubtitle(),  # type: ignore[arg-type]
+        video_renderer=_MockRenderer(),  # type: ignore[arg-type]
+    )
+    asyncio.run(worker._process_single_species(species))
+
+    assert len(scout_calls) == 3
+    assert scout_calls[1]["excluded"] == {"snowy_v1"} and scout_calls[1]["extended"] is True
+    assert scout_calls[2]["excluded"] == {"snowy_v1", "snowy_v2"} and scout_calls[2]["extended"] is True
+    # Script and TTS paid ONLY ONCE even after render rescue!
+    assert script_calls == 1
+    assert tts_calls == 1
+    assert render_calls == 2
+    conn = db._connect()
+    try:
+        row = conn.execute("SELECT status FROM species WHERE id = ?", (species["id"],)).fetchone()
+        assert row["status"] == "completed"
+    finally:
+        conn.close()
