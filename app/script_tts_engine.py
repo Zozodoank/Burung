@@ -214,15 +214,20 @@ def _ensure_closing_has_cta(closing_text: str, species: dict[str, Any]) -> str:
     return f"{base} {fallback_cta}".strip()
 
 
+SCRIPT_MAX_OUTPUT_TOKENS = 2048
+SCRIPT_THINKING_BUDGET = 512
+
+
 def compute_script_word_budget(target_duration_sec: float = 80.0) -> tuple[int, int, int, int]:
-    """Compute (min_words, max_words, min_seg_words, max_seg_words) for ~118 wpm narration + pauses."""
+    """Compute (min_words, max_words, min_seg_words, max_seg_words) calibrated to ~95-104 wpm documentary TTS pacing."""
     dur = max(45.0, min(90.0, float(target_duration_sec)))
     # Reserve ~3.3s for natural inter-segment breaths (5 x 0.50s) and 0.80s tail pause
     speech_sec = max(38.0, dur - 3.3)
-    min_words = max(85, int(round(speech_sec * 1.88)))
-    max_words = max(min_words + 16, int(round(speech_sec * 2.12)))
-    min_seg_words = max(12, (min_words // 6) - 3)
-    max_seg_words = max(min_seg_words + 8, (max_words // 6) + 5)
+    # Empirical Gemini BBC-style TTS rate is ~1.55-1.68 words/sec (~95-102 WPM); staying inside 1.52-1.70 prevents +20% overshoots
+    min_words = max(70, int(round(speech_sec * 1.52)))
+    max_words = max(min_words + 12, int(round(speech_sec * 1.70)))
+    min_seg_words = max(10, (min_words // 6) - 2)
+    max_seg_words = max(min_seg_words + 6, (max_words // 6) + 4)
     return min_words, max_words, min_seg_words, max_seg_words
 
 
@@ -292,7 +297,7 @@ class ScriptTTSEngine:
             f"REQUIREMENTS:\n"
             f"- Language: English, evocative, biologically accurate, calm and warm storytelling tone.\n"
             f"- Total word count across all 6 segments MUST be strictly between {min_words} and {max_words} words "
-            f"(~{dur_low} to {dur_high} seconds spoken at 115-125 words per minute; DO NOT exceed {max_words} words so video scenes never repeat).\n"
+            f"(~{dur_low} to {dur_high} seconds spoken at 95-105 words per minute; DO NOT exceed {max_words} words so video scenes never repeat).\n"
             f"- Exactly 6 ordered segments, each {min_seg_words} to {max_seg_words} words, matching these exact action_tags in order:\n"
             f"{acts_spec}\n"
             f"- Do NOT include stage directions, brackets, bullet markers, or speaker labels in segment text.\n"
@@ -344,14 +349,28 @@ class ScriptTTSEngine:
         client = genai.Client(api_key=api_key)
 
         def _call(model_id: str) -> tuple[dict[str, Any], Any]:
-            response = client.models.generate_content(
-                model=model_id,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.80,
-                ),
-            )
+            cfg_kwargs: dict[str, Any] = {
+                "response_mime_type": "application/json",
+                "temperature": 0.80,
+                "max_output_tokens": SCRIPT_MAX_OUTPUT_TOKENS,
+                "thinking_config": types.ThinkingConfig(thinking_budget=SCRIPT_THINKING_BUDGET),
+            }
+            try:
+                response = client.models.generate_content(
+                    model=model_id,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                )
+            except Exception as exc:
+                if "thinking" in str(exc).lower():
+                    cfg_kwargs.pop("thinking_config", None)
+                    response = client.models.generate_content(
+                        model=model_id,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                else:
+                    raise
             raw_text = (response.text or "").strip()
             if not raw_text:
                 raise ValueError("Empty JSON response from Gemini Scriptwriter")
@@ -946,6 +965,69 @@ class ScriptTTSEngine:
         )
         if rc != 0 or not master_wav.exists():
             raise RuntimeError(f"FFmpeg loudnorm normalization failed: {stderr.strip()[:200]}")
+
+    async def fit_narration_duration(
+        self,
+        narration: NarrationResult,
+        *,
+        max_duration_sec: float,
+        max_tempo: float = 1.18,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> NarrationResult:
+        """Gently speed up oversized narration via pitch-preserving FFmpeg atempo so reserve footage stays intact."""
+        cap = max(35.0, float(max_duration_sec))
+        cur = float(narration.duration_sec)
+        if cur <= cap + 0.35 or not narration.master_wav_path.exists():
+            return narration
+
+        needed_tempo = min(float(max_tempo), max(1.02, cur / cap))
+        fitted_tmp = narration.master_wav_path.with_name("narration_fitted.wav")
+        cmd = [
+            resolve_binary_or_name("ffmpeg"),
+            "-y",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(narration.master_wav_path),
+            "-af",
+            f"atempo={needed_tempo:.4f},loudnorm=I=-14:TP=-1.5:LRA=11",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(fitted_tmp),
+        ]
+        rc, _, stderr = await run_tracked_subprocess(
+            cmd,
+            timeout=90.0,
+            cancel_event=cancel_event,
+        )
+        if rc != 0 or not fitted_tmp.exists():
+            self.db.add_log(
+                "WARNING",
+                "TTS",
+                f"Gentle narration duration fit failed ({stderr.strip()[:140]}); keeping original {cur:.2f}s audio.",
+            )
+            return narration
+
+        os.replace(fitted_tmp, narration.master_wav_path)
+        new_dur = await self._probe_audio_duration(narration.master_wav_path, cancel_event=cancel_event)
+        self.db.add_log(
+            "INFO",
+            "TTS",
+            f"Auto-fitted oversized narration ({cur:.2f}s -> {new_dur:.2f}s via gentle atempo={needed_tempo:.2f}x) "
+            f"to preserve unused footage reserve (safe cap={cap:.1f}s).",
+        )
+        return NarrationResult(
+            raw_wav_path=narration.raw_wav_path,
+            master_wav_path=narration.master_wav_path,
+            tts_engine_used=narration.tts_engine_used,
+            duration_sec=new_dur,
+        )
 
     async def _probe_audio_duration(
         self,

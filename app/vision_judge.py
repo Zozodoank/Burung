@@ -464,17 +464,70 @@ def parse_box2d_framing_grid(
     return results
 
 
+SAFE_ZONE_LEFT_X = 0.16
+SAFE_ZONE_RIGHT_X = 0.84
+
+VISION_CONTACT_MAX_TOKENS = 1536
+VISION_AUDIT_MAX_TOKENS = 1800
+VISION_FRAMING_MAX_TOKENS = 1024
+
+
+def _generate_json_with_budget(
+    client: genai.Client,
+    *,
+    model_id: str,
+    contents: Any,
+    temperature: float,
+    max_output_tokens: int,
+    thinking_budget: Optional[int] = 0,
+) -> Any:
+    """Call Gemini with explicit max_output_tokens & thinking budget, falling back cleanly if model rejects thinking_config."""
+    cfg_kwargs: dict[str, Any] = {
+        "response_mime_type": "application/json",
+        "temperature": temperature,
+        "max_output_tokens": max_output_tokens,
+    }
+    if thinking_budget is not None:
+        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
+    try:
+        return client.models.generate_content(
+            model=model_id,
+            contents=contents,
+            config=types.GenerateContentConfig(**cfg_kwargs),
+        )
+    except Exception as exc:
+        if thinking_budget is not None and "thinking" in str(exc).lower():
+            cfg_kwargs.pop("thinking_config", None)
+            return client.models.generate_content(
+                model=model_id,
+                contents=contents,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+        raise
+
+
 def compute_shot_framing_plan(
     box_start: BirdFrameBox,
     box_end: BirdFrameBox,
     *,
     source_aspect: float = 16.0 / 9.0,
     target_aspect: float = 9.0 / 16.0,
+    allow_single_keyframe_anchor: bool = False,
 ) -> ShotFramingPlan:
-    """Compute optimal full-bleed tracked or wide ambient-fit 9:16 plan so the bird's face is never cropped."""
+    """Compute optimal full-bleed tracked or wide ambient-fit 9:16 plan with corner-watermark safe-zone clamping."""
+    if box_start.head_cut_in_source or box_end.head_cut_in_source:
+        return ShotFramingPlan(has_bird_face=False, reason="head_cut_in_source")
+
+    if not box_start.has_bird_face and not box_end.has_bird_face:
+        return ShotFramingPlan(has_bird_face=False, reason="bird_face_missing_in_shot")
+
     if not box_start.has_bird_face or not box_end.has_bird_face:
-        reason = "head_cut_in_source" if (box_start.head_cut_in_source or box_end.head_cut_in_source) else "bird_face_missing_in_shot"
-        return ShotFramingPlan(has_bird_face=False, reason=reason)
+        if not allow_single_keyframe_anchor:
+            return ShotFramingPlan(has_bird_face=False, reason="bird_face_missing_in_shot")
+        # Anchor cleanly to whichever keyframe localized the bird's head/face (avoids false aborts & extra retries)
+        anchor = box_start if box_start.has_bird_face else box_end
+        box_start = anchor
+        box_end = anchor
 
     src_ar = max(0.25, float(source_aspect))
     tgt_ar = max(0.25, float(target_aspect))
@@ -492,30 +545,29 @@ def compute_shot_framing_plan(
     head_margin_x = 0.032  # ~10% horizontal breathing margin on each side of 9:16 output
     body_margin_x = 0.025
 
-    def _needed_width(box: BirdFrameBox) -> float:
-        head_w = max(0.04, box.head_x_max - box.head_x_min) + 2.0 * head_margin_x
-        body_w = max(head_w, (box.body_x_max - box.body_x_min) + 2.0 * body_margin_x)
-        # Keep head 100% uncropped AND include main body up to 78% of source width (avoids tiny letterbox for huge wingspans)
-        return max(head_w, min(body_w, 0.78))
+    def _head_w(box: BirdFrameBox) -> float:
+        return max(0.04, box.head_x_max - box.head_x_min) + 2.0 * head_margin_x
 
-    # Also switch to gentle ambient_fit if a tight vertical close-up fills >= 72% of source height with head near top/bottom
+    def _body_w(box: BirdFrameBox) -> float:
+        return max(_head_w(box), (box.body_x_max - box.body_x_min) + 2.0 * body_margin_x)
+
+    # Switch to ambient_fit ONLY for true wide close-ups / giant subjects (head > 9:16 width, body > 46% width, or head >= 68% height)
+    # so typical perched wildlife shots stay crisp & fast in full_bleed face-tracked mode.
     head_tight_vert = (
-        (box_start.head_y_max - box_start.head_y_min) >= 0.72
-        or (box_end.head_y_max - box_end.head_y_min) >= 0.72
+        (box_start.head_y_max - box_start.head_y_min) >= 0.68
+        or (box_end.head_y_max - box_end.head_y_min) >= 0.68
     )
-    head_only_w = max(
-        max(0.04, box_start.head_x_max - box_start.head_x_min) + 2.0 * head_margin_x,
-        max(0.04, box_end.head_x_max - box_end.head_x_min) + 2.0 * head_margin_x,
-    )
-    needed_w = max(_needed_width(box_start), _needed_width(box_end))
+    head_only_w = max(_head_w(box_start), _head_w(box_end))
+    body_span_w = max(_body_w(box_start), _body_w(box_end))
 
-    if needed_w <= full_bleed_w and not head_tight_vert:
+    if head_only_w <= full_bleed_w and body_span_w <= 0.46 and not head_tight_vert:
         mode = "full_bleed"
         crop_w = full_bleed_w
     else:
         mode = "ambient_fit"
-        # Cap normal ambient_fit width at 0.68 (keeps outer 16% YouTube corner watermarks sliced off while giving >2x wider framing than 9:16)
-        max_ambient_w = 0.78 if head_only_w > 0.68 else 0.68
+        # Cap normal ambient_fit width at 0.66 so [center - w/2, center + w/2] fits cleanly inside safe zone [0.16, 0.84]
+        max_ambient_w = 0.78 if head_only_w > 0.66 else 0.66
+        needed_w = max(head_only_w, min(body_span_w, max_ambient_w))
         crop_w = max(0.42, min(max_ambient_w, max(needed_w, 0.48 if head_tight_vert else needed_w)))
 
     half_w = crop_w / 2.0
@@ -532,6 +584,22 @@ def compute_shot_framing_plan(
             c = max(min_for_head_right, min(max_for_head_left, c))
         else:
             c = head_c
+
+        # Lock horizontal crop window inside watermark-free safe zone [0.16, 0.84] whenever the bird's head fits inside it
+        safe_min_c = SAFE_ZONE_LEFT_X + half_w
+        safe_max_c = SAFE_ZONE_RIGHT_X - half_w
+        if (
+            safe_min_c <= safe_max_c
+            and box.head_x_min >= SAFE_ZONE_LEFT_X
+            and box.head_x_max <= SAFE_ZONE_RIGHT_X
+        ):
+            lo = max(safe_min_c, min_for_head_right)
+            hi = min(safe_max_c, max_for_head_left)
+            if lo <= hi:
+                c = max(lo, min(hi, c))
+            else:
+                c = max(safe_min_c, min(safe_max_c, c))
+
         return max(half_w, min(1.0 - half_w, c))
 
     c_start = _ideal_center(box_start)
@@ -936,16 +1004,16 @@ class VisionJudge:
         client = genai.Client(api_key=api_key)
 
         def _call(model_id: str) -> tuple[dict[str, Any], Any]:
-            response = client.models.generate_content(
-                model=model_id,
+            response = _generate_json_with_budget(
+                client,
+                model_id=model_id,
                 contents=[
                     types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
                     prompt,
                 ],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.15,
-                ),
+                temperature=0.15,
+                max_output_tokens=VISION_CONTACT_MAX_TOKENS,
+                thinking_budget=0,
             )
             raw_text = (response.text or "").strip()
             if not raw_text:
@@ -1157,13 +1225,14 @@ class VisionJudge:
             f"- has_bird_face = true ONLY if the MAIN wild bird's HEAD/FACE (clearly recognizable head with visible eye and beak/face) "
             f"is clearly visible inside the tile. Set has_bird_face = false if ONLY claws/talons/feet, ONLY wings/tail/back feathers, "
             f"or empty branches/forest/blur are shown.\n"
-            f"- face_cropped = true if ANY part of the MAIN / PRIMARY bird's head, face, back of head, crown, eye, cheek, or beak TOUCHES or IS CUT OFF "
+            f"- face_cropped = true ONLY if ANY part of the MAIN / PRIMARY bird's HEAD, FACE, crown, eye, cheek, or beak TOUCHES or IS CUT OFF "
             f"by ANY of the 4 black borders (left, right, top, or bottom) of the tile, OR if the shot is zoomed in so tightly that "
             f"the primary bird's face/head is clipped at the edges. Even if one eye and beak remain visible, if the back of the main bird's head or beak tip "
-            f"is sliced or touching an edge, face_cropped MUST be true! (In multi-bird flock shots, judge the main foreground bird — do not flag a secondary background bird partially entering the edge.)\n"
+            f"is sliced or touching an edge, face_cropped MUST be true! IMPORTANT: Do NOT set face_cropped = true when only the bird's tail, wings, legs, or back feathers touch an edge while the full head/face is uncropped; in flock shots, judge only the main foreground bird.\n"
             f"- clean = true ONLY if has_human is false AND has_text_or_graphic is false AND has_bird is true "
             f"AND has_bird_face is true AND face_cropped is false AND the frame is sharp/usable.\n"
-            f"- When in ANY doubt at all, set clean = false.\n\n"
+            f"- When in ANY doubt at all, set clean = false.\n"
+            f"- Keep JSON ultra-compact: set \"reason\": \"\" (empty string) for EVERY tile with clean = true, and <= 6 words for rejected tiles.\n\n"
             f"Return STRICT JSON object with key 'tiles' as a JSON ARRAY containing {tile_count} objects (tile 1 through {tile_count}):\n"
             f'{{"tiles": [{{"tile": 1, "clean": true, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "has_bird_face": true, "face_cropped": false, "reason": ""}}]}}'
         )
@@ -1340,16 +1409,16 @@ class VisionJudge:
             def _call(model_id: str) -> tuple[dict[str, Any], Any]:
                 attempt_counter["n"] += 1
                 temp = 0.0 if attempt_counter["n"] == 1 else 0.15
-                response = client.models.generate_content(
-                    model=model_id,
+                response = _generate_json_with_budget(
+                    client,
+                    model_id=model_id,
                     contents=[
                         types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
                         prompt,
                     ],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=temp,
-                    ),
+                    temperature=temp,
+                    max_output_tokens=VISION_AUDIT_MAX_TOKENS,
+                    thinking_budget=0,
                 )
                 raw_text = (response.text or "").strip()
                 if not raw_text:
@@ -1431,12 +1500,18 @@ class VisionJudge:
                 raise asyncio.CancelledError("Shot framing analysis cancelled")
 
             dur = max(0.8, float(shot.duration))
-            t_start = float(shot.trim_start) + min(0.8, dur * 0.20)
-            t_end = float(shot.trim_start) + max(dur * 0.80, dur - 0.8)
+            # Short shots (< 4.2s) need only 1 crisp midpoint keyframe; longer shots sample 20% & 80% for pan tracking.
+            if dur < 4.2:
+                sample_times = (float(shot.trim_start) + dur * 0.50,)
+            else:
+                sample_times = (
+                    float(shot.trim_start) + min(0.8, dur * 0.20),
+                    float(shot.trim_start) + max(dur * 0.80, dur - 0.8),
+                )
             kf_indices: list[int] = []
             src_aspect = 16.0 / 9.0
 
-            for k_i, ts in enumerate((t_start, t_end)):
+            for k_i, ts in enumerate(sample_times):
                 out_jpg = frame_dir / f"s{s_idx:03d}_k{k_i}.jpg"
                 cmd = [
                     ffmpeg_bin,
@@ -1452,7 +1527,7 @@ class VisionJudge:
                     "-frames:v",
                     "1",
                     "-vf",
-                    "scale='min(480,iw)':-2:flags=bilinear",
+                    "scale='min(384,iw)':-2:flags=bilinear",
                     "-q:v",
                     "3",
                     str(out_jpg),
@@ -1467,7 +1542,7 @@ class VisionJudge:
                         pass
                 kf_indices.append(len(all_keyframes))
                 all_keyframes.append(out_jpg)
-            shot_kf_pairs.append((s_idx, kf_indices[0], kf_indices[1], src_aspect))
+            shot_kf_pairs.append((s_idx, kf_indices[0], kf_indices[-1], src_aspect))
 
         boxes: list[BirdFrameBox] = [BirdFrameBox(has_bird_face=False) for _ in all_keyframes]
         client = genai.Client(api_key=api_key)
@@ -1489,30 +1564,30 @@ class VisionJudge:
                 12,
             )
             prompt = (
-                f"Detect every wild {species['common_name']} bird head/face and full bird body across ALL {len(chunk_paths)} frames "
-                f"in this {cols}x{rows} grid image (frames separated by black borders). Do NOT skip any frame that contains a bird!\n"
-                f"Output a JSON list where each item has exact keys:\n"
+                f"Detect the PRIMARY wild {species['common_name']} bird head/face and body across ALL {len(chunk_paths)} frames "
+                f"in this {cols}x{rows} grid image (frames separated by black borders). Do NOT skip any frame!\n"
+                f"Output a compact JSON list (MAX 2 detections per frame: 1 primary 'bird_head' + 1 primary 'bird_body' — never spam duplicate boxes) "
+                f"where each item has exact keys:\n"
                 f'- "box_2d": [ymin, xmin, ymax, xmax] scaled 0..1000 of the FULL grid image\n'
                 f'- "label": either "bird_head" or "bird_body"\n'
-                f'CRITICAL: Inspect EVERY SINGLE ONE of the {len(chunk_paths)} frames independently. Emit "bird_head" whenever a '
-                f'bird head/face (with visible eye and beak/face) is present in a frame, AND "bird_body" for the bird\'s body. '
-                f'Do NOT emit "bird_head" for talons-only, wing-only, tail-only, back-only, or empty frames.'
+                f'CRITICAL: Inspect EVERY SINGLE ONE of the {len(chunk_paths)} frames independently. Emit "bird_head" ONLY when a '
+                f'bird head/face (visible eye & beak/face) is clearly present; do NOT emit "bird_head" for talons/wings/tail/empty frames.'
             )
             image_bytes = sheet_path.read_bytes()
             attempt_n = {"n": 0}
 
             def _call(model_id: str) -> tuple[Any, Any]:
                 attempt_n["n"] += 1
-                response = client.models.generate_content(
-                    model=model_id,
+                response = _generate_json_with_budget(
+                    client,
+                    model_id=model_id,
                     contents=[
                         types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
                         prompt,
                     ],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.0 if attempt_n["n"] == 1 else 0.1,
-                    ),
+                    temperature=0.0 if attempt_n["n"] == 1 else 0.1,
+                    max_output_tokens=VISION_FRAMING_MAX_TOKENS,
+                    thinking_budget=0,
                 )
                 raw_text = (response.text or "").strip()
                 if not raw_text:
@@ -1551,8 +1626,8 @@ class VisionJudge:
                 gap=gap,
             )
 
-        # Use crisp 2x2 batches (4 larger 480x270 frames = 2 shots) so Gemini never skips tiles in dense grids
-        batch_size = 4
+        # Use crisp 3x2 batches (6 384x216 frames) to cut framing API calls by ~55% while preserving box_2d precision
+        batch_size = 6
         for b_num, offset in enumerate(range(0, len(all_keyframes), batch_size), start=1):
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Shot framing analysis cancelled")
@@ -1561,32 +1636,32 @@ class VisionJudge:
             parsed_boxes = await _locate_chunk(
                 chunk,
                 tag=f"box_{b_num:02d}",
-                max_cols=2,
-                tile_size=(480, 270),
+                max_cols=3,
+                tile_size=(384, 216),
             )
             for local_i, b in enumerate(parsed_boxes):
                 boxes[offset + local_i] = b
 
-        # Self-healing 2-tile retry: if a multi-shot batch missed bird_head on a shot, re-verify that single shot
-        # in isolation (2x1 grid) so lazy multi-tile omission never causes false headless aborts.
+        # Self-healing retry ONLY when a shot completely missed bird_head across ALL sampled keyframes (never waste calls if 1/2 already matched)
         if len(shot_kf_pairs) > 1:
             for s_idx, kf0, kf1, _ in shot_kf_pairs:
-                if boxes[kf0].has_bird_face and boxes[kf1].has_bird_face:
+                if boxes[kf0].has_bird_face or boxes[kf1].has_bird_face:
                     continue
                 if boxes[kf0].head_cut_in_source or boxes[kf1].head_cut_in_source:
                     continue
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError("Shot framing retry cancelled")
+                retry_chunk = [all_keyframes[kf0]] if kf0 == kf1 else [all_keyframes[kf0], all_keyframes[kf1]]
                 retry_boxes = await _locate_chunk(
-                    [all_keyframes[kf0], all_keyframes[kf1]],
+                    retry_chunk,
                     tag=f"retry_s{s_idx:03d}",
-                    max_cols=2,
+                    max_cols=len(retry_chunk),
                     tile_size=(480, 270),
                 )
-                if len(retry_boxes) == 2:
-                    if not boxes[kf0].has_bird_face and retry_boxes[0].has_bird_face:
+                if retry_boxes:
+                    if retry_boxes[0].has_bird_face:
                         boxes[kf0] = retry_boxes[0]
-                    if not boxes[kf1].has_bird_face and retry_boxes[1].has_bird_face:
+                    if kf1 != kf0 and len(retry_boxes) > 1 and retry_boxes[1].has_bird_face:
                         boxes[kf1] = retry_boxes[1]
 
         safe_cleanup(frame_dir)
@@ -1598,6 +1673,7 @@ class VisionJudge:
                 boxes[kf1],
                 source_aspect=src_ar,
                 target_aspect=9.0 / 16.0,
+                allow_single_keyframe_anchor=True,
             )
         return plans
 

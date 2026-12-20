@@ -622,6 +622,18 @@ class StudioWorker:
             cost_tracker=cost_tracker,
         )
 
+        # Prevent TTS pacing overshoots from exhausting unique footage reserve before Whisper alignment
+        max_safe_narration_sec = round(min(max_output_sec + 2.0, effective_supply * 0.82), 1)
+        if (
+            hasattr(self.script_tts_engine, "fit_narration_duration")
+            and narration.duration_sec > max_safe_narration_sec + 0.35
+        ):
+            narration = await self.script_tts_engine.fit_narration_duration(
+                narration,
+                max_duration_sec=max_safe_narration_sec,
+                cancel_event=self._cancel_event,
+            )
+
         # 5. Audio-First Step C: Local faster-whisper Word Alignment & Clean .ass Subtitles (+ dynamic hook & CTA)
         self._set_status(
             state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,

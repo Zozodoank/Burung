@@ -1464,12 +1464,17 @@ class VideoRenderer:
                     )
                     cur_plan = framing_plans.get(bad_idx, ShotFramingPlan())
                     if only_crop_issue and (cur_plan.mode != "ambient_fit" or cur_plan.crop_w_ratio < 0.66):
-                        wider_ratio = max(0.56, min(0.70, cur_plan.crop_w_ratio + 0.22))
+                        wider_ratio = max(0.54, min(0.68, cur_plan.crop_w_ratio + 0.20))
+                        half_w = wider_ratio / 2.0
+                        safe_lo = min(0.5, 0.16 + half_w)
+                        safe_hi = max(0.5, 0.84 - half_w)
+                        safe_c0 = max(safe_lo, min(safe_hi, cur_plan.x_center_start))
+                        safe_c1 = max(safe_lo, min(safe_hi, cur_plan.x_center_end))
                         wider_plan = ShotFramingPlan(
                             mode="ambient_fit",
                             crop_w_ratio=round(wider_ratio, 4),
-                            x_center_start=cur_plan.x_center_start,
-                            x_center_end=cur_plan.x_center_end,
+                            x_center_start=round(safe_c0, 4),
+                            x_center_end=round(safe_c1, 4),
                             has_bird_face=True,
                         )
                         rescue_out = shots_dir / f"shot_{bad_idx:03d}_ambient_rescue.mp4"

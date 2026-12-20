@@ -1240,8 +1240,8 @@ def test_source_duration_thresholds_and_adaptive_script_word_budget(tmp_path: Pa
 
     lo_short, hi_short, seg_lo_s, seg_hi_s = compute_script_word_budget(55.0)
     lo_long, hi_long, seg_lo_l, seg_hi_l = compute_script_word_budget(82.0)
-    assert 90 <= lo_short < hi_short <= 120
-    assert 140 <= lo_long < hi_long <= 175
+    assert 72 <= lo_short < hi_short <= 98
+    assert 115 <= lo_long < hi_long <= 145
     assert hi_short < lo_long
     assert seg_hi_s < seg_hi_l
 
@@ -1849,4 +1849,104 @@ def test_ambient_fit_caps_width_to_slice_off_corner_watermarks() -> None:
     assert plan.crop_w_ratio <= 0.68
     # Verify outer-right corner [0.91, 1.00] is strictly outside the rendered window
     right_edge = plan.x_center_start + (plan.crop_w_ratio / 2.0)
-    assert right_edge < 0.88
+    assert right_edge <= 0.845
+
+
+def test_framing_safe_zone_full_bleed_preference_and_single_keyframe_anchor() -> None:
+    """Verify safe-zone clamping slices off left/right 16% corner watermarks, keeps medium birds full_bleed, and supports single-keyframe anchoring."""
+    from app.vision_judge import (
+        VISION_AUDIT_MAX_TOKENS,
+        VISION_CONTACT_MAX_TOKENS,
+        VISION_FRAMING_MAX_TOKENS,
+        BirdFrameBox,
+        compute_shot_framing_plan,
+    )
+
+    # 1. Medium perched bird (body width 0.36 <= 0.46, head inside [0.16, 0.84]) -> stays fast full_bleed & avoids left 16% watermark
+    perched = BirdFrameBox(
+        has_bird_face=True,
+        head_x_min=0.22,
+        head_x_max=0.36,
+        head_y_min=0.18,
+        head_y_max=0.40,
+        body_x_min=0.12,
+        body_x_max=0.46,
+        body_y_min=0.18,
+        body_y_max=0.82,
+    )
+    plan_fb = compute_shot_framing_plan(perched, perched)
+    assert plan_fb.has_bird_face is True
+    assert plan_fb.mode == "full_bleed"
+    left_edge = plan_fb.x_center_start - (plan_fb.crop_w_ratio / 2.0)
+    assert left_edge >= 0.155  # outer left 16% watermark sliced cleanly off
+    assert left_edge <= perched.head_x_min  # bird head fully inside
+
+    # 2. Wide bird on left side (ambient_fit) -> window clamped inside [0.16, 0.84]
+    wide_left = BirdFrameBox(
+        has_bird_face=True,
+        head_x_min=0.26,
+        head_x_max=0.46,
+        head_y_min=0.15,
+        head_y_max=0.45,
+        body_x_min=0.10,
+        body_x_max=0.65,
+        body_y_min=0.15,
+        body_y_max=0.80,
+    )
+    plan_wl = compute_shot_framing_plan(wide_left, wide_left)
+    assert plan_wl.mode == "ambient_fit"
+    assert plan_wl.x_center_start - (plan_wl.crop_w_ratio / 2.0) >= 0.155
+    assert plan_wl.x_center_start + (plan_wl.crop_w_ratio / 2.0) <= 0.845
+
+    # 3. Single-keyframe anchor recovers missed detection on 1 of 2 keyframes, but still rejects head_cut_in_source or both missing
+    missed = BirdFrameBox(has_bird_face=False)
+    sliced = BirdFrameBox(has_bird_face=False, head_cut_in_source=True)
+    assert compute_shot_framing_plan(perched, missed, allow_single_keyframe_anchor=True).has_bird_face is True
+    assert compute_shot_framing_plan(perched, sliced, allow_single_keyframe_anchor=True).has_bird_face is False
+    assert compute_shot_framing_plan(missed, missed, allow_single_keyframe_anchor=True).has_bird_face is False
+
+    # 4. Hard output token caps prevent runaway 15,000+ token loops
+    assert 512 <= VISION_FRAMING_MAX_TOKENS <= 1200
+    assert 1024 <= VISION_AUDIT_MAX_TOKENS <= 2048
+    assert 1024 <= VISION_CONTACT_MAX_TOKENS <= 2048
+
+
+def test_tts_gentle_duration_fit_prevents_footage_reserve_exhaustion(tmp_path: Path) -> None:
+    """Verify fit_narration_duration gently speeds up oversized TTS WAV so unique footage reserve is preserved."""
+    import numpy as np
+    import soundfile as sf
+
+    from app import resolve_binary
+    from app.script_tts_engine import (
+        SCRIPT_MAX_OUTPUT_TOKENS,
+        SCRIPT_THINKING_BUDGET,
+        NarrationResult,
+        ScriptTTSEngine,
+    )
+
+    assert SCRIPT_MAX_OUTPUT_TOKENS <= 2500
+    assert SCRIPT_THINKING_BUDGET <= 1024
+
+    if not resolve_binary("ffmpeg"):
+        pytest.skip("ffmpeg not available")
+
+    db = DatabaseManager(tmp_path / "fit_tts.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    eng = ScriptTTSEngine(db=db, quota_guard=qg)
+
+    sr = 48000
+    orig_dur = 48.0
+    t = np.linspace(0.0, orig_dur, int(sr * orig_dur), endpoint=False, dtype=np.float32)
+    wav_path = tmp_path / "narration_master.wav"
+    sf.write(str(wav_path), 0.12 * np.sin(2 * np.pi * 220 * t), sr, subtype="PCM_16")
+
+    narr = NarrationResult(
+        raw_wav_path=wav_path,
+        master_wav_path=wav_path,
+        tts_engine_used="test-tts",
+        duration_sec=orig_dur,
+    )
+    fitted = asyncio.run(eng.fit_narration_duration(narr, max_duration_sec=42.0))
+    assert fitted.duration_sec <= 42.6
+    assert fitted.duration_sec >= 40.5
