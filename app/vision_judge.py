@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -125,6 +126,36 @@ class FrameAuditVerdict:
     has_human: bool = False
     has_text_or_graphic: bool = False
     has_bird: bool = True
+    has_bird_face: bool = True
+    face_cropped: bool = False
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class BirdFrameBox:
+    """Normalized [0.0..1.0] bird head & body bounding box inside a single source keyframe."""
+
+    has_bird_face: bool
+    head_x_min: float = 0.35
+    head_x_max: float = 0.65
+    head_y_min: float = 0.20
+    head_y_max: float = 0.55
+    body_x_min: float = 0.30
+    body_x_max: float = 0.70
+    body_y_min: float = 0.15
+    body_y_max: float = 0.85
+    head_cut_in_source: bool = False
+
+
+@dataclass(frozen=True)
+class ShotFramingPlan:
+    """Smart 16:9 -> 9:16 framing plan preventing over-zoomed / cut-off bird faces."""
+
+    mode: str = "full_bleed"  # "full_bleed" | "ambient_fit"
+    crop_w_ratio: float = 0.3164  # fraction of source width (9/16 / (16/9) = 0.3164)
+    x_center_start: float = 0.50  # normalized 0.0..1.0 crop horizontal center at shot start
+    x_center_end: float = 0.50  # normalized 0.0..1.0 crop horizontal center at shot end
+    has_bird_face: bool = True
     reason: str = ""
 
 
@@ -232,12 +263,12 @@ def build_audit_sheet_9x16(
     output_path: Path,
     tile_size: tuple[int, int] = (270, 480),
 ) -> Path:
-    """Compose up to 16 pure 9:16 frames (4x4 reading-order grid) with ZERO drawn badges/text to prevent false positives."""
+    """Compose up to 16 pure 9:16 frames (4x4 reading-order grid) with 12px black borders & ZERO drawn badges."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     tw, th = tile_size
-    gap = 6
+    gap = 12
     count = len(frame_paths)
     cols = min(4, max(1, count))
     rows = max(1, min(4, (count + cols - 1) // cols))
@@ -266,6 +297,258 @@ def build_audit_sheet_9x16(
 
     sheet.save(output_path, format="JPEG", quality=90, optimize=True)
     return output_path
+
+
+def build_audit_sheet_16x9(
+    frame_paths: Sequence[Path],
+    output_path: Path,
+    tile_size: tuple[int, int] = (320, 180),
+    max_cols: int = 4,
+    gap: int = 12,
+) -> tuple[Path, int, int, int, int, int]:
+    """Compose full-frame landscape tiles (no blind 9:16 crop) with 12px black borders for scrub & box_2d framing."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    tw, th = tile_size
+    count = len(frame_paths)
+    cols = min(max(1, int(max_cols)), max(1, count))
+    rows = max(1, (count + cols - 1) // cols)
+    sheet_w = tw * cols + gap * (cols + 1)
+    sheet_h = th * rows + gap * (rows + 1)
+    sheet = Image.new("RGB", (sheet_w, sheet_h), color=(0, 0, 0))
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+
+    for idx in range(cols * rows):
+        col = idx % cols
+        row = idx // cols
+        x0 = gap + col * (tw + gap)
+        y0 = gap + row * (th + gap)
+
+        if idx < count and frame_paths[idx].exists():
+            try:
+                with Image.open(frame_paths[idx]) as img:
+                    tile = img.convert("RGB").resize((tw, th), resampling)
+            except Exception:
+                tile = Image.new("RGB", (tw, th), color=(0, 0, 0))
+            sheet.paste(tile, (x0, y0))
+        else:
+            blank = Image.new("RGB", (tw, th), color=(0, 0, 0))
+            sheet.paste(blank, (x0, y0))
+
+    sheet.save(output_path, format="JPEG", quality=90, optimize=True)
+    return output_path, cols, rows, tw, th, gap
+
+
+def parse_box2d_framing_grid(
+    raw_payload: Any,
+    *,
+    tile_count: int,
+    cols: int,
+    rows: int,
+    tile_w: int,
+    tile_h: int,
+    gap: int,
+) -> list[BirdFrameBox]:
+    """Map native Gemini box_2d [ymin, xmin, ymax, xmax] (0..1000 full image) onto per-tile normalized boxes."""
+    if isinstance(raw_payload, list):
+        items = raw_payload
+    elif isinstance(raw_payload, dict):
+        items = (
+            raw_payload.get("detections")
+            or raw_payload.get("objects")
+            or raw_payload.get("boxes")
+            or raw_payload.get("tiles")
+            or []
+        )
+    else:
+        items = []
+
+    sheet_w = tile_w * cols + gap * (cols + 1)
+    sheet_h = tile_h * rows + gap * (rows + 1)
+    stride_x = tile_w + gap
+    stride_y = tile_h + gap
+
+    per_tile_heads: dict[int, list[tuple[float, float, float, float]]] = {i: [] for i in range(tile_count)}
+    per_tile_bodies: dict[int, list[tuple[float, float, float, float]]] = {i: [] for i in range(tile_count)}
+
+    if isinstance(items, list):
+        for det in items:
+            if not isinstance(det, dict):
+                continue
+            box = det.get("box_2d")
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                continue
+            try:
+                y0, x0, y1, x1 = (float(v) for v in box)
+            except (TypeError, ValueError):
+                continue
+            if y1 <= y0 or x1 <= x0:
+                continue
+
+            cx_px = ((x0 + x1) / 2000.0) * sheet_w
+            cy_px = ((y0 + y1) / 2000.0) * sheet_h
+            col = max(0, min(cols - 1, int((cx_px - gap * 0.5) // max(1, stride_x))))
+            row = max(0, min(rows - 1, int((cy_px - gap * 0.5) // max(1, stride_y))))
+            t_idx = row * cols + col
+            if not (0 <= t_idx < tile_count):
+                continue
+
+            tx0 = gap + col * stride_x
+            ty0 = gap + row * stride_y
+            lx0 = max(0.0, min(1.0, ((x0 / 1000.0 * sheet_w) - tx0) / max(1, tile_w)))
+            lx1 = max(0.0, min(1.0, ((x1 / 1000.0 * sheet_w) - tx0) / max(1, tile_w)))
+            ly0 = max(0.0, min(1.0, ((y0 / 1000.0 * sheet_h) - ty0) / max(1, tile_h)))
+            ly1 = max(0.0, min(1.0, ((y1 / 1000.0 * sheet_h) - ty0) / max(1, tile_h)))
+            if lx1 - lx0 < 0.015 or ly1 - ly0 < 0.02:
+                continue
+
+            label = str(det.get("label") or "").strip().lower()
+            if "head" in label or "face" in label:
+                per_tile_heads[t_idx].append((lx0, lx1, ly0, ly1))
+            elif "body" in label or "bird" in label:
+                per_tile_bodies[t_idx].append((lx0, lx1, ly0, ly1))
+
+    results: list[BirdFrameBox] = []
+    for t_idx in range(tile_count):
+        heads = per_tile_heads[t_idx]
+        bodies = per_tile_bodies[t_idx]
+        if not heads:
+            results.append(BirdFrameBox(has_bird_face=False))
+            continue
+
+        # Pick the primary (largest area) clearly visible bird head; merge its associated body span
+        best_head = max(heads, key=lambda b: (b[1] - b[0]) * (b[3] - b[2]))
+        hx0, hx1, hy0, hy1 = best_head
+        hw = hx1 - hx0
+        hh = hy1 - hy0
+        # Detect sliver of a head already sliced at the very edge of the 16:9 source frame
+        edge_sliced = (
+            (hx0 <= 0.012 and hw < 0.07)
+            or (hx1 >= 0.988 and hw < 0.07)
+            or (hy0 <= 0.012 and hh < 0.08)
+        )
+
+        if bodies:
+            # Prefer body box overlapping best_head (handles multi-bird frames cleanly)
+            overlapping = [
+                b for b in bodies if min(b[1], hx1) > max(b[0], hx0) and min(b[3], hy1) > max(b[2], hy0)
+            ]
+            chosen_body = (
+                max(overlapping, key=lambda b: (b[1] - b[0]) * (b[3] - b[2]))
+                if overlapping
+                else max(bodies, key=lambda b: (b[1] - b[0]) * (b[3] - b[2]))
+            )
+            bx0, bx1, by0, by1 = chosen_body
+            bx0 = min(bx0, hx0)
+            bx1 = max(bx1, hx1)
+            by0 = min(by0, hy0)
+            by1 = max(by1, hy1)
+        else:
+            bx0, bx1, by0, by1 = hx0, hx1, hy0, hy1
+
+        results.append(
+            BirdFrameBox(
+                has_bird_face=not edge_sliced,
+                head_x_min=round(hx0, 4),
+                head_x_max=round(hx1, 4),
+                head_y_min=round(hy0, 4),
+                head_y_max=round(hy1, 4),
+                body_x_min=round(bx0, 4),
+                body_x_max=round(bx1, 4),
+                body_y_min=round(by0, 4),
+                body_y_max=round(by1, 4),
+                head_cut_in_source=edge_sliced,
+            )
+        )
+    return results
+
+
+def compute_shot_framing_plan(
+    box_start: BirdFrameBox,
+    box_end: BirdFrameBox,
+    *,
+    source_aspect: float = 16.0 / 9.0,
+    target_aspect: float = 9.0 / 16.0,
+) -> ShotFramingPlan:
+    """Compute optimal full-bleed tracked or wide ambient-fit 9:16 plan so the bird's face is never cropped."""
+    if not box_start.has_bird_face or not box_end.has_bird_face:
+        reason = "head_cut_in_source" if (box_start.head_cut_in_source or box_end.head_cut_in_source) else "bird_face_missing_in_shot"
+        return ShotFramingPlan(has_bird_face=False, reason=reason)
+
+    src_ar = max(0.25, float(source_aspect))
+    tgt_ar = max(0.25, float(target_aspect))
+    if src_ar <= tgt_ar + 0.08:
+        # Source clip is already vertical 9:16
+        return ShotFramingPlan(
+            mode="full_bleed",
+            crop_w_ratio=1.0,
+            x_center_start=0.5,
+            x_center_end=0.5,
+            has_bird_face=True,
+        )
+
+    full_bleed_w = min(1.0, tgt_ar / src_ar)  # 0.3164 for 16:9 -> 9:16
+    head_margin_x = 0.032  # ~10% horizontal breathing margin on each side of 9:16 output
+    body_margin_x = 0.025
+
+    def _needed_width(box: BirdFrameBox) -> float:
+        head_w = max(0.04, box.head_x_max - box.head_x_min) + 2.0 * head_margin_x
+        body_w = max(head_w, (box.body_x_max - box.body_x_min) + 2.0 * body_margin_x)
+        # Keep head 100% uncropped AND include main body up to 78% of source width (avoids tiny letterbox for huge wingspans)
+        return max(head_w, min(body_w, 0.78))
+
+    # Also switch to gentle ambient_fit if a tight vertical close-up fills >= 72% of source height with head near top/bottom
+    head_tight_vert = (
+        (box_start.head_y_max - box_start.head_y_min) >= 0.72
+        or (box_end.head_y_max - box_end.head_y_min) >= 0.72
+    )
+    head_only_w = max(
+        max(0.04, box_start.head_x_max - box_start.head_x_min) + 2.0 * head_margin_x,
+        max(0.04, box_end.head_x_max - box_end.head_x_min) + 2.0 * head_margin_x,
+    )
+    needed_w = max(_needed_width(box_start), _needed_width(box_end))
+
+    if needed_w <= full_bleed_w and not head_tight_vert:
+        mode = "full_bleed"
+        crop_w = full_bleed_w
+    else:
+        mode = "ambient_fit"
+        # Cap normal ambient_fit width at 0.68 (keeps outer 16% YouTube corner watermarks sliced off while giving >2x wider framing than 9:16)
+        max_ambient_w = 0.78 if head_only_w > 0.68 else 0.68
+        crop_w = max(0.42, min(max_ambient_w, max(needed_w, 0.48 if head_tight_vert else needed_w)))
+
+    half_w = crop_w / 2.0
+
+    def _ideal_center(box: BirdFrameBox) -> float:
+        head_c = (box.head_x_min + box.head_x_max) / 2.0
+        body_c = (box.body_x_min + box.body_x_max) / 2.0
+        # Prioritize head/face center (72%) blended with body center (28%)
+        c = 0.72 * head_c + 0.28 * body_c
+        # Guarantee entire bird head (+ margin) stays strictly inside [c - half_w, c + half_w]
+        min_for_head_right = (box.head_x_max + head_margin_x) - half_w
+        max_for_head_left = (box.head_x_min - head_margin_x) + half_w
+        if min_for_head_right <= max_for_head_left:
+            c = max(min_for_head_right, min(max_for_head_left, c))
+        else:
+            c = head_c
+        return max(half_w, min(1.0 - half_w, c))
+
+    c_start = _ideal_center(box_start)
+    c_end = _ideal_center(box_end)
+    # Lock steady when subject barely moved (eliminates distracting micro-pan jitter)
+    if abs(c_end - c_start) <= 0.045:
+        avg_c = max(half_w, min(1.0 - half_w, (c_start + c_end) / 2.0))
+        c_start = avg_c
+        c_end = avg_c
+
+    return ShotFramingPlan(
+        mode=mode,
+        crop_w_ratio=round(crop_w, 4),
+        x_center_start=round(c_start, 4),
+        x_center_end=round(c_end, 4),
+        has_bird_face=True,
+    )
 
 
 def carve_clean_spans_from_verdicts(
@@ -612,7 +895,7 @@ class VisionJudge:
             f"1. HUMANS: ANY human face, partial face, presenter, wildlife photographer, host, hat, hand, finger, arm, shoulder, body, clothing, camera strap, or person in the background.\n"
             f"2. TEXT / GRAPHICS / OVERLAYS: ANY hardcoded text, letters, numbers, captions, subtitles, title cards, lower-third bars, channel logos, watermarks, subscribe icons, timestamps, maps, diagrams, OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the 9:16 frame (ignore ONLY our own cyan top-left [MM:SS] stamp).\n"
             f"3. CAPTIVITY / ARTIFICIAL: Metal cages, wire mesh, aviary netting, fences, metal poles/stakes, concrete enclosures, feeding bowls/dishes, zoos, buildings, patios, or domestic backyard/farm yards.\n"
-            f"4. NON-BIRD / DEFECTIVE: Black screens, fade-to-black, solid cards, coins/objects, empty leaves/forest with NO bird visible, wrong species, bird severely cut off, split-screens, borders, or heavy motion blur.\n\n"
+            f"4. NON-BIRD / MISSING FACE / DEFECTIVE: Black screens, fade-to-black, solid cards, coins/objects, empty leaves/forest with NO bird visible, wrong species, shots showing ONLY claws/talons/feet/wings/tail/back without a clearly visible bird head/face (eye & beak), bird head/face cut off by frame edges, split-screens, borders, or heavy motion blur.\n\n"
             f"STRICT TIMELINE RULES:\n"
             f"- If a persistent watermark, text overlay, or audio waveform bar appears across >= 25% of panels, set clean_percentage to 0 and usable_clips to [].\n"
             f"- NEVER bridge across a dirty panel! Only output [start_sec, end_sec] spans tightly between CONSECUTIVE clean panels that BOTH clearly show the target wild bird with ZERO humans and ZERO text/graphics.\n\n"
@@ -836,6 +1119,8 @@ class VisionJudge:
         self,
         species: dict[str, Any],
         tile_count: int,
+        *,
+        frame_aspect: str = "9:16",
     ) -> str:
         cols = min(4, max(1, tile_count))
         rows = max(1, min(4, (tile_count + cols - 1) // cols))
@@ -847,15 +1132,21 @@ class VisionJudge:
                 nums = ",".join(str(n) for n in range(start_n, end_n + 1))
                 row_map_parts.append(f"Row {r + 1} = {nums}")
         row_map = "; ".join(row_map_parts)
+        if frame_aspect == "16:9":
+            orient = "landscape 16:9"
+        elif frame_aspect == "safe_center":
+            orient = "center-cropped wildlife"
+        else:
+            orient = "vertical 9:16"
 
         return (
-            f"You are a ZERO-TOLERANCE quality gate auditing a {cols}-column x {rows}-row grid of {tile_count} vertical 9:16 video frames "
-            f"separated by thin black grid lines (tiles 1 to {tile_count} strictly in reading order: {row_map}) "
+            f"You are a ZERO-TOLERANCE quality & framing gate auditing a {cols}-column x {rows}-row grid of {tile_count} {orient} video frames "
+            f"separated by wide black borders (tiles 1 to {tile_count} strictly in reading order: {row_map}) "
             f"for a wild bird documentary about {species['common_name']} ({species['scientific_name']}).\n\n"
             f"IMPORTANT: There are NO badges, numbers, timestamps, or labels added by us onto any tile — "
             f"ANY text, letters, numbers, captions, logos, watermarks, badges, or graphics visible anywhere inside a tile "
             f"belong to the source video and MUST set has_text_or_graphic = true and clean = false.\n"
-            f"Inspect EVERY single tile 1..{tile_count} independently and VERY carefully:\n"
+            f"Inspect EVERY single tile 1..{tile_count} AND all 4 black borders of each tile independently and VERY carefully:\n"
             f"- has_human = true if there is ANY human face, partial face, eye/mouth/ear, person, presenter, "
             f"wildlife photographer, hat, hand, arm, shoulder, shirt/clothing, camera strap, or human silhouette ANYWHERE in the tile.\n"
             f"- has_text_or_graphic = true if there is ANY text, letters, words, numbers, hardcoded subtitles, captions, "
@@ -863,34 +1154,59 @@ class VisionJudge:
             f"split-screen borders, OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the tile.\n"
             f"- has_bird = true ONLY if a real wild bird (not a coin, object, empty foliage, or black screen) is clearly visible "
             f"in natural wild habitat (NOT in a metal cage, wire mesh, aviary, feeding bowl, or domestic farm yard).\n"
-            f"- clean = true ONLY if has_human is false AND has_text_or_graphic is false AND has_bird is true AND the frame is sharp/usable.\n"
+            f"- has_bird_face = true ONLY if the MAIN wild bird's HEAD/FACE (clearly recognizable head with visible eye and beak/face) "
+            f"is clearly visible inside the tile. Set has_bird_face = false if ONLY claws/talons/feet, ONLY wings/tail/back feathers, "
+            f"or empty branches/forest/blur are shown.\n"
+            f"- face_cropped = true if ANY part of the MAIN / PRIMARY bird's head, face, back of head, crown, eye, cheek, or beak TOUCHES or IS CUT OFF "
+            f"by ANY of the 4 black borders (left, right, top, or bottom) of the tile, OR if the shot is zoomed in so tightly that "
+            f"the primary bird's face/head is clipped at the edges. Even if one eye and beak remain visible, if the back of the main bird's head or beak tip "
+            f"is sliced or touching an edge, face_cropped MUST be true! (In multi-bird flock shots, judge the main foreground bird — do not flag a secondary background bird partially entering the edge.)\n"
+            f"- clean = true ONLY if has_human is false AND has_text_or_graphic is false AND has_bird is true "
+            f"AND has_bird_face is true AND face_cropped is false AND the frame is sharp/usable.\n"
             f"- When in ANY doubt at all, set clean = false.\n\n"
-            f"Return STRICT JSON object with key 'tiles' containing an object for EVERY tile from 1 to {tile_count}:\n"
-            f'{{"tiles": [{{"tile": 1, "clean": true, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "reason": ""}}]}}'
+            f"Return STRICT JSON object with key 'tiles' as a JSON ARRAY containing {tile_count} objects (tile 1 through {tile_count}):\n"
+            f'{{"tiles": [{{"tile": 1, "clean": true, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "has_bird_face": true, "face_cropped": false, "reason": ""}}]}}'
         )
 
     @staticmethod
     def parse_tile_audit_payload(
         raw_payload: Any,
         tile_count: int,
+        *,
+        require_bird_face: bool = True,
     ) -> list[FrameAuditVerdict]:
-        """Fail-closed parser: every tile must explicitly pass all zero-tolerance checks."""
+        """Fail-closed parser accepting list OR dict-keyed tiles while enforcing zero-leak & uncropped bird-face checks."""
         by_tile: dict[int, dict[str, Any]] = {}
+
+        def _parse_tile_num(val: Any) -> Optional[int]:
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+            m = re.search(r"\d+", str(val or ""))
+            return int(m.group(0)) if m else None
+
         if isinstance(raw_payload, dict):
-            raw_tiles = raw_payload.get("tiles", [])
+            raw_tiles: Any = raw_payload.get("tiles")
+            if raw_tiles is None:
+                # Some models return top-level {"1": {...}, "2": {...}}
+                raw_tiles = raw_payload
         elif isinstance(raw_payload, list):
             raw_tiles = raw_payload
         else:
             raw_tiles = []
+
         if isinstance(raw_tiles, list):
             for item in raw_tiles:
                 if not isinstance(item, dict):
                     continue
-                try:
-                    t_idx = int(str(item.get("tile", "")).lstrip("#").strip())
-                except (TypeError, ValueError):
+                t_idx = _parse_tile_num(item.get("tile", item.get("tile_id", item.get("index"))))
+                if t_idx is not None and 1 <= t_idx <= tile_count:
+                    by_tile[t_idx] = item
+        elif isinstance(raw_tiles, dict):
+            for k, item in raw_tiles.items():
+                if not isinstance(item, dict):
                     continue
-                if 1 <= t_idx <= tile_count:
+                t_idx = _parse_tile_num(item.get("tile", k))
+                if t_idx is not None and 1 <= t_idx <= tile_count:
                     by_tile[t_idx] = item
 
         verdicts: list[FrameAuditVerdict] = []
@@ -902,6 +1218,8 @@ class VisionJudge:
                         index=t_num - 1,
                         clean=False,
                         has_bird=False,
+                        has_bird_face=False,
+                        face_cropped=False,
                         reason="unverified_missing_tile",
                     )
                 )
@@ -910,8 +1228,17 @@ class VisionJudge:
             has_human = bool(item.get("has_human", False))
             has_text = bool(item.get("has_text_or_graphic", False))
             has_bird = bool(item.get("has_bird", False))
+            has_bird_face = bool(item.get("has_bird_face", False)) if require_bird_face else True
+            face_cropped = bool(item.get("face_cropped", False))
             declared_clean = bool(item.get("clean", False))
-            is_clean = declared_clean and (not has_human) and (not has_text) and has_bird
+            is_clean = (
+                declared_clean
+                and (not has_human)
+                and (not has_text)
+                and has_bird
+                and has_bird_face
+                and (not face_cropped)
+            )
 
             reason = str(item.get("reason") or "").strip()
             if not is_clean and not reason:
@@ -922,6 +1249,10 @@ class VisionJudge:
                     tags.append("text_or_graphic")
                 if not has_bird:
                     tags.append("no_wild_bird")
+                if not has_bird_face:
+                    tags.append("no_bird_face")
+                if face_cropped:
+                    tags.append("face_cropped")
                 reason = ",".join(tags) or "rejected_quality"
 
             verdicts.append(
@@ -931,6 +1262,8 @@ class VisionJudge:
                     has_human=has_human,
                     has_text_or_graphic=has_text,
                     has_bird=has_bird,
+                    has_bird_face=has_bird_face,
+                    face_cropped=face_cropped,
                     reason=reason,
                 )
             )
@@ -944,6 +1277,7 @@ class VisionJudge:
         work_dir: Path,
         audit_label: str = "audit",
         batch_size: int = 16,
+        frame_aspect: str = "9:16",
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
@@ -963,6 +1297,8 @@ class VisionJudge:
                     index=idx,
                     clean=False,
                     has_bird=False,
+                    has_bird_face=False,
+                    face_cropped=False,
                     reason="blank_or_black_frame",
                 )
             else:
@@ -986,12 +1322,24 @@ class VisionJudge:
             chunk_indices = pending_indices[offset : offset + step]
             chunk_paths = [frame_paths[i] for i in chunk_indices]
             sheet_path = work_dir / f"{audit_label}_sheet_{b_num:02d}.jpg"
-            await asyncio.to_thread(build_audit_sheet_9x16, chunk_paths, sheet_path)
+            if frame_aspect == "16:9":
+                await asyncio.to_thread(build_audit_sheet_16x9, chunk_paths, sheet_path)
+            elif frame_aspect == "safe_center":
+                await asyncio.to_thread(build_audit_sheet_16x9, chunk_paths, sheet_path, (264, 224))
+            else:
+                await asyncio.to_thread(build_audit_sheet_9x16, chunk_paths, sheet_path)
 
-            prompt = self._build_tile_audit_prompt(species, len(chunk_paths))
+            prompt = self._build_tile_audit_prompt(
+                species,
+                len(chunk_paths),
+                frame_aspect=frame_aspect,
+            )
             image_bytes = sheet_path.read_bytes()
+            attempt_counter = {"n": 0}
 
             def _call(model_id: str) -> tuple[dict[str, Any], Any]:
+                attempt_counter["n"] += 1
+                temp = 0.0 if attempt_counter["n"] == 1 else 0.15
                 response = client.models.generate_content(
                     model=model_id,
                     contents=[
@@ -1000,7 +1348,7 @@ class VisionJudge:
                     ],
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        temperature=0.0,
+                        temperature=temp,
                     ),
                 )
                 raw_text = (response.text or "").strip()
@@ -1039,15 +1387,219 @@ class VisionJudge:
                     has_human=v.has_human,
                     has_text_or_graphic=v.has_text_or_graphic,
                     has_bird=v.has_bird,
+                    has_bird_face=v.has_bird_face,
+                    face_cropped=v.face_cropped,
                     reason=v.reason,
                 )
 
         return [
             r
             if r is not None
-            else FrameAuditVerdict(index=i, clean=False, has_bird=False, reason="unverified")
+            else FrameAuditVerdict(index=i, clean=False, has_bird=False, has_bird_face=False, reason="unverified")
             for i, r in enumerate(results)
         ]
+
+    async def analyze_shots_framing(
+        self,
+        *,
+        species: dict[str, Any],
+        shots: Sequence[Any],
+        job_dir: Path,
+        label: str = "framing",
+        cancel_event: Optional[asyncio.Event] = None,
+        on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        cost_tracker: Optional[JobCostTracker] = None,
+    ) -> dict[int, ShotFramingPlan]:
+        """Locate bird head/body via native Gemini box_2d on 16:9 keyframes (20% & 80%) to prevent cut faces."""
+        if not shots:
+            return {}
+
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not api_key or api_key == "your_gemini_api_key_here":
+            return {i: ShotFramingPlan() for i in range(len(shots))}
+
+        safe_label = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in label) or "framing"
+        frame_dir = job_dir / f"framing_{safe_label}"
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        ffmpeg_bin = resolve_binary_or_name("ffmpeg")
+
+        all_keyframes: list[Path] = []
+        shot_kf_pairs: list[tuple[int, int, int, float]] = []  # (shot_idx, kf_start_idx, kf_end_idx, source_aspect)
+
+        for s_idx, shot in enumerate(shots):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Shot framing analysis cancelled")
+
+            dur = max(0.8, float(shot.duration))
+            t_start = float(shot.trim_start) + min(0.8, dur * 0.20)
+            t_end = float(shot.trim_start) + max(dur * 0.80, dur - 0.8)
+            kf_indices: list[int] = []
+            src_aspect = 16.0 / 9.0
+
+            for k_i, ts in enumerate((t_start, t_end)):
+                out_jpg = frame_dir / f"s{s_idx:03d}_k{k_i}.jpg"
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{ts:.3f}",
+                    "-i",
+                    str(shot.clip.file_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(480,iw)':-2:flags=bilinear",
+                    "-q:v",
+                    "3",
+                    str(out_jpg),
+                ]
+                await run_tracked_subprocess(cmd, timeout=20.0, cancel_event=cancel_event)
+                if k_i == 0 and out_jpg.exists():
+                    try:
+                        with Image.open(out_jpg) as im:
+                            if im.height > 0:
+                                src_aspect = im.width / float(im.height)
+                    except Exception:
+                        pass
+                kf_indices.append(len(all_keyframes))
+                all_keyframes.append(out_jpg)
+            shot_kf_pairs.append((s_idx, kf_indices[0], kf_indices[1], src_aspect))
+
+        boxes: list[BirdFrameBox] = [BirdFrameBox(has_bird_face=False) for _ in all_keyframes]
+        client = genai.Client(api_key=api_key)
+
+        async def _locate_chunk(
+            chunk_paths: Sequence[Path],
+            *,
+            tag: str,
+            max_cols: int,
+            tile_size: tuple[int, int],
+        ) -> list[BirdFrameBox]:
+            sheet_path = frame_dir / f"{safe_label}_{tag}.jpg"
+            _, cols, rows, tw, th, gap = await asyncio.to_thread(
+                build_audit_sheet_16x9,
+                chunk_paths,
+                sheet_path,
+                tile_size,
+                max_cols,
+                12,
+            )
+            prompt = (
+                f"Detect every wild {species['common_name']} bird head/face and full bird body across ALL {len(chunk_paths)} frames "
+                f"in this {cols}x{rows} grid image (frames separated by black borders). Do NOT skip any frame that contains a bird!\n"
+                f"Output a JSON list where each item has exact keys:\n"
+                f'- "box_2d": [ymin, xmin, ymax, xmax] scaled 0..1000 of the FULL grid image\n'
+                f'- "label": either "bird_head" or "bird_body"\n'
+                f'CRITICAL: Inspect EVERY SINGLE ONE of the {len(chunk_paths)} frames independently. Emit "bird_head" whenever a '
+                f'bird head/face (with visible eye and beak/face) is present in a frame, AND "bird_body" for the bird\'s body. '
+                f'Do NOT emit "bird_head" for talons-only, wing-only, tail-only, back-only, or empty frames.'
+            )
+            image_bytes = sheet_path.read_bytes()
+            attempt_n = {"n": 0}
+
+            def _call(model_id: str) -> tuple[Any, Any]:
+                attempt_n["n"] += 1
+                response = client.models.generate_content(
+                    model=model_id,
+                    contents=[
+                        types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                        prompt,
+                    ],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.0 if attempt_n["n"] == 1 else 0.1,
+                    ),
+                )
+                raw_text = (response.text or "").strip()
+                if not raw_text:
+                    raise ValueError("Empty JSON response from Vision framing locator")
+                return json.loads(raw_text), response
+
+            (raw_payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
+                "vision",
+                _call,
+                cancel_event=cancel_event,
+                on_cooldown_wait=on_cooldown_wait,
+            )
+
+            if cost_tracker is not None:
+                f_cost = cost_tracker.record_response(
+                    stage="vision",
+                    model_id=model_used,
+                    response=raw_response,
+                    note=f"{safe_label}_{tag}({len(chunk_paths)}f)",
+                )
+                self.db.add_log(
+                    "INFO",
+                    "COST",
+                    f"Vision Framing [{safe_label} {tag}, {model_used}]: ${f_cost.total_cost_usd:.5f} "
+                    f"(~Rp {int(round(f_cost.total_cost_idr)):,}) [{f_cost.input_tokens:,} in / "
+                    f"{f_cost.text_output_tokens + f_cost.thoughts_tokens:,} out].",
+                )
+
+            return parse_box2d_framing_grid(
+                raw_payload,
+                tile_count=len(chunk_paths),
+                cols=cols,
+                rows=rows,
+                tile_w=tw,
+                tile_h=th,
+                gap=gap,
+            )
+
+        # Use crisp 2x2 batches (4 larger 480x270 frames = 2 shots) so Gemini never skips tiles in dense grids
+        batch_size = 4
+        for b_num, offset in enumerate(range(0, len(all_keyframes), batch_size), start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Shot framing analysis cancelled")
+
+            chunk = all_keyframes[offset : offset + batch_size]
+            parsed_boxes = await _locate_chunk(
+                chunk,
+                tag=f"box_{b_num:02d}",
+                max_cols=2,
+                tile_size=(480, 270),
+            )
+            for local_i, b in enumerate(parsed_boxes):
+                boxes[offset + local_i] = b
+
+        # Self-healing 2-tile retry: if a multi-shot batch missed bird_head on a shot, re-verify that single shot
+        # in isolation (2x1 grid) so lazy multi-tile omission never causes false headless aborts.
+        if len(shot_kf_pairs) > 1:
+            for s_idx, kf0, kf1, _ in shot_kf_pairs:
+                if boxes[kf0].has_bird_face and boxes[kf1].has_bird_face:
+                    continue
+                if boxes[kf0].head_cut_in_source or boxes[kf1].head_cut_in_source:
+                    continue
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("Shot framing retry cancelled")
+                retry_boxes = await _locate_chunk(
+                    [all_keyframes[kf0], all_keyframes[kf1]],
+                    tag=f"retry_s{s_idx:03d}",
+                    max_cols=2,
+                    tile_size=(480, 270),
+                )
+                if len(retry_boxes) == 2:
+                    if not boxes[kf0].has_bird_face and retry_boxes[0].has_bird_face:
+                        boxes[kf0] = retry_boxes[0]
+                    if not boxes[kf1].has_bird_face and retry_boxes[1].has_bird_face:
+                        boxes[kf1] = retry_boxes[1]
+
+        safe_cleanup(frame_dir)
+
+        plans: dict[int, ShotFramingPlan] = {}
+        for s_idx, kf0, kf1, src_ar in shot_kf_pairs:
+            plans[s_idx] = compute_shot_framing_plan(
+                boxes[kf0],
+                boxes[kf1],
+                source_aspect=src_ar,
+                target_aspect=9.0 / 16.0,
+            )
+        return plans
 
     async def scrub_downloaded_clips(
         self,
@@ -1099,7 +1651,7 @@ class VisionJudge:
                 "-i",
                 str(clip.file_path),
                 "-vf",
-                f"fps=1/{step:.2f},crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2,scale=270:480:flags=bilinear",
+                f"fps=1/{step:.2f},crop='min(iw,ih*1.1733)':ih:(iw-ow)/2:0,scale=264:224:flags=bilinear",
                 "-q:v",
                 "3",
                 str(c_dir / "f_%04d.jpg"),
@@ -1127,8 +1679,8 @@ class VisionJudge:
         self.db.add_log(
             "INFO",
             "VISION",
-            f"Zero-tolerance dense scrub: auditing {len(all_frame_paths)} 9:16 frames (every {step:.1f}s) "
-            f"across {len(clip_frame_meta)} downloaded HD clip(s)...",
+            f"Zero-tolerance dense scrub: auditing {len(all_frame_paths)} center-safe samples (inner 66%, every {step:.1f}s) "
+            f"across {len(clip_frame_meta)} downloaded HD clip(s) for 0 humans, 0 text, & clear uncropped bird faces...",
         )
 
         verdicts = await self.audit_frames_zero_tolerance(
@@ -1137,6 +1689,7 @@ class VisionJudge:
             work_dir=scrub_dir,
             audit_label="hd_scrub",
             batch_size=16,
+            frame_aspect="safe_center",
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,
             cost_tracker=cost_tracker,
@@ -1144,6 +1697,8 @@ class VisionJudge:
 
         dirty_humans = sum(1 for v in verdicts if v.has_human)
         dirty_text = sum(1 for v in verdicts if v.has_text_or_graphic)
+        dirty_no_face = sum(1 for v in verdicts if not v.has_bird_face)
+        dirty_cropped = sum(1 for v in verdicts if v.face_cropped)
         dirty_total = sum(1 for v in verdicts if not v.clean)
 
         # Compute phashes for all clean frames before cleanup so replayed B-roll across clips is stripped early
@@ -1201,8 +1756,9 @@ class VisionJudge:
         self.db.add_log(
             "INFO" if clean_total_sec >= self.min_verified_clean_sec else "WARNING",
             "VISION",
-            f"Dense scrub complete: rejected {dirty_total}/{len(verdicts)} dirty frame(s) "
-            f"(human={dirty_humans}, text/graphic={dirty_text}, cross-clip replay={cross_clip_dups}) -> "
+            f"Dense scrub complete: rejected {dirty_total}/{len(verdicts)} frame(s) "
+            f"(human={dirty_humans}, text/graphic={dirty_text}, no_face={dirty_no_face}, face_cropped={dirty_cropped}, "
+            f"cross-clip replay={cross_clip_dups}) -> "
             f"kept {len(cleaned_segments)} verified-clean unique sub-clip(s) totaling {clean_total_sec:.1f}s "
             f"(min required: {self.min_verified_clean_sec:.0f}s).",
         )
@@ -1286,8 +1842,8 @@ class VisionJudge:
         self.db.add_log(
             "INFO",
             "VISION",
-            f"Final shot gate [{safe_label}]: auditing {len(all_frames)} frames (3 per shot x {len(shot_paths)} shots) "
-            f"for zero humans, zero source text/graphics & perceptual uniqueness...",
+            f"Final shot gate [{safe_label}]: auditing {len(all_frames)} 9:16 frames (3 per shot x {len(shot_paths)} shots) "
+            f"for 0 humans, 0 source text, uncropped bird faces & perceptual uniqueness...",
         )
 
         verdicts = await self.audit_frames_zero_tolerance(
@@ -1296,6 +1852,7 @@ class VisionJudge:
             work_dir=audit_dir,
             audit_label=safe_label,
             batch_size=16,
+            frame_aspect="9:16",
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,
             cost_tracker=cost_tracker,
@@ -1306,8 +1863,22 @@ class VisionJudge:
         for s_idx, idxs in shot_frame_ranges:
             bad = [verdicts[i] for i in idxs if not verdicts[i].clean]
             if bad:
+                tags: list[str] = []
+                if any(b.has_human for b in bad):
+                    tags.append("human")
+                if any(b.has_text_or_graphic for b in bad):
+                    tags.append("text_or_graphic")
+                if any(not b.has_bird for b in bad):
+                    tags.append("no_wild_bird")
+                if any(not b.has_bird_face for b in bad):
+                    tags.append("no_bird_face")
+                if any(b.face_cropped for b in bad):
+                    tags.append("face_cropped")
                 reasons = list(dict.fromkeys(b.reason for b in bad if b.reason))
-                shot_status[s_idx] = (False, "; ".join(reasons) or "dirty_frame")
+                prefix = ",".join(tags)
+                detail = "; ".join(reasons)
+                combined = f"{prefix}: {detail}" if (prefix and detail and prefix not in detail) else (detail or prefix or "dirty_frame")
+                shot_status[s_idx] = (False, combined)
             else:
                 shot_status[s_idx] = (True, "")
         return shot_status

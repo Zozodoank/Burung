@@ -80,6 +80,45 @@ FORBIDDEN_TITLE_KEYWORDS: tuple[str, ...] = (
 )
 
 
+NETWORK_ERROR_PATTERNS: tuple[str, ...] = (
+    "temporary failure in name resolution",
+    "failed to resolve",
+    "name or service not known",
+    "getaddrinfo failed",
+    "network is unreachable",
+    "no route to host",
+    "failed to establish a new connection",
+    "connection refused",
+    "connection reset by peer",
+    "unable to download api page",
+)
+
+YOUTUBE_BOT_PATTERNS: tuple[str, ...] = (
+    "sign in to confirm you're not a bot",
+    "sign in to confirm you\u2019re not a bot",
+    "confirm you're not a bot",
+    "confirm you are not a bot",
+)
+
+
+class NetworkUnavailableError(RuntimeError):
+    """Raised when internet/DNS is temporarily unavailable so worker pauses instead of skipping species."""
+
+
+class YouTubeBotBlockedError(RuntimeError):
+    """Raised when YouTube triggers an anti-bot sign-in gate so worker pauses instead of wiping the queue."""
+
+
+def is_network_error_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(pat in low for pat in NETWORK_ERROR_PATTERNS)
+
+
+def is_youtube_bot_error_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(pat in low for pat in YOUTUBE_BOT_PATTERNS)
+
+
 @dataclass
 class ScoutCandidateMeta:
     video_id: str
@@ -441,10 +480,20 @@ class YouTubeScout:
                 continue
 
         if rc != 0 and not entries and stderr.strip():
+            err_txt = stderr.strip()
+            if is_youtube_bot_error_text(err_txt):
+                raise YouTubeBotBlockedError(
+                    "YouTube anti-bot gate triggered ('Sign in to confirm you're not a bot'). "
+                    "Export fresh cookies.txt from a logged-in YouTube browser session and restart batch."
+                )
+            if is_network_error_text(err_txt):
+                raise NetworkUnavailableError(
+                    f"Internet/DNS error reaching YouTube during search: {err_txt[:180]}"
+                )
             self.db.add_log(
                 "WARNING",
                 "SCOUT",
-                f"yt-dlp search warning for '{query}': {stderr.strip()[:200]}",
+                f"yt-dlp search warning for '{query}': {err_txt[:200]}",
             )
         self._last_search_ts = time.monotonic()
         return entries
@@ -476,7 +525,17 @@ class YouTubeScout:
             return None
 
         if rc != 0 or not stdout.strip():
-            err_snippet = stderr.strip().splitlines()[-1][:200] if stderr.strip() else f"exit code {rc}"
+            err_full = stderr.strip()
+            if is_youtube_bot_error_text(err_full):
+                raise YouTubeBotBlockedError(
+                    f"YouTube anti-bot gate triggered while probing {video_id} ('Sign in to confirm you're not a bot'). "
+                    f"Export fresh cookies.txt and restart batch."
+                )
+            if is_network_error_text(err_full):
+                raise NetworkUnavailableError(
+                    f"Internet/DNS error while probing {video_id}: {err_full[:180]}"
+                )
+            err_snippet = err_full.splitlines()[-1][:200] if err_full else f"exit code {rc}"
             self.db.add_log(
                 "WARNING",
                 "SCOUT",
@@ -1228,17 +1287,21 @@ class YouTubeScout:
                         )
                         return None
 
-                    stderr_lower = stderr.lower()
-                    if "sign in to confirm" in stderr_lower or "not a bot" in stderr_lower:
+                    if is_youtube_bot_error_text(stderr):
                         bot_gate_hit = True
                         self.db.add_log(
                             "ERROR",
                             "SCOUT",
                             "YouTube anti-bot gate triggered ('Sign in to confirm you're not a bot'). "
-                            "Set YTDLP_COOKIES_FILE (exported cookies.txt) or YTDLP_COOKIES_BROWSER=firefox in .env, "
-                            "then restart or re-start batch.",
+                            "Export fresh cookies.txt from a logged-in YouTube browser session, then restart batch.",
                         )
-                        return None
+                        raise YouTubeBotBlockedError(
+                            "YouTube anti-bot gate triggered during HD download ('Sign in to confirm you're not a bot')."
+                        )
+                    if is_network_error_text(stderr):
+                        raise NetworkUnavailableError(
+                            f"Internet/DNS error during HD download for {clip.video_id}: {stderr.strip()[:160]}"
+                        )
 
                     matches = sorted(dl_dir.glob(f"clip_{idx:02d}_{clip.video_id}.*"))
                     if rc != 0 or not matches:

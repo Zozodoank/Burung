@@ -34,7 +34,11 @@ from app.db import DatabaseManager
 from app.fonts import load_pil_font
 from app.script_tts_engine import DocumentaryScript
 from app.subtitle_engine import AlignedSegment
-from app.vision_judge import find_duplicate_shot_indices, is_shot_visually_duplicate
+from app.vision_judge import (
+    ShotFramingPlan,
+    find_duplicate_shot_indices,
+    is_shot_visually_duplicate,
+)
 from app.youtube_scout import DownloadedClipSegment
 
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
@@ -935,6 +939,19 @@ def _escape_ffmpeg_filter_filename(name: str) -> str:
     return name.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
 
 
+def _build_crop_x_expr(x_start_norm: float, x_end_norm: float, duration: float) -> str:
+    """Build clamped FFmpeg crop x expression supporting steady off-center or smooth linear pan tracking."""
+    c0 = max(0.0, min(1.0, float(x_start_norm)))
+    c1 = max(0.0, min(1.0, float(x_end_norm)))
+    if abs(c1 - c0) <= 0.02:
+        return f"max(0,min(iw-ow,iw*{c0:.4f}-ow/2))"
+    safe_dur = max(0.5, float(duration))
+    return (
+        f"max(0,min(iw-ow,(iw*{c0:.4f}-ow/2)+"
+        f"((iw*{c1:.4f}-ow/2)-(iw*{c0:.4f}-ow/2))*min(1,t/{safe_dur:.3f})))"
+    )
+
+
 def build_shot_ffmpeg_cmd(
     *,
     encoder: EncoderProfile,
@@ -947,17 +964,10 @@ def build_shot_ffmpeg_cmd(
     fps: int,
     output_path: Path,
     ffmpeg_bin: Optional[str] = None,
+    framing: Optional[ShotFramingPlan] = None,
 ) -> list[str]:
-    """Build Pass 1 shot standardization FFmpeg command compatible with FFmpeg 4.4-8.x & VAAPI/NVENC/x264."""
+    """Build Pass 1 shot command supporting bird-face pan tracking & ambient-fit close-up framing (VAAPI/NVENC/x264)."""
     bin_path = ffmpeg_bin or resolve_binary_or_name("ffmpeg")
-    vf_base = (
-        f"crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2,"
-        f"scale={width}:{height}:flags=bicubic,"
-        f"fps={fps},setsar=1,"
-        f"eq=contrast=1.04:saturation=1.07:gamma=1.01"
-    )
-    vf_chain = f"{vf_base}{encoder.vf_suffix}" if encoder.vf_suffix else f"{vf_base},format=yuv420p"
-
     input_args: list[str] = []
     if loop_input:
         input_args.extend(["-stream_loop", "-1"])
@@ -975,10 +985,45 @@ def build_shot_ffmpeg_cmd(
         "-t",
         f"{duration:.3f}",
         "-an",  # 100% strip original YouTube audio
-        "-vf",
-        vf_chain,
-        *encoder.effective_intermediate_args(),
     ]
+
+    if framing is not None and framing.mode == "ambient_fit":
+        w_ratio = max(0.38, min(0.95, float(framing.crop_w_ratio)))
+        fg_x_expr = _build_crop_x_expr(framing.x_center_start, framing.x_center_end, duration)
+        bg_cx = max(0.0, min(1.0, (float(framing.x_center_start) + float(framing.x_center_end)) / 2.0))
+        y_lift = max(20, int(round(height * 0.022)))
+        vf_tail = encoder.vf_suffix if encoder.vf_suffix else ",format=yuv420p"
+        filter_complex = (
+            f"[0:v]fps={fps},split=2[bgsrc][fgsrc];"
+            f"[bgsrc]crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='max(0,min(iw-ow,iw*{bg_cx:.4f}-ow/2))':y='(ih-oh)/2',"
+            f"scale=90:160:flags=bilinear,boxblur=4:2,eq=brightness=-0.12:saturation=0.92,"
+            f"scale={width}:{height}:flags=bilinear,setsar=1[bg];"
+            f"[fgsrc]crop=w='min(iw,max(trunc(min(iw,ih*9/16)/2)*2,trunc(iw*{w_ratio:.4f}/2)*2))':h='ih':x='{fg_x_expr}':y=0,"
+            f"scale=w={width}:h={height}:force_original_aspect_ratio=decrease:flags=bicubic,setsar=1,"
+            f"eq=contrast=1.04:saturation=1.07:gamma=1.01[fg];"
+            f"[bg][fg]overlay=x='(W-w)/2':y='max(0,min(H-h,(H-h)/2-{y_lift}))'{vf_tail}[vout]"
+        )
+        cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]"])
+    else:
+        if framing is not None and (
+            abs(float(framing.x_center_start) - 0.5) > 0.015
+            or abs(float(framing.x_center_end) - 0.5) > 0.015
+        ):
+            x_expr = _build_crop_x_expr(framing.x_center_start, framing.x_center_end, duration)
+            crop_filter = f"crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='{x_expr}':y='(ih-oh)/2'"
+        else:
+            crop_filter = "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':(iw-ow)/2:(ih-oh)/2"
+
+        vf_base = (
+            f"{crop_filter},"
+            f"scale={width}:{height}:flags=bicubic,"
+            f"fps={fps},setsar=1,"
+            f"eq=contrast=1.04:saturation=1.07:gamma=1.01"
+        )
+        vf_chain = f"{vf_base}{encoder.vf_suffix}" if encoder.vf_suffix else f"{vf_base},format=yuv420p"
+        cmd.extend(["-vf", vf_chain])
+
+    cmd.extend(encoder.effective_intermediate_args())
     if encoder.output_pix_fmt:
         cmd.extend(["-pix_fmt", encoder.output_pix_fmt])
     cmd.extend(["-r", str(fps), str(output_path)])
@@ -1163,11 +1208,99 @@ class VideoRenderer:
             aligned_segments, downloaded_clips
         )
         reserve_total_sec = sum(c.duration for c in reserve_clips)
+
+        # Smart 16:9 -> 9:16 bird-face framing planner BEFORE Pass 1 render:
+        # locates exact bird head/body boxes via native Gemini box_2d so off-center birds are smoothly tracked,
+        # tight close-ups automatically widen into ambient_fit (zero face clipping), and headless shots swap early.
+        framing_plans: dict[int, ShotFramingPlan] = {
+            i: ShotFramingPlan() for i in range(len(planned_shots))
+        }
+        headless_shots_swapped = 0
+        if vision_judge is not None and hasattr(vision_judge, "analyze_shots_framing"):
+            self.db.add_log(
+                "INFO",
+                "VISION",
+                f"Smart bird-face framing: locating exact head/body positions across {len(planned_shots)} shot(s) "
+                f"to prevent clipped faces & over-zoomed close-ups...",
+            )
+            analyzed = await vision_judge.analyze_shots_framing(
+                species=species,
+                shots=planned_shots,
+                job_dir=job_dir,
+                label="pass1",
+                cancel_event=cancel_event,
+                on_cooldown_wait=on_cooldown_wait,
+                cost_tracker=cost_tracker,
+            )
+            for s_idx, plan in analyzed.items():
+                framing_plans[s_idx] = plan
+
+            # Pre-render swap for any shot whose 16:9 source lacks an uncropped visible bird face
+            missing_face_indices = [
+                i for i in range(len(planned_shots)) if not framing_plans[i].has_bird_face
+            ]
+            for bad_idx in missing_face_indices:
+                orig = planned_shots[bad_idx]
+                swapped = False
+                for attempt in range(1, 5):
+                    popped = pop_fresh_reserve_span(
+                        reserve_clips,
+                        orig.duration,
+                        preferred_action_tag=orig.action_tag,
+                        avoid_video_ids=(orig.clip.video_id,),
+                    )
+                    if popped is None:
+                        break
+                    res_clip, res_start = popped
+                    cand_shot = PlannedShot(
+                        segment_index=orig.segment_index,
+                        action_tag=orig.action_tag,
+                        clip=res_clip,
+                        trim_start=res_start,
+                        duration=orig.duration,
+                    )
+                    cand_map = await vision_judge.analyze_shots_framing(
+                        species=species,
+                        shots=[cand_shot],
+                        job_dir=job_dir,
+                        label=f"preswap_{bad_idx:03d}_{attempt}",
+                        cancel_event=cancel_event,
+                        on_cooldown_wait=on_cooldown_wait,
+                        cost_tracker=cost_tracker,
+                    )
+                    cand_plan = cand_map.get(0, ShotFramingPlan(has_bird_face=False))
+                    if cand_plan.has_bird_face:
+                        planned_shots[bad_idx] = cand_shot
+                        framing_plans[bad_idx] = cand_plan
+                        headless_shots_swapped += 1
+                        swapped = True
+                        self.db.add_log(
+                            "INFO",
+                            "VISION",
+                            f"Pre-render swap: shot #{bad_idx + 1} lacked clear bird face ({analyzed[bad_idx].reason}) -> "
+                            f"swapped with fresh reserve [{res_clip.video_id} @ {res_start:.1f}s, mode={cand_plan.mode}].",
+                        )
+                        break
+                if not swapped:
+                    raise DirtyFootageRejectedError(
+                        f"Shot #{bad_idx + 1} lacks an uncropped visible bird face ({framing_plans[bad_idx].reason}) "
+                        f"and unused reserve footage is exhausted (refusing to repeat scenes or show headless shots)."
+                    )
+
+            n_ambient = sum(1 for p in framing_plans.values() if p.mode == "ambient_fit")
+            n_full = len(planned_shots) - n_ambient
+            self.db.add_log(
+                "INFO",
+                "RENDER",
+                f"Smart framing plan ready: {n_full} full-bleed face-tracked + {n_ambient} ambient-fit close-up(s) "
+                f"(pre-swapped {headless_shots_swapped} headless shot(s) | reserve left: {sum(c.duration for c in reserve_clips):.1f}s).",
+            )
+
         self.db.add_log(
             "INFO",
             "RENDER",
             f"Rendering {len(planned_shots)} strictly unique Audio-First shots "
-            f"({self.width}x{self.height} @ {self.fps}fps, -an | reserve unused pool: {reserve_total_sec:.1f}s across {len(reserve_clips)} span(s))...",
+            f"({self.width}x{self.height} @ {self.fps}fps, -an | reserve unused pool: {sum(c.duration for c in reserve_clips):.1f}s across {len(reserve_clips)} span(s))...",
         )
 
         async def _render_single_shot_file(
@@ -1177,12 +1310,14 @@ class VideoRenderer:
             duration: float,
             out_path: Path,
             label: str,
+            framing: Optional[ShotFramingPlan] = None,
         ) -> None:
             clip_avail = max(0.0, float(clip.local_end_sec) - float(trim_start))
             if clip_avail + 0.05 < float(duration):
                 raise InsufficientUniqueFootageError(
                     f"{label} requires {duration:.2f}s but clip only has {clip_avail:.2f}s unused (looping forbidden)."
                 )
+            active_ff = self.encoder.ffmpeg_bin or ffmpeg_bin
             cmd = build_shot_ffmpeg_cmd(
                 encoder=self.encoder,
                 clip_path=clip.file_path,
@@ -1193,7 +1328,8 @@ class VideoRenderer:
                 height=self.height,
                 fps=self.fps,
                 output_path=out_path,
-                ffmpeg_bin=ffmpeg_bin,
+                ffmpeg_bin=active_ff,
+                framing=framing,
             )
             rc, _, stderr = await run_tracked_subprocess(
                 cmd,
@@ -1212,7 +1348,8 @@ class VideoRenderer:
                     height=self.height,
                     fps=self.fps,
                     output_path=out_path,
-                    ffmpeg_bin=ffmpeg_bin,
+                    ffmpeg_bin=self.encoder.ffmpeg_bin or ffmpeg_bin,
+                    framing=framing,
                 )
                 rc, _, stderr = await run_tracked_subprocess(
                     cmd,
@@ -1234,20 +1371,23 @@ class VideoRenderer:
                 raise asyncio.CancelledError("Render cancelled during shot standardization")
 
             shot_out = shots_dir / f"shot_{idx:03d}.mp4"
+            shot_plan = framing_plans.get(idx)
             await _render_single_shot_file(
                 clip=shot.clip,
                 trim_start=shot.trim_start,
                 duration=shot.duration,
                 out_path=shot_out,
                 label=f"Shot {idx + 1}",
+                framing=shot_plan,
             )
             rendered_shot_paths.append(shot_out)
 
             if (idx + 1) == 1 or (idx + 1) % 3 == 0 or (idx + 1) == total_shots:
+                mode_tag = shot_plan.mode if shot_plan else "full_bleed"
                 self.db.add_log(
                     "INFO",
                     "RENDER",
-                    f"Prepared unique shot {idx + 1}/{total_shots} ({shot.action_tag}, {shot.duration:.1f}s)...",
+                    f"Prepared unique shot {idx + 1}/{total_shots} ({shot.action_tag}, {shot.duration:.1f}s, {mode_tag})...",
                 )
 
             if hook_shot_path is None and shot.action_tag == "hook_behavior":
@@ -1312,6 +1452,70 @@ class VideoRenderer:
                     orig_shot = planned_shots[bad_idx]
                     replaced = False
 
+                    # Smart Zoom-Out Rescue: if a shot failed ONLY due to tight framing/cropped face
+                    # (NOT human/text/duplicate/missing face), try widening THIS exact shot to ambient_fit first!
+                    reason_low = reason.lower()
+                    only_crop_issue = (
+                        ("crop" in reason_low or "edge" in reason_low or "border" in reason_low or "zoom" in reason_low)
+                        and not any(
+                            bad_tok in reason_low
+                            for bad_tok in ("human", "text", "graphic", "logo", "watermark", "duplicate", "no_bird_face", "no_wild_bird")
+                        )
+                    )
+                    cur_plan = framing_plans.get(bad_idx, ShotFramingPlan())
+                    if only_crop_issue and (cur_plan.mode != "ambient_fit" or cur_plan.crop_w_ratio < 0.66):
+                        wider_ratio = max(0.56, min(0.70, cur_plan.crop_w_ratio + 0.22))
+                        wider_plan = ShotFramingPlan(
+                            mode="ambient_fit",
+                            crop_w_ratio=round(wider_ratio, 4),
+                            x_center_start=cur_plan.x_center_start,
+                            x_center_end=cur_plan.x_center_end,
+                            has_bird_face=True,
+                        )
+                        rescue_out = shots_dir / f"shot_{bad_idx:03d}_ambient_rescue.mp4"
+                        await _render_single_shot_file(
+                            clip=orig_shot.clip,
+                            trim_start=orig_shot.trim_start,
+                            duration=target_dur,
+                            out_path=rescue_out,
+                            label=f"Ambient-fit zoom-out rescue shot #{bad_idx + 1}",
+                            framing=wider_plan,
+                        )
+                        rescue_phashes: dict[int, list[Any]] = {}
+                        rescue_verdicts = await vision_judge.audit_rendered_shots(
+                            species=species,
+                            shot_paths=[rescue_out],
+                            shot_durations=[target_dur],
+                            job_dir=job_dir,
+                            audit_label=f"rescue_{bad_idx:03d}",
+                            out_shot_phashes=rescue_phashes,
+                            cancel_event=cancel_event,
+                            on_cooldown_wait=on_cooldown_wait,
+                            cost_tracker=cost_tracker,
+                        )
+                        r_ok, _ = rescue_verdicts.get(0, (False, "rescue_failed"))
+                        r_hashes = rescue_phashes.get(0, [])
+                        r_dup = any(
+                            is_shot_visually_duplicate(r_hashes, kh) for kh in kept_phashes.values()
+                        )
+                        if r_ok and not r_dup:
+                            rendered_shot_paths[bad_idx] = rescue_out
+                            framing_plans[bad_idx] = wider_plan
+                            if r_hashes:
+                                kept_phashes[bad_idx] = r_hashes
+                            verified_clean_indices.append(bad_idx)
+                            verified_clean_indices.sort()
+                            replaced = True
+                            self.db.add_log(
+                                "INFO",
+                                "RENDER",
+                                f"Rescued cropped shot #{bad_idx + 1} via wide ambient-fit zoom-out "
+                                f"(w={wider_ratio:.2f}) — full bird face uncropped without spending reserve.",
+                            )
+
+                    if replaced:
+                        continue
+
                     for attempt in range(1, 5):
                         if cancel_event is not None and cancel_event.is_set():
                             raise asyncio.CancelledError("Render cancelled during fresh reserve replacement")
@@ -1326,6 +1530,33 @@ class VideoRenderer:
                             break
 
                         res_clip, res_start = popped
+                        res_shot = PlannedShot(
+                            segment_index=orig_shot.segment_index,
+                            action_tag=orig_shot.action_tag,
+                            clip=res_clip,
+                            trim_start=res_start,
+                            duration=target_dur,
+                        )
+                        res_plan = ShotFramingPlan()
+                        if hasattr(vision_judge, "analyze_shots_framing"):
+                            res_map = await vision_judge.analyze_shots_framing(
+                                species=species,
+                                shots=[res_shot],
+                                job_dir=job_dir,
+                                label=f"replframe_{bad_idx:03d}_{attempt}",
+                                cancel_event=cancel_event,
+                                on_cooldown_wait=on_cooldown_wait,
+                                cost_tracker=cost_tracker,
+                            )
+                            res_plan = res_map.get(0, ShotFramingPlan(has_bird_face=False))
+                            if not res_plan.has_bird_face:
+                                self.db.add_log(
+                                    "WARNING",
+                                    "VISION",
+                                    f"Reserve candidate #{attempt} for shot #{bad_idx + 1} has no clear bird face ({res_plan.reason}); trying next fresh span...",
+                                )
+                                continue
+
                         repl_out = shots_dir / f"shot_{bad_idx:03d}_reserve_{attempt}.mp4"
                         await _render_single_shot_file(
                             clip=res_clip,
@@ -1333,6 +1564,7 @@ class VideoRenderer:
                             duration=target_dur,
                             out_path=repl_out,
                             label=f"Reserve replacement shot #{bad_idx + 1} (try {attempt})",
+                            framing=res_plan,
                         )
 
                         repl_phashes: dict[int, list[Any]] = {}
@@ -1353,7 +1585,7 @@ class VideoRenderer:
                             self.db.add_log(
                                 "WARNING",
                                 "VISION",
-                                f"Reserve candidate #{attempt} for shot #{bad_idx + 1} rejected by zero-leak gate ({repl_reason}); trying next fresh span...",
+                                f"Reserve candidate #{attempt} for shot #{bad_idx + 1} rejected by zero-leak/face gate ({repl_reason}); trying next fresh span...",
                             )
                             continue
 
@@ -1374,13 +1606,8 @@ class VideoRenderer:
                             continue
 
                         rendered_shot_paths[bad_idx] = repl_out
-                        planned_shots[bad_idx] = PlannedShot(
-                            segment_index=orig_shot.segment_index,
-                            action_tag=orig_shot.action_tag,
-                            clip=res_clip,
-                            trim_start=res_start,
-                            duration=target_dur,
-                        )
+                        planned_shots[bad_idx] = res_shot
+                        framing_plans[bad_idx] = res_plan
                         if cand_hashes:
                             kept_phashes[bad_idx] = cand_hashes
                         verified_clean_indices.append(bad_idx)
@@ -1391,7 +1618,7 @@ class VideoRenderer:
                             "INFO",
                             "RENDER",
                             f"Replaced flagged shot #{bad_idx + 1} ({reason}) with FRESH unique reserve span "
-                            f"[{res_clip.video_id} @ {res_start:.1f}s, {target_dur:.1f}s] — 100% clean & non-repeating.",
+                            f"[{res_clip.video_id} @ {res_start:.1f}s, {target_dur:.1f}s, {res_plan.mode}] — 100% clean, uncropped face & non-repeating.",
                         )
                         break
 
@@ -1622,6 +1849,10 @@ class VideoRenderer:
                 "duplicate_shots_blocked": duplicate_shots_blocked,
                 "reserve_replacements_used": reserve_replacements_used,
                 "scene_repetition_policy": "strict_zero_repeat",
+                "framing_policy": "smart_bird_face_no_crop",
+                "ambient_fit_shots_count": sum(1 for p in framing_plans.values() if p.mode == "ambient_fit"),
+                "full_bleed_shots_count": sum(1 for p in framing_plans.values() if p.mode != "ambient_fit"),
+                "headless_shots_swapped": headless_shots_swapped,
             },
             "segments": [
                 {

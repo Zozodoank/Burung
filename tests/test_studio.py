@@ -1018,29 +1018,33 @@ def test_zero_leak_frame_carving_blank_detection_and_fail_closed_parser(tmp_path
         top_left_px = a_img.getpixel((14, 14))
         assert not (top_left_px[0] > 200 and top_left_px[1] > 160 and top_left_px[2] < 80)
 
-    # 3. Fail-closed parser: missing tile, human=True, text=True, or has_bird=False MUST reject
+    # 3. Fail-closed parser: missing tile, human=True, text=True, has_bird=False, has_bird_face=False, or face_cropped=True MUST reject
     # Also verify bare JSON list format is accepted cleanly
     bare_parsed = VisionJudge.parse_tile_audit_payload(
-        [{"tile": 1, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": True, "reason": ""}],
+        [{"tile": 1, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": True, "has_bird_face": True, "face_cropped": False, "reason": ""}],
         tile_count=1,
     )
     assert len(bare_parsed) == 1 and bare_parsed[0].clean is True
     parsed = VisionJudge.parse_tile_audit_payload(
         {
             "tiles": [
-                {"tile": 1, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": True, "reason": ""},
-                {"tile": 2, "clean": True, "has_human": True, "has_text_or_graphic": False, "has_bird": True, "reason": "man in hat"},
-                {"tile": 3, "clean": True, "has_human": False, "has_text_or_graphic": True, "has_bird": True, "reason": "text overlay"},
-                {"tile": 4, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": False, "reason": "coin only"},
-                # tile 5 intentionally omitted -> MUST fail closed!
+                {"tile": 1, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": True, "has_bird_face": True, "face_cropped": False, "reason": ""},
+                {"tile": 2, "clean": True, "has_human": True, "has_text_or_graphic": False, "has_bird": True, "has_bird_face": True, "face_cropped": False, "reason": "man in hat"},
+                {"tile": 3, "clean": True, "has_human": False, "has_text_or_graphic": True, "has_bird": True, "has_bird_face": True, "face_cropped": False, "reason": "text overlay"},
+                {"tile": 4, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": False, "has_bird_face": False, "face_cropped": False, "reason": "coin only"},
+                {"tile": 5, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": True, "has_bird_face": False, "face_cropped": False, "reason": "talons only"},
+                {"tile": 6, "clean": True, "has_human": False, "has_text_or_graphic": False, "has_bird": True, "has_bird_face": True, "face_cropped": True, "reason": "beak sliced by edge"},
+                # tile 7 intentionally omitted -> MUST fail closed!
             ]
         },
-        tile_count=5,
+        tile_count=7,
     )
-    assert [v.clean for v in parsed] == [True, False, False, False, False]
+    assert [v.clean for v in parsed] == [True, False, False, False, False, False, False]
     assert parsed[1].has_human is True
     assert parsed[2].has_text_or_graphic is True
-    assert parsed[4].reason == "unverified_missing_tile"
+    assert parsed[4].has_bird_face is False
+    assert parsed[5].face_cropped is True
+    assert parsed[6].reason == "unverified_missing_tile"
 
     # 4. Clean span carving amputates dirty middle section with 0.65s inward safety margin
     # 12 frames spaced 2.0s apart across [0.0, 24.0]: dirty at indices 4, 5 (9.0s, 11.0s)
@@ -1516,3 +1520,333 @@ def test_delete_output_removes_db_record_and_disk_folder() -> None:
             studio.db.delete_render_record(render_id)
         if test_out_dir.exists():
             safe_cleanup(test_out_dir)
+
+
+def test_smart_bird_face_framing_box2d_and_ffmpeg_render(tmp_path: Path) -> None:
+    """Verify native box_2d localization, full_bleed pan vs ambient_fit close-up math, and end-to-end render."""
+    import subprocess
+
+    import imagehash
+    import numpy as np
+    import soundfile as sf
+
+    from app import OUTPUT_DIR, resolve_binary
+    from app.script_tts_engine import DocumentaryScript
+    from app.subtitle_engine import AlignedSegment
+    from app.video_renderer import VideoRenderer
+    from app.vision_judge import (
+        BirdFrameBox,
+        ShotFramingPlan,
+        build_audit_sheet_16x9,
+        compute_shot_framing_plan,
+        parse_box2d_framing_grid,
+    )
+
+    # 1. Verify 4x2 landscape sheet + native box_2d mapping accuracy
+    dummy_frames: list[Path] = []
+    for i in range(4):
+        fp = tmp_path / f"kf_{i}.jpg"
+        Image.new("RGB", (320, 180), color=(40 + i * 20, 90, 60)).save(fp, format="JPEG")
+        dummy_frames.append(fp)
+
+    sheet_p, cols, rows, tw, th, gap = build_audit_sheet_16x9(dummy_frames, tmp_path / "box_sheet.jpg", (320, 180), 4, 12)
+    assert sheet_p.exists() and cols == 4 and rows == 1
+    sheet_w = tw * cols + gap * (cols + 1)
+    sheet_h = th * rows + gap * (rows + 1)
+
+    def _to_box2d(tile_idx: int, lx0: float, lx1: float, ly0: float, ly1: float) -> list[int]:
+        tx0 = gap + tile_idx * (tw + gap)
+        ty0 = gap
+        return [
+            round((ty0 + ly0 * th) / sheet_h * 1000),
+            round((tx0 + lx0 * tw) / sheet_w * 1000),
+            round((ty0 + ly1 * th) / sheet_h * 1000),
+            round((tx0 + lx1 * tw) / sheet_w * 1000),
+        ]
+
+    raw_dets = [
+        {"label": "bird_head", "box_2d": _to_box2d(0, 0.08, 0.28, 0.15, 0.55)},
+        {"label": "bird_body", "box_2d": _to_box2d(0, 0.06, 0.30, 0.15, 0.88)},
+        {"label": "bird_head", "box_2d": _to_box2d(1, 0.68, 0.88, 0.18, 0.58)},
+        {"label": "bird_head", "box_2d": _to_box2d(2, 0.22, 0.78, 0.10, 0.85)},  # wide close-up!
+        {"label": "bird_body", "box_2d": _to_box2d(3, 0.10, 0.90, 0.10, 0.90)},  # NO bird_head (talons/wings)!
+    ]
+    parsed = parse_box2d_framing_grid(raw_dets, tile_count=4, cols=cols, rows=rows, tile_w=tw, tile_h=th, gap=gap)
+    assert len(parsed) == 4
+    assert parsed[0].has_bird_face is True and abs(parsed[0].head_x_min - 0.08) < 0.02
+    assert parsed[1].has_bird_face is True and abs(parsed[1].head_x_max - 0.88) < 0.02
+    assert parsed[2].has_bird_face is True and (parsed[2].head_x_max - parsed[2].head_x_min) > 0.50
+    assert parsed[3].has_bird_face is False
+
+    # 2. Verify framing planner selects full_bleed tracking for off-center perched/moving birds,
+    #    ambient_fit for wide close-ups, and rejects missing faces
+    plan_left = compute_shot_framing_plan(parsed[0], parsed[0])
+    assert plan_left.has_bird_face is True
+    assert plan_left.mode == "full_bleed"
+    assert plan_left.x_center_start < 0.25
+
+    plan_pan = compute_shot_framing_plan(parsed[0], parsed[1])
+    assert plan_pan.has_bird_face is True
+    assert plan_pan.mode == "full_bleed"
+    assert plan_pan.x_center_start < 0.25 and plan_pan.x_center_end > 0.75
+
+    plan_closeup = compute_shot_framing_plan(parsed[2], parsed[2])
+    assert plan_closeup.has_bird_face is True
+    assert plan_closeup.mode == "ambient_fit"
+    assert plan_closeup.crop_w_ratio >= 0.58
+
+    plan_headless = compute_shot_framing_plan(parsed[0], parsed[3])
+    assert plan_headless.has_bird_face is False
+
+    # 3. Verify FFmpeg command generation for both VA-API & CPU in full_bleed pan and ambient_fit modes
+    vaapi = next(c for c in build_encoder_candidates("/dev/dri/renderD128") if c.codec == "h264_vaapi")
+    cmd_pan = build_shot_ffmpeg_cmd(
+        encoder=vaapi,
+        clip_path=tmp_path / "in.mp4",
+        trim_start=0.0,
+        duration=4.0,
+        loop_input=False,
+        width=1080,
+        height=1920,
+        fps=30,
+        output_path=tmp_path / "out_pan.mp4",
+        ffmpeg_bin="/usr/bin/ffmpeg",
+        framing=plan_pan,
+    )
+    assert "-vf" in cmd_pan
+    assert "min(1,t/4.000)" in cmd_pan[cmd_pan.index("-vf") + 1]
+    assert ",format=nv12,hwupload" in cmd_pan[cmd_pan.index("-vf") + 1]
+
+    cmd_amb = build_shot_ffmpeg_cmd(
+        encoder=vaapi,
+        clip_path=tmp_path / "in.mp4",
+        trim_start=0.0,
+        duration=4.0,
+        loop_input=False,
+        width=1080,
+        height=1920,
+        fps=30,
+        output_path=tmp_path / "out_amb.mp4",
+        ffmpeg_bin="/usr/bin/ffmpeg",
+        framing=plan_closeup,
+    )
+    assert "-filter_complex" in cmd_amb
+    fc = cmd_amb[cmd_amb.index("-filter_complex") + 1]
+    assert "boxblur=4:2" in fc and "overlay=" in fc and ",format=nv12,hwupload[vout]" in fc
+    assert "-map" in cmd_amb and "[vout]" in cmd_amb
+
+    # 4. Real FFmpeg end-to-end render test: Shot #0 uses ambient_fit, Shot #1 lacks face -> pre-swapped from fresh reserve!
+    ffmpeg_bin = resolve_binary("ffmpeg")
+    if not ffmpeg_bin:
+        pytest.skip("ffmpeg not available")
+
+    clip_a = tmp_path / "src_a_169.mp4"
+    clip_b = tmp_path / "src_b_169.mp4"
+    subprocess.run(
+        [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15:duration=12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(clip_a)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "smptebars=size=640x360:rate=15:duration=12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(clip_b)],
+        check=True,
+        capture_output=True,
+    )
+    wav_path = tmp_path / "narr_frame.wav"
+    sr = 24000
+    t = np.linspace(0.0, 8.0, sr * 8, endpoint=False, dtype=np.float32)
+    sf.write(str(wav_path), 0.1 * np.sin(2 * np.pi * 220 * t), sr, subtype="PCM_16")
+    ass_path = generate_ass_subtitles(
+        [WordTiming("Sharp", 0.2, 1.0), WordTiming("owl", 1.2, 2.0), WordTiming("eyes", 2.2, 3.0)],
+        tmp_path / "sub_frame.ass",
+        total_audio_duration=8.0,
+    )
+    aligned = [
+        AlignedSegment("hook_behavior", "Sharp owl eyes.", 0.0, 4.0),
+        AlignedSegment("habitat_life", "Over snowy pines.", 4.0, 8.0),
+    ]
+    script = DocumentaryScript(
+        title="Test Framed Owl",
+        description="A wild owl test. #WildBirds",
+        hashtags=["#WildBirds"],
+        segments=[ScriptSegment("hook_behavior", "Sharp owl eyes."), ScriptSegment("habitat_life", "Over snowy pines.")],
+        script_model_used="test-model",
+        total_words=6,
+        video_hook="Silent Winter Hunter",
+        thumbnail_hook="Uncropped Owl Portrait",
+        cta_overlay="Like & Subscribe",
+    )
+    species = {"id": 998, "common_name": "Pytest Framed Owl", "scientific_name": "Strix testus", "category": "owl"}
+    db = DatabaseManager(tmp_path / "frame_render.db")
+    db.initialize()
+    renderer = VideoRenderer(db=db, target_resolution=(360, 640), fps=15, encoder_preference=["libx264"])
+
+    h0 = imagehash.hex_to_hash("0000000000000000")
+    h1 = imagehash.hex_to_hash("ffffffffffffffff")
+
+    class _FramingMockJudge:
+        async def analyze_shots_framing(self, *, shots, label="pass1", **_kwargs):
+            if label == "pass1":
+                return {
+                    0: ShotFramingPlan(mode="ambient_fit", crop_w_ratio=0.64, x_center_start=0.5, x_center_end=0.5, has_bird_face=True),
+                    1: ShotFramingPlan(has_bird_face=False, reason="bird_face_missing_in_shot"),
+                }
+            # Pre-swap reserve candidate has a clear bird face on left third -> full_bleed tracked
+            return {0: ShotFramingPlan(mode="full_bleed", crop_w_ratio=0.3164, x_center_start=0.22, x_center_end=0.35, has_bird_face=True)}
+
+        async def audit_rendered_shots(self, *, shot_paths, out_shot_phashes=None, **_kwargs):
+            if out_shot_phashes is not None:
+                out_shot_phashes[0] = [h0, h0, h0]
+                if len(shot_paths) > 1:
+                    out_shot_phashes[1] = [h1, h1, h1]
+            return {i: (True, "") for i in range(len(shot_paths))}
+
+    dl_clips = [
+        DownloadedClipSegment(clip_a, "vidA", "hook_behavior", 9.0, 0.0, 11.5, 0.0, 11.5),
+        DownloadedClipSegment(clip_b, "vidB", "habitat_life", 8.8, 0.0, 11.5, 0.0, 11.5),
+    ]
+    out_dir_to_clean: Path | None = None
+    try:
+        res = asyncio.run(
+            renderer.render_final_short(
+                species=species,
+                script=script,
+                aligned_segments=aligned,
+                downloaded_clips=dl_clips,
+                master_wav_path=wav_path,
+                ass_path=ass_path,
+                audio_duration_sec=8.0,
+                job_dir=tmp_path / "job_frame",
+                clean_score_avg=90.0,
+                candidates_used=2,
+                source_video_ids=["vidA", "vidB"],
+                vision_model_used="test-vision",
+                tts_engine_used="test-tts",
+                vision_judge=_FramingMockJudge(),
+            )
+        )
+        out_dir_to_clean = res.output_dir
+        assert res.mp4_path.exists()
+        meta = json.loads(res.metadata_path.read_text(encoding="utf-8"))
+        assert meta["technical"]["framing_policy"] == "smart_bird_face_no_crop"
+        assert meta["technical"]["ambient_fit_shots_count"] == 1
+        assert meta["technical"]["full_bleed_shots_count"] == 1
+        assert meta["technical"]["headless_shots_swapped"] == 1
+    finally:
+        if out_dir_to_clean is not None and out_dir_to_clean.parent == OUTPUT_DIR:
+            safe_cleanup(out_dir_to_clean)
+
+
+def test_parse_tile_audit_payload_handles_dict_and_list_formats() -> None:
+    """Verify parse_tile_audit_payload handles gemini-3.5-flash-lite dict-keyed tiles as well as lists."""
+    # 1. Dict keyed inside "tiles" (exact format emitted by gemini-3.5-flash-lite)
+    dict_payload = {
+        "tiles": {
+            "1": {
+                "clean": True,
+                "has_human": False,
+                "has_text_or_graphic": False,
+                "has_bird": True,
+                "has_bird_face": True,
+                "face_cropped": False,
+                "reason": "",
+            },
+            "2": {
+                "clean": False,
+                "has_human": False,
+                "has_text_or_graphic": True,
+                "has_bird": True,
+                "has_bird_face": True,
+                "face_cropped": False,
+                "reason": "corner watermark",
+            },
+            "Tile 3": {
+                "clean": True,
+                "has_human": False,
+                "has_text_or_graphic": False,
+                "has_bird": True,
+                "has_bird_face": True,
+                "face_cropped": False,
+                "reason": "",
+            },
+        }
+    }
+    verdicts = VisionJudge.parse_tile_audit_payload(dict_payload, 3)
+    assert len(verdicts) == 3
+    assert verdicts[0].clean is True
+    assert verdicts[1].clean is False and verdicts[1].has_text_or_graphic is True
+    assert verdicts[2].clean is True
+
+    # 2. Top-level dict without "tiles" wrapper
+    top_dict = {
+        "1": {
+            "clean": True,
+            "has_human": False,
+            "has_text_or_graphic": False,
+            "has_bird": True,
+            "has_bird_face": True,
+            "face_cropped": False,
+        }
+    }
+    v_top = VisionJudge.parse_tile_audit_payload(top_dict, 2)
+    assert v_top[0].clean is True
+    assert v_top[1].clean is False and v_top[1].reason == "unverified_missing_tile"
+
+
+def test_youtube_scout_distinguishes_network_outage_vs_antibot_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify DNS/network failures raise NetworkUnavailableError and real anti-bot raises YouTubeBotBlockedError."""
+    from app.youtube_scout import (
+        NetworkUnavailableError,
+        YouTubeBotBlockedError,
+        is_network_error_text,
+        is_youtube_bot_error_text,
+    )
+
+    assert is_network_error_text("Failed to resolve 'www.youtube.com' ([Errno -3] Temporary failure in name resolution)")
+    assert is_youtube_bot_error_text("ERROR: [youtube] abc: Sign in to confirm you're not a bot.")
+    assert not is_youtube_bot_error_text("Anti-bot pacing jitter (1.4s)")
+
+    db = DatabaseManager(tmp_path / "net_guard.db")
+    db.initialize()
+    scout = YouTubeScout(db=db)
+
+    async def _fake_dns_fail(*_args, **_kwargs):
+        return 1, "", "ERROR: Unable to download API page: Failed to resolve 'www.youtube.com'"
+
+    monkeypatch.setattr("app.youtube_scout.run_tracked_subprocess", _fake_dns_fail)
+    with pytest.raises(NetworkUnavailableError):
+        asyncio.run(scout._search_flat_metadata("Bald Eagle wildlife 4k"))
+
+    async def _fake_bot_fail(*_args, **_kwargs):
+        return 1, "", "ERROR: [youtube] xyz12345678: Sign in to confirm you're not a bot."
+
+    monkeypatch.setattr("app.youtube_scout.run_tracked_subprocess", _fake_bot_fail)
+    with pytest.raises(YouTubeBotBlockedError):
+        asyncio.run(scout._search_flat_metadata("Bald Eagle wildlife 4k"))
+
+
+def test_ambient_fit_caps_width_to_slice_off_corner_watermarks() -> None:
+    """Verify normal ambient_fit stays <= 0.68 wide to exclude outer 16% YouTube corner logos."""
+    from app.vision_judge import BirdFrameBox, compute_shot_framing_plan
+
+    # Wide body spanning 0.14..0.90 (like Great Hornbill with corner subscribe button at x=0.91..1.00)
+    box = BirdFrameBox(
+        has_bird_face=True,
+        head_x_min=0.33,
+        head_x_max=0.55,
+        head_y_min=0.15,
+        head_y_max=0.33,
+        body_x_min=0.33,
+        body_x_max=0.91,
+        body_y_min=0.15,
+        body_y_max=0.52,
+    )
+    plan = compute_shot_framing_plan(box, box)
+    assert plan.has_bird_face is True
+    assert plan.mode == "ambient_fit"
+    assert plan.crop_w_ratio <= 0.68
+    # Verify outer-right corner [0.91, 1.00] is strictly outside the rendered window
+    right_edge = plan.x_center_start + (plan.crop_w_ratio / 2.0)
+    assert right_edge < 0.88

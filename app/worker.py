@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -22,7 +23,12 @@ from app.video_renderer import (
     VideoRenderer,
     estimate_effective_unique_footage_sec,
 )
-from app.youtube_scout import YouTubeScout
+from app.youtube_scout import (
+    NetworkUnavailableError,
+    YouTubeBotBlockedError,
+    YouTubeScout,
+    is_network_error_text,
+)
 
 STATE_IDLE = "IDLE"
 STATE_RUNNING = "RUNNING"
@@ -266,6 +272,46 @@ class StudioWorker:
         self._emit("kpi_update", self.db.get_kpis())
         return {"ok": True, "killed_processes": killed, "state": self.state}
 
+    async def _wait_for_network_recovery(self, reason: str) -> None:
+        """Pause batch cleanly without losing species until internet/DNS resolves www.youtube.com again."""
+        self.db.add_log(
+            "WARNING",
+            "SYSTEM",
+            f"Network/DNS outage detected ({reason[:150]}). Pausing batch and waiting for internet recovery...",
+        )
+        attempt = 0
+        while not self._cancel_event.is_set():
+            attempt += 1
+            wait_sec = 15
+            self._set_status(
+                state=STATE_WAITING_COOLDOWN,
+                stage="WAITING NETWORK",
+                banner=f"Internet / DNS terputus — menunggu koneksi pulih (cek ulang #{attempt} dalam {wait_sec}s)...",
+                cooldown_sec=wait_sec,
+                cooldown_pool="network",
+            )
+            for rem in range(wait_sec, 0, -1):
+                if self._cancel_event.is_set():
+                    raise asyncio.CancelledError("Cancelled while waiting for network recovery")
+                self.cooldown_wait_sec = rem
+                await asyncio.sleep(1.0)
+            try:
+                await asyncio.to_thread(socket.getaddrinfo, "www.youtube.com", 443)
+                resumed_state = (
+                    STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING
+                )
+                self._set_status(
+                    state=resumed_state,
+                    stage="RESUMING",
+                    banner="Koneksi internet pulih — melanjutkan produksi otomatis...",
+                    cooldown_sec=0,
+                    cooldown_pool=None,
+                )
+                self.db.add_log("INFO", "SYSTEM", "Internet/DNS connectivity restored — resuming batch.")
+                return
+            except OSError:
+                continue
+
     async def _batch_loop(self) -> None:
         """Continuous round-robin production loop until stopped, exhausted, or queue depleted."""
         try:
@@ -295,6 +341,25 @@ class StudioWorker:
 
                 try:
                     await self._process_single_species(species)
+                except YouTubeBotBlockedError as bot_exc:
+                    self.db.reset_species_to_pending(
+                        species["id"],
+                        note=f"Deferred due to YouTube anti-bot gate: {bot_exc}",
+                    )
+                    self._set_status(
+                        state=STATE_ERROR,
+                        stage="YOUTUBE ANTI-BOT",
+                        banner=str(bot_exc),
+                    )
+                    self.db.add_log("ERROR", "SCOUT", str(bot_exc))
+                    break
+                except NetworkUnavailableError as net_exc:
+                    self.db.reset_species_to_pending(
+                        species["id"],
+                        note=f"Deferred during temporary internet/DNS outage: {net_exc}",
+                    )
+                    await self._wait_for_network_recovery(str(net_exc))
+                    continue
                 except GlobalAutoStopError as stop_exc:
                     self.db.reset_species_to_pending(
                         species["id"],
@@ -331,6 +396,13 @@ class StudioWorker:
                     )
                 except Exception as exc:
                     msg = f"{type(exc).__name__}: {exc}"
+                    if is_network_error_text(msg):
+                        self.db.reset_species_to_pending(
+                            species["id"],
+                            note=f"Deferred during temporary internet/DNS outage: {msg}",
+                        )
+                        await self._wait_for_network_recovery(msg)
+                        continue
                     self.db.mark_species_failed(species["id"], msg)
                     self.db.add_log(
                         "ERROR",
