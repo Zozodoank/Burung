@@ -362,7 +362,15 @@ class ScriptTTSEngine:
                     config=types.GenerateContentConfig(**cfg_kwargs),
                 )
             except Exception as exc:
-                if "thinking" in str(exc).lower():
+                err_low = str(exc).lower()
+                err_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                if (
+                    err_code == 400
+                    or "400" in err_low
+                    or "invalid_argument" in err_low
+                    or "invalid argument" in err_low
+                    or "thinking" in err_low
+                ):
                     cfg_kwargs.pop("thinking_config", None)
                     response = client.models.generate_content(
                         model=model_id,

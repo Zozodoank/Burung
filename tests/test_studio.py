@@ -2257,3 +2257,35 @@ def test_strict_anti_ai_video_metadata_and_vision_gates() -> None:
     )
     assert verdicts[0].clean is False and verdicts[0].is_ai_or_cgi is True and "ai_or_cgi" in verdicts[0].reason
     assert verdicts[1].clean is True and verdicts[1].is_ai_or_cgi is False
+
+
+def test_generate_json_with_budget_uses_minimal_level_and_recovers_from_generic_400() -> None:
+    """Verify thinking_budget=0 maps to thinking_level=MINIMAL (gemini-3.5-flash-lite safe) and retries without thinking_config on generic 400 INVALID_ARGUMENT."""
+    from types import SimpleNamespace
+
+    from app.vision_judge import _generate_json_with_budget
+
+    seen_configs: list[Any] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            seen_configs.append(config)
+            if len(seen_configs) == 1:
+                raise RuntimeError("400 INVALID_ARGUMENT. {'error': {'code': 400, 'message': 'Request contains an invalid argument.'}}")
+            return SimpleNamespace(text='{"ok": true}')
+
+    fake_client = SimpleNamespace(models=_FakeModels())
+    resp = _generate_json_with_budget(
+        fake_client,  # type: ignore[arg-type]
+        model_id="gemini-3.5-flash-lite",
+        contents="test",
+        temperature=0.0,
+        max_output_tokens=1536,
+        thinking_budget=0,
+    )
+    assert resp.text == '{"ok": true}'
+    assert len(seen_configs) == 2
+    assert seen_configs[0].thinking_config is not None
+    assert str(seen_configs[0].thinking_config.thinking_level).upper().endswith("MINIMAL")
+    assert seen_configs[1].thinking_config is None
+    assert seen_configs[1].max_output_tokens == 1536

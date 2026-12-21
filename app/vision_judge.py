@@ -473,6 +473,19 @@ VISION_AUDIT_MAX_TOKENS = 1800
 VISION_FRAMING_MAX_TOKENS = 1024
 
 
+def _is_thinking_or_invalid_arg_400(exc: Exception) -> bool:
+    """Return True when Gemini rejects optional thinking_config with HTTP 400 INVALID_ARGUMENT."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    msg = str(exc).lower()
+    return (
+        code == 400
+        or "400" in msg
+        or "invalid_argument" in msg
+        or "invalid argument" in msg
+        or "thinking" in msg
+    )
+
+
 def _generate_json_with_budget(
     client: genai.Client,
     *,
@@ -481,15 +494,22 @@ def _generate_json_with_budget(
     temperature: float,
     max_output_tokens: int,
     thinking_budget: Optional[int] = 0,
+    thinking_level: Optional[str] = None,
 ) -> Any:
-    """Call Gemini with explicit max_output_tokens & thinking budget, falling back cleanly if model rejects thinking_config."""
+    """Call Gemini with explicit max_output_tokens & thinking control, falling back cleanly on 400 INVALID_ARGUMENT."""
     cfg_kwargs: dict[str, Any] = {
         "response_mime_type": "application/json",
         "temperature": temperature,
         "max_output_tokens": max_output_tokens,
     }
-    if thinking_budget is not None:
+    # Prefer thinking_level="MINIMAL" over legacy thinking_budget=0 because Gemini 3.5+ rejects thinking_budget=0 with generic 400 INVALID_ARGUMENT
+    if thinking_level:
+        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+    elif thinking_budget == 0:
+        cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="MINIMAL")
+    elif thinking_budget is not None:
         cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
+
     try:
         return client.models.generate_content(
             model=model_id,
@@ -497,7 +517,7 @@ def _generate_json_with_budget(
             config=types.GenerateContentConfig(**cfg_kwargs),
         )
     except Exception as exc:
-        if thinking_budget is not None and "thinking" in str(exc).lower():
+        if "thinking_config" in cfg_kwargs and _is_thinking_or_invalid_arg_400(exc):
             cfg_kwargs.pop("thinking_config", None)
             return client.models.generate_content(
                 model=model_id,
