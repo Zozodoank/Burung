@@ -27,15 +27,19 @@ class SpeciesManager:
         self.quota_guard = quota_guard
 
     def ensure_seeded(self) -> int:
-        """Seed initial 160 wild bird & wild fowl species when database is empty."""
+        """Seed initial 160 authentic wild bird species (excluding terrestrial ground fowl) and sync existing queue."""
         added = self.db.seed_initial_species()
-        if added > 0:
+        sync_stats = self.db.sync_true_bird_species_pool()
+        total_added = added + sync_stats.get("added_wild_birds", 0)
+        if total_added > 0 or sync_stats.get("excluded_fowl", 0) > 0:
             self.db.add_log(
                 "INFO",
                 "SPECIES",
-                f"Seeded {added} authentic wild bird & wild fowl species across {len(VALID_CATEGORIES)} categories.",
+                f"Wild bird pool ready across {len(VALID_CATEGORIES)} categories "
+                f"(+{total_added} wild birds, excluded {sync_stats.get('excluded_fowl', 0)} terrestrial ground fowl, "
+                f"migrated {sync_stats.get('migrated_marine', 0)} marine birds).",
             )
-        return added
+        return total_added
 
     def _build_rotated_categories(self, last_category: Optional[str]) -> list[str]:
         """Return category priority list ensuring next pick differs from last_category."""

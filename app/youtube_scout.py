@@ -24,6 +24,7 @@ from app.vision_judge import (
     UsableClip,
     VisionJudge,
     build_contact_sheet_9x16,
+    detect_stage1_static_slideshow,
     is_perceptual_duplicate,
 )
 
@@ -118,6 +119,42 @@ FORBIDDEN_TITLE_KEYWORDS: tuple[str, ...] = (
     "breeding",
     "coop",
     "pet bird",
+    # Terrestrial ground fowl / domestic poultry rejections
+    "chicken",
+    "rooster",
+    "broiler",
+    "poultry",
+    "barnyard",
+    "turkey farm",
+    "guineafowl",
+    "guinea fowl",
+    "ostrich",
+    "emu farm",
+    "junglefowl",
+    "brushturkey",
+    # Static photo / slideshow / gallery / wallpaper rejections (strict live-action video only)
+    "slideshow",
+    "slide show",
+    "photo gallery",
+    "photo compilation",
+    "photo montage",
+    "photo album",
+    "still photos",
+    "still images",
+    "still image",
+    "static image",
+    "static photo",
+    "bird photos",
+    "bird pictures",
+    "pictures of",
+    "photos of",
+    "wallpaper",
+    "wallpapers",
+    "screensaver",
+    "ken burns",
+    "image gallery",
+    "image compilation",
+    "audio only",
 )
 
 
@@ -361,6 +398,44 @@ def pick_best_hd_stream_format(
     return best_result
 
 
+def pick_best_audio_stream_format(
+    formats: Sequence[dict[str, Any]],
+) -> Optional[tuple[str, str, Optional[str]]]:
+    """Select a clean direct HTTPS audio-only stream (preferring m4a/aac ~128kbps) for natural bird vocalizations."""
+    best_key: Optional[tuple[int, int, float]] = None
+    best_result: Optional[tuple[str, str, Optional[str]]] = None
+
+    for fmt in formats:
+        acodec = str(fmt.get("acodec") or "").lower()
+        vcodec = str(fmt.get("vcodec") or "").lower()
+        if not acodec or acodec == "none":
+            continue
+        if vcodec and vcodec != "none":
+            continue
+        url = fmt.get("url")
+        if not url:
+            continue
+        proto = str(fmt.get("protocol") or "").lower()
+        if proto not in ("https", "http"):
+            continue
+
+        ext = str(fmt.get("ext") or "m4a").lower()
+        abr = float(fmt.get("abr") or fmt.get("tbr") or 0.0)
+        is_m4a_aac = ext == "m4a" or acodec.startswith("mp4a")
+        rank_key = (
+            1 if is_m4a_aac else 0,
+            1 if 64.0 <= abr <= 192.0 else 0,
+            abr if abr <= 192.0 else (192.0 - (abr - 192.0) * 0.05),
+        )
+        if best_key is None or rank_key > best_key:
+            best_key = rank_key
+            headers = fmt.get("http_headers") if isinstance(fmt.get("http_headers"), dict) else {}
+            ua = str(headers.get("User-Agent") or "").strip() or None
+            best_result = (str(url), ext, ua)
+
+    return best_result
+
+
 @dataclass
 class DownloadedClipSegment:
     file_path: Path
@@ -371,6 +446,9 @@ class DownloadedClipSegment:
     local_end_sec: float
     source_start_sec: float
     source_end_sec: float
+    behavior_highlights: tuple[str, ...] = ()
+    has_bird_vocalization: bool = False
+    has_audio_track: bool = False
 
     @property
     def duration(self) -> float:
@@ -421,17 +499,42 @@ def select_clips_for_download(
                         end_sec=s_end,
                         action_tag=clip.action_tag,
                         visual_quality_score=clip.visual_quality_score,
+                        behavior_highlights=clip.behavior_highlights,
+                        has_bird_vocalization=clip.has_bird_vocalization,
                     )
                 )
                 last_end = s_end
 
-    # Round-robin across action_tags (highest quality first) until reaching max_total_sec
-    buckets: dict[str, list[UsableClip]] = {}
-    for clip in sorted(expanded, key=lambda c: (-c.visual_quality_score, c.start_sec)):
-        buckets.setdefault(clip.action_tag, []).append(clip)
-
+    # Ensure at least one rich bird-vocalization clip (if present) is ALWAYS preserved in Stage 2 downloads
     selected: list[UsableClip] = []
     accum = 0.0
+    remaining_expanded: list[UsableClip] = []
+    vocal_candidates = sorted(
+        [c for c in expanded if c.has_bird_vocalization],
+        key=lambda c: (-c.visual_quality_score, -len(c.behavior_highlights), c.start_sec),
+    )
+    reserved_vocal = vocal_candidates[0] if vocal_candidates else None
+    if reserved_vocal is not None:
+        selected.append(reserved_vocal)
+        accum += reserved_vocal.duration
+        for c in expanded:
+            if c is not reserved_vocal:
+                remaining_expanded.append(c)
+    else:
+        remaining_expanded = list(expanded)
+
+    # Round-robin across action_tags (prioritizing rich dynamic behaviors & highest quality first) until max_total_sec
+    buckets: dict[str, list[UsableClip]] = {}
+    for clip in sorted(
+        remaining_expanded,
+        key=lambda c: (
+            -len(c.behavior_highlights),
+            -c.visual_quality_score,
+            c.start_sec,
+        ),
+    ):
+        buckets.setdefault(clip.action_tag, []).append(clip)
+
     tag_keys = list(buckets.keys())
     while tag_keys and accum < max_total_sec:
         next_keys: list[str] = []
@@ -455,6 +558,8 @@ def select_clips_for_download(
                     end_sec=round(cand.start_sec + rem, 2),
                     action_tag=cand.action_tag,
                     visual_quality_score=cand.visual_quality_score,
+                    behavior_highlights=cand.behavior_highlights,
+                    has_bird_vocalization=cand.has_bird_vocalization,
                 )
                 selected.append(trimmed)
                 accum += trimmed.duration
@@ -475,6 +580,7 @@ class YouTubeScout:
         self._warned_missing_js_runtime: bool = False
         self._logged_auto_cookies: bool = False
         self._hd_stream_cache: dict[str, tuple[str, str, Optional[str]]] = {}
+        self._audio_stream_cache: dict[str, tuple[str, str, Optional[str]]] = {}
 
     def _detect_js_runtime(self) -> Optional[str]:
         """Locate Deno, Node.js, or Bun on Ubuntu/Linux so yt-dlp unlocks 1080p/4K EJS streams."""
@@ -633,16 +739,25 @@ class YouTubeScout:
     def build_queries(species: dict[str, Any], *, include_extended: bool = False) -> list[str]:
         common = str(species["common_name"]).strip()
         scientific = str(species["scientific_name"]).strip()
+        cat = str(species.get("category") or "").strip().lower()
+        if cat in ("raptor", "owl"):
+            behavior_q = f"{common} catching prey flight nesting chicks wild"
+        elif cat in ("seabird", "wader", "waterfowl"):
+            behavior_q = f"{common} colony nesting feeding chicks flying wild"
+        elif cat in ("songbird", "parrot", "exotic"):
+            behavior_q = f"{common} singing courtship dance nesting chicks wild"
+        else:
+            behavior_q = f"{common} wild behavior nature"
         base = [
             f"{common} wildlife documentary 4k",
-            f"{common} wild behavior nature",
+            behavior_q,
             f"{scientific} in the wild",
         ]
         if include_extended:
             base.extend(
                 [
                     f"{common} BBC Earth National Geographic wild",
-                    f"{common} birdwatching real footage 4k",
+                    f"{common} singing calling mating dance nesting 4k",
                 ]
             )
         return base
@@ -812,6 +927,9 @@ class YouTubeScout:
         hd_info = pick_best_hd_stream_format(formats, max_height=1080)
         if hd_info is not None:
             self._hd_stream_cache[video_id] = hd_info
+        audio_info = pick_best_audio_stream_format(formats)
+        if audio_info is not None:
+            self._audio_stream_cache[video_id] = audio_info
 
         return ScoutCandidateMeta(
             video_id=video_id,
@@ -857,6 +975,9 @@ class YouTubeScout:
         hd_info = pick_best_hd_stream_format(info.get("formats") or [], max_height=max_height)
         if hd_info is not None:
             self._hd_stream_cache[video_id] = hd_info
+        audio_info = pick_best_audio_stream_format(info.get("formats") or [])
+        if audio_info is not None:
+            self._audio_stream_cache[video_id] = audio_info
         return hd_info
 
     async def _resolve_lowres_stream_url(
@@ -1185,6 +1306,29 @@ class YouTubeScout:
                 )
                 continue
 
+            # Zero-cost Stage 1 static/slideshow filter BEFORE building grid or calling Gemini Vision
+            is_static_vid, st_pairs, tot_pairs, st_reason = await asyncio.to_thread(
+                detect_stage1_static_slideshow,
+                [fp for _, fp in frames],
+            )
+            if is_static_vid:
+                safe_cleanup(job_dir / f"frames_{cand.video_id}")
+                self.db.add_log(
+                    "WARNING",
+                    "SCOUT",
+                    f"Blocked static/slideshow video [{cand.video_id}] ({st_reason}, {st_pairs}/{tot_pairs} pairs static) "
+                    f"before Vision call: {cand.title[:70]}",
+                )
+                self.db.record_processed_video(
+                    video_id=cand.video_id,
+                    species_id=species["id"],
+                    title=cand.title,
+                    clean_ratio=0.0,
+                    usable_seconds=0.0,
+                    verdict="static_rejected",
+                )
+                continue
+
             grid_path = job_dir / f"grid_{cand.video_id}.jpg"
             grid_web_url = f"/temp/{job_id}/grid_{cand.video_id}.jpg"
             _, frame_hashes = await asyncio.to_thread(
@@ -1321,59 +1465,96 @@ class YouTubeScout:
         pad_start: float,
         section_dur: float,
         out_base: Path,
+        audio_stream_url: Optional[str] = None,
+        audio_user_agent: Optional[str] = None,
         cancel_event: Optional[asyncio.Event] = None,
-    ) -> Optional[Path]:
-        """Fast single-resolve HTTP range-seek cut via FFmpeg (-c:v copy -an), bypassing repeated yt-dlp+Deno boots."""
+    ) -> tuple[Optional[Path], bool]:
+        """Fast single-resolve HTTP range-seek cut via FFmpeg (-c:v copy), optionally muxing synced audio for bird calls."""
         ext = "mp4" if stream_ext == "mp4" else "mkv"
         out_path = out_base.with_suffix(f".{ext}")
-        cmd: list[str] = [
-            resolve_binary_or_name("ffmpeg"),
-            "-y",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "5",
-        ]
-        if user_agent:
-            cmd.extend(["-user_agent", user_agent])
-        cmd.extend(
-            [
-                "-ss",
-                f"{pad_start:.2f}",
-                "-i",
-                stream_url,
-                "-t",
-                f"{section_dur:.2f}",
-                "-c:v",
-                "copy",
-                "-an",
-            ]
-        )
-        if ext == "mp4":
-            cmd.extend(["-movflags", "+faststart"])
-        cmd.append(str(out_path))
 
-        timeout_sec = max(65.0, section_dur * 2.2)
-        try:
-            rc, _, _ = await run_tracked_subprocess(
-                cmd,
-                timeout=timeout_sec,
-                cancel_event=cancel_event,
-            )
-        except TimeoutError:
+        async def _run_cut(with_audio: bool) -> Optional[Path]:
+            cmd: list[str] = [
+                resolve_binary_or_name("ffmpeg"),
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "5",
+            ]
+            if user_agent:
+                cmd.extend(["-user_agent", user_agent])
+            cmd.extend(["-ss", f"{pad_start:.2f}", "-i", stream_url])
+
+            if with_audio and audio_stream_url:
+                cmd.extend(
+                    [
+                        "-reconnect",
+                        "1",
+                        "-reconnect_streamed",
+                        "1",
+                        "-reconnect_delay_max",
+                        "5",
+                    ]
+                )
+                if audio_user_agent or user_agent:
+                    cmd.extend(["-user_agent", audio_user_agent or user_agent or ""])
+                cmd.extend(
+                    [
+                        "-ss",
+                        f"{pad_start:.2f}",
+                        "-i",
+                        audio_stream_url,
+                        "-t",
+                        f"{section_dur:.2f}",
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "1:a:0",
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "128k",
+                        "-shortest",
+                    ]
+                )
+            else:
+                cmd.extend(["-t", f"{section_dur:.2f}", "-c:v", "copy", "-an"])
+
+            if ext == "mp4":
+                cmd.extend(["-movflags", "+faststart"])
+            cmd.append(str(out_path))
+
+            timeout_sec = max(65.0, section_dur * 2.2)
+            try:
+                rc, _, _ = await run_tracked_subprocess(
+                    cmd,
+                    timeout=timeout_sec,
+                    cancel_event=cancel_event,
+                )
+            except TimeoutError:
+                safe_cleanup(out_path)
+                return None
+
+            if rc == 0 and out_path.exists() and out_path.stat().st_size > 32_768:
+                return out_path
             safe_cleanup(out_path)
             return None
 
-        if rc == 0 and out_path.exists() and out_path.stat().st_size > 32_768:
-            return out_path
-        safe_cleanup(out_path)
-        return None
+        if audio_stream_url:
+            muxed = await _run_cut(with_audio=True)
+            if muxed is not None:
+                return muxed, True
+        video_only = await _run_cut(with_audio=False)
+        return video_only, False
 
     async def download_approved_sections(
         self,
@@ -1424,6 +1605,23 @@ class YouTubeScout:
             f"bestvideo[height>=1080]"
         )
 
+        # Decide which selected clips should keep synced original YouTube audio for end-of-video natural bird-call showcase:
+        # 1. Every clip flagged by Vision as visibly singing/calling (has_bird_vocalization=True), PLUS
+        # 2. Up to 2 top-scoring showcase candidates (preferring social_courtship / closing_shot / hook_behavior) if none flagged.
+        audio_keep_indices: set[int] = {
+            i for i, c in enumerate(selected_clips) if getattr(c, "has_bird_vocalization", False)
+        }
+        if len(audio_keep_indices) < 2:
+            ranked_extra = sorted(
+                [i for i in range(len(selected_clips)) if i not in audio_keep_indices],
+                key=lambda i: (
+                    0 if selected_clips[i].action_tag in ("social_courtship", "closing_shot", "hook_behavior") else 1,
+                    -selected_clips[i].visual_quality_score,
+                ),
+            )
+            for idx_extra in ranked_extra[: max(0, 2 - len(audio_keep_indices))]:
+                audio_keep_indices.add(idx_extra)
+
         refresh_lock = asyncio.Lock()
         sem = asyncio.Semaphore(2)
         bot_gate_hit = False
@@ -1444,6 +1642,8 @@ class YouTubeScout:
             section_arg = f"*{pad_start:.2f}-{pad_end:.2f}"
             out_base = dl_dir / f"clip_{idx:02d}_{clip.video_id}"
             clip_file: Optional[Path] = None
+            want_audio = idx in audio_keep_indices
+            has_audio = False
 
             async with sem:
                 if bot_gate_hit:
@@ -1451,20 +1651,24 @@ class YouTubeScout:
 
                 # Fast Path: Direct FFmpeg HTTP range-seek stream-copy (0 extra yt-dlp/Deno boots!)
                 stream_info = resolved_streams.get(clip.video_id)
+                audio_info = self._audio_stream_cache.get(clip.video_id) if want_audio else None
                 if stream_info is not None:
+                    audio_note = "+orig-audio" if audio_info else ""
                     self.db.add_log(
                         "INFO",
                         "SCOUT",
                         f"Fast HD cut [{idx + 1}/{len(selected_clips)}] {clip.video_id} "
-                        f"({section_arg}, {section_dur:.1f}s, direct 1080p stream-copy, tag={clip.action_tag})...",
+                        f"({section_arg}, {section_dur:.1f}s, direct 1080p stream-copy{audio_note}, tag={clip.action_tag})...",
                     )
-                    clip_file = await self._download_clip_direct_ffmpeg(
+                    clip_file, has_audio = await self._download_clip_direct_ffmpeg(
                         stream_url=stream_info[0],
                         stream_ext=stream_info[1],
                         user_agent=stream_info[2],
                         pad_start=pad_start,
                         section_dur=section_dur,
                         out_base=out_base,
+                        audio_stream_url=audio_info[0] if audio_info else None,
+                        audio_user_agent=audio_info[2] if audio_info else None,
                         cancel_event=cancel_event,
                     )
                     # If cached Stage 1 URL expired, refresh ONCE per video_id and retry fast cut
@@ -1479,14 +1683,17 @@ class YouTubeScout:
                                     cancel_event=cancel_event,
                                 )
                         fresh_info = resolved_streams.get(clip.video_id)
+                        fresh_audio = self._audio_stream_cache.get(clip.video_id) if want_audio else None
                         if fresh_info is not None and fresh_info != stream_info:
-                            clip_file = await self._download_clip_direct_ffmpeg(
+                            clip_file, has_audio = await self._download_clip_direct_ffmpeg(
                                 stream_url=fresh_info[0],
                                 stream_ext=fresh_info[1],
                                 user_agent=fresh_info[2],
                                 pad_start=pad_start,
                                 section_dur=section_dur,
                                 out_base=out_base,
+                                audio_stream_url=fresh_audio[0] if fresh_audio else None,
+                                audio_user_agent=fresh_audio[2] if fresh_audio else None,
                                 cancel_event=cancel_event,
                             )
 
@@ -1581,6 +1788,9 @@ class YouTubeScout:
                 local_end_sec=round(local_end, 3),
                 source_start_sec=clip.start_sec,
                 source_end_sec=clip.end_sec,
+                behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
+                has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
+                has_audio_track=bool(has_audio),
             )
 
         results = await asyncio.gather(

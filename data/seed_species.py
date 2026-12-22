@@ -1,7 +1,8 @@
-"""Initial seeder (160 authentic wild bird & wild fowl species) and expansion utilities."""
+"""Initial seeder (160 authentic wild bird species — zero terrestrial ground fowl) and expansion utilities."""
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -9,7 +10,6 @@ from typing import Iterable, Sequence
 
 VALID_CATEGORIES: tuple[str, ...] = (
     "raptor",
-    "poultry",
     "exotic",
     "waterfowl",
     "songbird",
@@ -17,12 +17,60 @@ VALID_CATEGORIES: tuple[str, ...] = (
     "wader",
     "seabird",
     "parrot",
-    "flightless",
 )
 
-# 160 authentic wild bird and wild fowl species (16 per category)
+EXCLUDED_TERRESTRIAL_FOWL_CATEGORIES: tuple[str, ...] = (
+    "poultry",
+    "galliform",
+    "gamebird",
+    "ratite",
+    "flightless_land",
+)
+
+_TERRESTRIAL_FOWL_NAME_REGEX = re.compile(
+    r"\b(?:"
+    r"chicken|rooster|hen|chickens|broiler|poultry|junglefowl|jungle\s*fowl|"
+    r"turkey|brushturkey|brush[- ]turkey|guineafowl|guinea\s*fowl|"
+    r"pheasant|peafowl|peacock|peahen|quail|partridge|grouse|ptarmigan|"
+    r"capercaillie|francolin|tragopan|monal|megapode|malleefowl|tinamou|"
+    r"curassow|chachalaca|ostrich|emu|cassowary|rhea|kiwi|takahe|kakapo|"
+    r"bustard|ground\s+hornbill"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_TERRESTRIAL_FOWL_GENUS_REGEX = re.compile(
+    r"\b(?:"
+    r"gallus|meleagris|numida|acryllium|pavo|chrysolophus|argusianus|"
+    r"lophophorus|tragopan|centrocercus|tetrao|alectura|coturnix|"
+    r"perdix|alectoris|lagopus|struthio|dromaius|casuarius|rhea|apteryx|"
+    r"porphyrio\s+hochstetteri|strigops|bucorvus|ardeotis|otis\s+tarda"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_terrestrial_ground_fowl(
+    common_name: str,
+    scientific_name: str = "",
+    category: str = "",
+) -> bool:
+    """Return True for domestic poultry, wild galliforms, and flightless terrestrial land fowl (unggas darat)."""
+    cat = (category or "").strip().lower().replace(" ", "_")
+    if cat in EXCLUDED_TERRESTRIAL_FOWL_CATEGORIES:
+        return True
+    common = (common_name or "").strip()
+    sci = (scientific_name or "").strip()
+    if common and _TERRESTRIAL_FOWL_NAME_REGEX.search(common):
+        return True
+    if sci and _TERRESTRIAL_FOWL_GENUS_REGEX.search(sci):
+        return True
+    return False
+
+
+# 160 authentic wild bird species (20 per category across 8 categories; zero poultry / terrestrial ground fowl)
 SEED_SPECIES: list[tuple[str, str, str]] = [
-    # --- RAPTOR (16) ---
+    # --- RAPTOR (20) ---
     ("Harpy Eagle", "Harpia harpyja", "raptor"),
     ("Secretarybird", "Sagittarius serpentarius", "raptor"),
     ("Peregrine Falcon", "Falco peregrinus", "raptor"),
@@ -39,31 +87,18 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Crested Serpent Eagle", "Spilornis cheela", "raptor"),
     ("Wedge-tailed Eagle", "Aquila audax", "raptor"),
     ("Gyrfalcon", "Falco rusticolus", "raptor"),
-    # --- POULTRY / WILD GALLIFORMS (16) ---
-    ("Green Junglefowl", "Gallus varius", "poultry"),
-    ("Red Junglefowl", "Gallus gallus", "poultry"),
-    ("Indian Peafowl", "Pavo cristatus", "poultry"),
-    ("Green Peafowl", "Pavo muticus", "poultry"),
-    ("Golden Pheasant", "Chrysolophus pictus", "poultry"),
-    ("Lady Amherst's Pheasant", "Chrysolophus amherstiae", "poultry"),
-    ("Great Argus Pheasant", "Argusianus argus", "poultry"),
-    ("Himalayan Monal", "Lophophorus impejanus", "poultry"),
-    ("Temminck's Tragopan", "Tragopan temminckii", "poultry"),
-    ("Greater Sage-Grouse", "Centrocercus urophasianus", "poultry"),
-    ("Western Capercaillie", "Tetrao urogallus", "poultry"),
-    ("Wild Turkey", "Meleagris gallopavo", "poultry"),
-    ("Ocellated Turkey", "Meleagris ocellata", "poultry"),
-    ("Vulturine Guineafowl", "Acryllium vulturinum", "poultry"),
-    ("Helmeted Guineafowl", "Numida meleagris", "poultry"),
-    ("Australian Brushturkey", "Alectura lathami", "poultry"),
-    # --- EXOTIC (16) ---
+    ("White-bellied Sea Eagle", "Haliaeetus leucogaster", "raptor"),
+    ("American Kestrel", "Falco sparverius", "raptor"),
+    ("Black Kite", "Milvus migrans", "raptor"),
+    ("Eurasian Hobby", "Falco subbuteo", "raptor"),
+    # --- EXOTIC (20) ---
     ("Greater Bird-of-Paradise", "Paradisaea apoda", "exotic"),
     ("Wilson's Bird-of-Paradise", "Diphyllodes respublica", "exotic"),
     ("Superb Bird-of-Paradise", "Lophorina superba", "exotic"),
     ("King of Saxony Bird-of-Paradise", "Pteridophora alberti", "exotic"),
     ("Great Hornbill", "Buceros bicornis", "exotic"),
     ("Rhinoceros Hornbill", "Buceros rhinoceros", "exotic"),
-    ("Southern Ground Hornbill", "Bucorvus leadbeateri", "exotic"),
+    ("Common Kingfisher", "Alcedo atthis", "exotic"),
     ("Resplendent Quetzal", "Pharomachrus mocinno", "exotic"),
     ("Victoria Crowned Pigeon", "Goura victoria", "exotic"),
     ("Lilac-breasted Roller", "Coracias caudatus", "exotic"),
@@ -73,7 +108,11 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Andean Cock-of-the-Rock", "Rupicola peruvianus", "exotic"),
     ("Great Blue Turaco", "Corythaeola cristata", "exotic"),
     ("Sword-billed Hummingbird", "Ensifera ensifera", "exotic"),
-    # --- WATERFOWL (16) ---
+    ("European Bee-eater", "Merops apiaster", "exotic"),
+    ("Eurasian Hoopoe", "Upupa epops", "exotic"),
+    ("Ruby-throated Hummingbird", "Archilochus colubris", "exotic"),
+    ("Indian Roller", "Coracias benghalensis", "exotic"),
+    # --- WATERFOWL (20) ---
     ("Mandarin Duck", "Aix galericulata", "waterfowl"),
     ("Wood Duck", "Aix sponsa", "waterfowl"),
     ("Harlequin Duck", "Histrionicus histrionicus", "waterfowl"),
@@ -90,7 +129,11 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Northern Pintail", "Anas acuta", "waterfowl"),
     ("Long-tailed Duck", "Clangula hyemalis", "waterfowl"),
     ("Torrent Duck", "Merganetta armata", "waterfowl"),
-    # --- SONGBIRD (16) ---
+    ("Baikal Teal", "Sibirionetta formosa", "waterfowl"),
+    ("Smew", "Mergellus albellus", "waterfowl"),
+    ("Ruddy Shelduck", "Tadorna ferruginea", "waterfowl"),
+    ("Snow Goose", "Anser caerulescens", "waterfowl"),
+    # --- SONGBIRD (20) ---
     ("Superb Lyrebird", "Menura novaehollandiae", "songbird"),
     ("Satin Bowerbird", "Ptilonorhynchus violaceus", "songbird"),
     ("Vogelkop Bowerbird", "Amblyornis inornata", "songbird"),
@@ -107,7 +150,11 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Red-capped Manakin", "Ceratopipra mentalis", "songbird"),
     ("Three-wattled Bellbird", "Procnias tricarunculatus", "songbird"),
     ("Common Raven", "Corvus corax", "songbird"),
-    # --- OWL (16) ---
+    ("Baya Weaver", "Ploceus philippinus", "songbird"),
+    ("Common Nightingale", "Luscinia megarhynchos", "songbird"),
+    ("Barn Swallow", "Hirundo rustica", "songbird"),
+    ("Eurasian Wren", "Troglodytes troglodytes", "songbird"),
+    # --- OWL (20) ---
     ("Snowy Owl", "Bubo scandiacus", "owl"),
     ("Great Horned Owl", "Bubo virginianus", "owl"),
     ("Eurasian Eagle-Owl", "Bubo bubo", "owl"),
@@ -124,7 +171,11 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Northern Hawk Owl", "Surnia ulula", "owl"),
     ("Little Owl", "Athene noctua", "owl"),
     ("Verreaux's Eagle-Owl", "Bubo lacteus", "owl"),
-    # --- WADER (16) ---
+    ("Tawny Owl", "Strix aluco", "owl"),
+    ("Spotted Owl", "Strix occidentalis", "owl"),
+    ("Ural Owl", "Strix uralensis", "owl"),
+    ("Elf Owl", "Micrathene whitneyi", "owl"),
+    # --- WADER (20) ---
     ("Shoebill Stork", "Balaeniceps rex", "wader"),
     ("Marabou Stork", "Leptoptilos crumenifer", "wader"),
     ("Saddle-billed Stork", "Ephippiorhynchus senegalensis", "wader"),
@@ -141,7 +192,11 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Sunbittern", "Eurypyga helias", "wader"),
     ("African Jacana", "Actophilornis africanus", "wader"),
     ("Pied Avocet", "Recurvirostra avosetta", "wader"),
-    # --- SEABIRD (16) ---
+    ("Snowy Egret", "Egretta thula", "wader"),
+    ("Eurasian Oystercatcher", "Haematopus ostralegus", "wader"),
+    ("Black-winged Stilt", "Himantopus himantopus", "wader"),
+    ("White Stork", "Ciconia ciconia", "wader"),
+    # --- SEABIRD (20) ---
     ("Atlantic Puffin", "Fratercula arctica", "seabird"),
     ("Tufted Puffin", "Fratercula cirrhata", "seabird"),
     ("Wandering Albatross", "Diomedea exulans", "seabird"),
@@ -158,7 +213,11 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Great Cormorant", "Phalacrocorax carbo", "seabird"),
     ("Common Murre", "Uria aalge", "seabird"),
     ("Razorbill", "Alca torda", "seabird"),
-    # --- PARROT (16) ---
+    ("Emperor Penguin", "Aptenodytes forsteri", "seabird"),
+    ("King Penguin", "Aptenodytes patagonicus", "seabird"),
+    ("Adelie Penguin", "Pygoscelis adeliae", "seabird"),
+    ("Rockhopper Penguin", "Eudyptes chrysocome", "seabird"),
+    # --- PARROT (20) ---
     ("Hyacinth Macaw", "Anodorhynchus hyacinthinus", "parrot"),
     ("Scarlet Macaw", "Ara macao", "parrot"),
     ("Blue-and-yellow Macaw", "Ara ararauna", "parrot"),
@@ -166,7 +225,7 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Sulphur-crested Cockatoo", "Cacatua galerita", "parrot"),
     ("Major Mitchell's Cockatoo", "Cacatua leadbeateri", "parrot"),
     ("Kea", "Nestor notabilis", "parrot"),
-    ("Kakapo", "Strigops habroptilus", "parrot"),
+    ("Green-winged Macaw", "Ara chloropterus", "parrot"),
     ("Eclectus Parrot", "Eclectus roratus", "parrot"),
     ("Rainbow Lorikeet", "Trichoglossus moluccanus", "parrot"),
     ("African Grey Parrot", "Psittacus erithacus", "parrot"),
@@ -175,23 +234,10 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Rose-ringed Parakeet", "Psittacula krameri", "parrot"),
     ("Galah Cockatoo", "Eolophus roseicapilla", "parrot"),
     ("Golden Parakeet", "Guaruba guarouba", "parrot"),
-    # --- FLIGHTLESS (16) ---
-    ("Southern Cassowary", "Casuarius casuarius", "flightless"),
-    ("Northern Cassowary", "Casuarius unappendiculatus", "flightless"),
-    ("Common Ostrich", "Struthio camelus", "flightless"),
-    ("Emu", "Dromaius novaehollandiae", "flightless"),
-    ("Greater Rhea", "Rhea americana", "flightless"),
-    ("North Island Brown Kiwi", "Apteryx mantelli", "flightless"),
-    ("Great Spotted Kiwi", "Apteryx maxima", "flightless"),
-    ("Emperor Penguin", "Aptenodytes forsteri", "flightless"),
-    ("King Penguin", "Aptenodytes patagonicus", "flightless"),
-    ("Adelie Penguin", "Pygoscelis adeliae", "flightless"),
-    ("Gentoo Penguin", "Pygoscelis papua", "flightless"),
-    ("Chinstrap Penguin", "Pygoscelis antarcticus", "flightless"),
-    ("Rockhopper Penguin", "Eudyptes chrysocome", "flightless"),
-    ("Galapagos Penguin", "Spheniscus mendiculus", "flightless"),
-    ("Flightless Cormorant", "Nannopterum harrisi", "flightless"),
-    ("South Island Takahe", "Porphyrio hochstetteri", "flightless"),
+    ("Red-tailed Black Cockatoo", "Calyptorhynchus banksii", "parrot"),
+    ("Yellow-crowned Amazon", "Amazona ochrocephala", "parrot"),
+    ("Budgerigar", "Melopsittacus undulatus", "parrot"),
+    ("Blue-crowned Hanging Parrot", "Loriculus galgulus", "parrot"),
 ]
 
 
@@ -207,15 +253,16 @@ def normalize_category(category: str) -> str:
         "falcon": "raptor",
         "hawk": "raptor",
         "vulture": "raptor",
-        "galliform": "poultry",
-        "gamebird": "poultry",
-        "pheasant": "poultry",
-        "junglefowl": "poultry",
         "duck": "waterfowl",
         "goose": "waterfowl",
         "swan": "waterfowl",
         "tropical": "exotic",
+        "kingfisher": "exotic",
+        "hummingbird": "exotic",
+        "hornbill": "exotic",
         "passerine": "songbird",
+        "weaver": "songbird",
+        "swallow": "songbird",
         "wading": "wader",
         "shorebird": "wader",
         "heron": "wader",
@@ -223,11 +270,10 @@ def normalize_category(category: str) -> str:
         "crane": "wader",
         "pelagic": "seabird",
         "marine": "seabird",
+        "penguin": "seabird",
         "psittacine": "parrot",
         "macaw": "parrot",
         "cockatoo": "parrot",
-        "ratite": "flightless",
-        "penguin": "flightless",
     }
     return alias_map.get(cleaned, "exotic")
 
@@ -235,7 +281,7 @@ def normalize_category(category: str) -> str:
 def sanitize_species_batch(
     raw_items: Iterable[dict],
 ) -> list[tuple[str, str, str]]:
-    """Validate and sanitize a list of species dicts returned by Gemini expansion."""
+    """Validate and sanitize a list of species dicts returned by Gemini expansion (excluding ground fowl)."""
     valid_rows: list[tuple[str, str, str]] = []
     seen_common: set[str] = set()
     seen_sci: set[str] = set()
@@ -245,7 +291,13 @@ def sanitize_species_batch(
             continue
         common = " ".join(str(item.get("common_name", "")).strip().split())
         scientific = " ".join(str(item.get("scientific_name", "")).strip().split())
-        category = normalize_category(str(item.get("category", "exotic")))
+        raw_cat = str(item.get("category", "exotic")).strip()
+
+        # Strictly exclude poultry, wild galliforms, and flightless terrestrial ground fowl
+        if is_terrestrial_ground_fowl(common, scientific, raw_cat):
+            continue
+
+        category = normalize_category(raw_cat)
 
         # Must have non-empty common name and binomial scientific name (at least 2 tokens)
         if len(common) < 3 or len(scientific.split()) < 2:
@@ -308,11 +360,16 @@ def build_expansion_prompt(existing_names: Sequence[str], batch_size: int = 200)
     sample_existing = ", ".join(sample_list)
     categories_str = ", ".join(VALID_CATEGORIES)
     return (
-        f"Generate exactly {batch_size} additional authentic, real-world WILD bird and wild fowl "
-        f"species suitable for high-resolution nature wildlife documentaries. "
-        f"Do NOT include domestic pets, farm breeds, fictional birds, or duplicates.\n"
-        f"Current database already contains {len(existing_names)} species. Prioritize lesser-known "
-        f"and regionally diverse wild species (Africa, South America, Southeast Asia, Australasia, Eurasia, Americas).\n"
+        f"Generate exactly {batch_size} additional authentic, real-world WILD flying, soaring, singing, "
+        f"nesting, or marine bird species suitable for high-resolution nature wildlife documentaries. "
+        f"STRICTLY EXCLUDE domestic pets, farm breeds, poultry, wild galliforms/ground fowl "
+        f"(chickens, junglefowl, turkeys, guineafowl, pheasants, peafowl, grouse, quail, partridges, brushturkeys), "
+        f"flightless terrestrial land fowl (ostriches, emus, cassowaries, rheas, kiwis, takahe, kakapo), "
+        f"fictional birds, or duplicates.\n"
+        f"Favor visually expressive wild birds famous for rich behaviors (colony life, intricate nest building, "
+        f"feeding chicks, aerial hunting, courtship dancing, melodic singing/calling, or unique survival traits).\n"
+        f"Current database already contains {len(existing_names)} species. Prioritize regionally diverse wild birds "
+        f"(Africa, South America, Southeast Asia, Australasia, Eurasia, Americas).\n"
         f"Spread species evenly across these exact categories: {categories_str}.\n"
         f"Exclude every species in this existing list: {sample_existing}.\n"
         f"Return STRICT JSON as an object with a single key 'species' containing an array of objects, "

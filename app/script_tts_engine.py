@@ -272,6 +272,7 @@ class ScriptTTSEngine:
         hook_archetype: tuple[str, str],
         cta_angle: tuple[str, str],
         target_duration_sec: float = 80.0,
+        has_vocalization_showcase: bool = False,
     ) -> str:
         acts_spec = "\n".join(
             f"  {i + 1}. {tag}" for i, tag in enumerate(ACTION_TAGS)
@@ -282,6 +283,14 @@ class ScriptTTSEngine:
         min_words, max_words, min_seg_words, max_seg_words = compute_script_word_budget(dur)
         dur_low = max(42, int(round(dur - 4.0)))
         dur_high = min(90, int(round(dur + 4.0)))
+        vocal_ending_note = (
+            f"- NATURAL BIRD-CALL SHOWCASE ENDING: Just before the final Like & Subscribe CTA sentence in segment 6 ('closing_shot'), "
+            f"write a short evocative lead-in sentence inviting viewers to listen to the real wild call of {species['common_name']} "
+            f"(e.g., 'Now pause and listen closely to its unmistakable voice in the wild.'), followed by a period and then the separate final Like & Subscribe CTA sentence. "
+            f"(Our editor will insert pure natural bird song audio between those two sentences with zero voice-over!)\n"
+            if has_vocalization_showcase
+            else ""
+        )
         return (
             f"You are a master wildlife documentary writer crafting an intimate, captivating, warm "
             f"BBC Earth / David Attenborough style English narration for a 9:16 vertical mini-documentary.\n"
@@ -290,10 +299,15 @@ class ScriptTTSEngine:
             f"- {hook_guide}\n"
             f"- Make the first sentence of segment 1 ('hook_behavior') instantly gripping and specific to {species['common_name']} "
             f"(avoid generic openings like 'High above the canopy' or 'Meet the...').\n\n"
+            f"VIVID BEHAVIORAL STORYTELLING:\n"
+            f"- Highlight this wild bird's most extraordinary real behaviors across the 6 segments: gathering in colonies/flocks, "
+            f"crafty nest building & guarding eggs, feeding and raising chicks, precision hunting/foraging, breathtaking flight mastery, "
+            f"courtship dances & displays before mates, distinctive wild singing/calling, and unique survival wonders.\n\n"
             f"DYNAMIC LIKE & SUBSCRIBE CTA DIRECTION (style: {cta_name}):\n"
             f"- {cta_guide}\n"
-            f"- Weave a natural, warm, concise Like & Subscribe CTA directly into the final sentence of segment 6 ('closing_shot'), "
-            f"tailored specifically to {species['common_name']}.\n\n"
+            f"- Make the final sentence of segment 6 ('closing_shot') a clean, self-contained, warm Like & Subscribe CTA sentence "
+            f"tailored specifically to {species['common_name']}.\n"
+            f"{vocal_ending_note}\n"
             f"REQUIREMENTS:\n"
             f"- Language: English, evocative, biologically accurate, calm and warm storytelling tone.\n"
             f"- Total word count across all 6 segments MUST be strictly between {min_words} and {max_words} words "
@@ -330,6 +344,7 @@ class ScriptTTSEngine:
         species: dict[str, Any],
         *,
         target_duration_sec: float = 80.0,
+        has_vocalization_showcase: bool = False,
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
@@ -345,6 +360,7 @@ class ScriptTTSEngine:
             hook_archetype=hook_archetype,
             cta_angle=cta_angle,
             target_duration_sec=target_duration_sec,
+            has_vocalization_showcase=has_vocalization_showcase,
         )
         client = genai.Client(api_key=api_key)
 

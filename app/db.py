@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 from app import DB_PATH, OUTPUT_DIR, TEMP_DIR, local_today_str, safe_cleanup, utc_now_iso
-from data.seed_species import insert_species_rows, seed_species_if_empty
+from data.seed_species import (
+    SEED_SPECIES,
+    insert_species_rows,
+    is_terrestrial_ground_fowl,
+    seed_species_if_empty,
+)
 
 
 class DatabaseManager:
@@ -144,7 +149,7 @@ class DatabaseManager:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
 
     def seed_initial_species(self) -> int:
-        """Seed 160 initial authentic bird/fowl species if the species table is empty."""
+        """Seed 160 initial authentic wild bird species if the species table is empty."""
         with self._lock:
             conn = self._connect()
             try:
@@ -152,6 +157,58 @@ class DatabaseManager:
                 return added
             finally:
                 conn.close()
+
+    def sync_true_bird_species_pool(self) -> dict[str, int]:
+        """Exclude pending terrestrial ground fowl (unggas darat), migrate marine penguins to seabird, and add missing wild birds."""
+        excluded_count = 0
+        migrated_count = 0
+        added_count = 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                rows = conn.execute(
+                    "SELECT id, common_name, scientific_name, category, status FROM species"
+                ).fetchall()
+                for row in rows:
+                    sid = int(row["id"])
+                    common = str(row["common_name"] or "")
+                    sci = str(row["scientific_name"] or "")
+                    cat = str(row["category"] or "")
+                    st = str(row["status"] or "")
+                    if is_terrestrial_ground_fowl(common, sci, cat):
+                        if st in ("pending", "failed"):
+                            conn.execute(
+                                """
+                                UPDATE species
+                                SET status = 'skipped_excluded_fowl',
+                                    error_note = 'Excluded: terrestrial ground fowl (unggas darat non-burung)'
+                                WHERE id = ?
+                                """,
+                                (sid,),
+                            )
+                            excluded_count += 1
+                    elif cat == "flightless":
+                        conn.execute(
+                            "UPDATE species SET category = 'seabird' WHERE id = ?",
+                            (sid,),
+                        )
+                        migrated_count += 1
+
+                if rows:
+                    added_count = insert_species_rows(conn, SEED_SPECIES)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return {
+            "excluded_fowl": excluded_count,
+            "migrated_marine": migrated_count,
+            "added_wild_birds": added_count,
+        }
 
     def add_species_batch(self, rows: Sequence[tuple[str, str, str]]) -> int:
         """Insert additional species via INSERT OR IGNORE and return inserted count."""
@@ -230,28 +287,43 @@ class DatabaseManager:
                 conn.execute("BEGIN IMMEDIATE")
                 chosen = None
                 for cat in category_order:
-                    row = conn.execute(
+                    candidates = conn.execute(
                         """
                         SELECT * FROM species
                         WHERE status = 'pending' AND category = ?
                         ORDER BY attempts ASC, id ASC
-                        LIMIT 1
+                        LIMIT 20
                         """,
                         (cat,),
-                    ).fetchone()
-                    if row is not None:
-                        chosen = row
+                    ).fetchall()
+                    for row in candidates:
+                        if not is_terrestrial_ground_fowl(
+                            str(row["common_name"] or ""),
+                            str(row["scientific_name"] or ""),
+                            str(row["category"] or ""),
+                        ):
+                            chosen = row
+                            break
+                    if chosen is not None:
                         break
 
                 if chosen is None:
-                    chosen = conn.execute(
+                    candidates = conn.execute(
                         """
                         SELECT * FROM species
                         WHERE status = 'pending'
                         ORDER BY attempts ASC, id ASC
-                        LIMIT 1
+                        LIMIT 50
                         """
-                    ).fetchone()
+                    ).fetchall()
+                    for row in candidates:
+                        if not is_terrestrial_ground_fowl(
+                            str(row["common_name"] or ""),
+                            str(row["scientific_name"] or ""),
+                            str(row["category"] or ""),
+                        ):
+                            chosen = row
+                            break
 
                 if chosen is None:
                     conn.execute("COMMIT")

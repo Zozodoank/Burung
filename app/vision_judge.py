@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -56,6 +57,86 @@ ACTION_TAG_ALIASES: dict[str, str] = {
 }
 
 
+BEHAVIOR_HIGHLIGHTS: tuple[str, ...] = (
+    "colony_flocking",
+    "nest_eggs",
+    "feeding_chicks",
+    "hunting_foraging",
+    "flight_soaring",
+    "singing_calling",
+    "courtship_dance",
+    "unique_behavior",
+)
+
+BEHAVIOR_HIGHLIGHT_ALIASES: dict[str, str] = {
+    "colony": "colony_flocking",
+    "flock": "colony_flocking",
+    "flocking": "colony_flocking",
+    "gathering": "colony_flocking",
+    "nest": "nest_eggs",
+    "nesting": "nest_eggs",
+    "egg": "nest_eggs",
+    "eggs": "nest_eggs",
+    "incubat": "nest_eggs",
+    "chick": "feeding_chicks",
+    "parent": "feeding_chicks",
+    "fledgling": "feeding_chicks",
+    "baby": "feeding_chicks",
+    "feed": "feeding_chicks",
+    "hunt": "hunting_foraging",
+    "prey": "hunting_foraging",
+    "forag": "hunting_foraging",
+    "catch": "hunting_foraging",
+    "dive": "hunting_foraging",
+    "fish": "hunting_foraging",
+    "fly": "flight_soaring",
+    "flight": "flight_soaring",
+    "soar": "flight_soaring",
+    "hover": "flight_soaring",
+    "wing": "flight_soaring",
+    "sing": "singing_calling",
+    "song": "singing_calling",
+    "call": "singing_calling",
+    "chirp": "singing_calling",
+    "vocal": "singing_calling",
+    "hoot": "singing_calling",
+    "dance": "courtship_dance",
+    "court": "courtship_dance",
+    "display": "courtship_dance",
+    "mating": "courtship_dance",
+    "bower": "courtship_dance",
+    "unique": "unique_behavior",
+    "tool": "unique_behavior",
+    "bath": "unique_behavior",
+    "mimic": "unique_behavior",
+}
+
+
+def normalize_behavior_highlights(raw_behaviors: Any) -> tuple[str, ...]:
+    """Normalize raw behavior highlight labels into canonical golden wild-bird behavior tags."""
+    if isinstance(raw_behaviors, str):
+        items = [s.strip() for s in re.split(r"[,;/]+", raw_behaviors) if s.strip()]
+    elif isinstance(raw_behaviors, (list, tuple)):
+        items = [str(s).strip() for s in raw_behaviors if str(s).strip()]
+    else:
+        return ()
+
+    out: list[str] = []
+    for raw in items:
+        low = raw.lower().replace("-", "_").replace(" ", "_")
+        mapped: Optional[str] = None
+        if low in BEHAVIOR_HIGHLIGHTS:
+            mapped = low
+        else:
+            for key, canonical in BEHAVIOR_HIGHLIGHT_ALIASES.items():
+                if key in low:
+                    mapped = canonical
+                    break
+        if mapped and mapped not in out:
+            out.append(mapped)
+    return tuple(out)
+
+
 @dataclass
 class UsableClip:
     video_id: str
@@ -65,6 +146,8 @@ class UsableClip:
     end_sec: float
     action_tag: str
     visual_quality_score: float
+    behavior_highlights: tuple[str, ...] = ()
+    has_bird_vocalization: bool = False
 
     @property
     def duration(self) -> float:
@@ -80,6 +163,8 @@ class UsableClip:
             "duration": round(self.duration, 2),
             "action_tag": self.action_tag,
             "visual_quality_score": round(self.visual_quality_score, 2),
+            "behavior_highlights": list(self.behavior_highlights),
+            "has_bird_vocalization": bool(self.has_bird_vocalization),
         }
 
 
@@ -126,9 +211,11 @@ class FrameAuditVerdict:
     has_human: bool = False
     has_text_or_graphic: bool = False
     is_ai_or_cgi: bool = False
+    is_static_photo: bool = False
     has_bird: bool = True
     has_bird_face: bool = True
     face_cropped: bool = False
+    cut_mid_action: bool = False
     reason: str = ""
 
 
@@ -176,6 +263,272 @@ def is_blank_or_dark_frame(frame_path: Path) -> bool:
             return mean_val < 12.0 or std_val < 8.0
     except Exception:
         return True
+
+
+@dataclass(frozen=True)
+class MotionMetrics:
+    """Raw and rigid-aligned (scale + translation) pixel residual statistics between two frames."""
+
+    raw_mad: float
+    raw_p95: float
+    raw_p99: float
+    aligned_mad: float
+    aligned_p95: float
+    aligned_p99: float
+    scale: float = 1.0
+    dx: float = 0.0
+    dy: float = 0.0
+
+
+def _load_motion_gray_pil(path: Path, max_dim: int = 120) -> Image.Image:
+    resampling = getattr(Image, "Resampling", Image).BILINEAR
+    with Image.open(path) as im:
+        g = im.convert("L")
+        w, h = g.size
+        scale = max_dim / float(max(1, w, h))
+        nw = max(48, int(round(w * scale)))
+        nh = max(48, int(round(h * scale)))
+        return g.resize((nw, nh), resampling)
+
+
+def _phase_shift_subpixel(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """Estimate sub-pixel global translation (dy, dx) via Hanning-windowed FFT phase correlation."""
+    h, w = a.shape
+    win = np.outer(np.hanning(h), np.hanning(w)).astype(np.float32)
+    fa = np.fft.rfft2((a - a.mean()) * win)
+    fb = np.fft.rfft2((b - b.mean()) * win)
+    cps = fa * np.conj(fb)
+    cps /= np.abs(cps) + 1e-6
+    corr = np.fft.irfft2(cps, s=(h, w))
+    py, px = np.unravel_index(int(np.argmax(corr)), corr.shape)
+
+    def _quad(m: float, c: float, p: float) -> float:
+        denom = m - 2.0 * c + p
+        return 0.5 * (m - p) / denom if abs(denom) > 1e-6 else 0.0
+
+    sy = _quad(float(corr[(py - 1) % h, px]), float(corr[py, px]), float(corr[(py + 1) % h, px]))
+    sx = _quad(float(corr[py, (px - 1) % w]), float(corr[py, px]), float(corr[py, (px + 1) % w]))
+    dy = float(py if py <= h // 2 else py - h) + max(-0.5, min(0.5, sy))
+    dx = float(px if px <= w // 2 else px - w) + max(-0.5, min(0.5, sx))
+    return dy, dx
+
+
+def _warp_motion_stats(
+    a: np.ndarray,
+    b_im: Image.Image,
+    scale: float,
+    dx: float,
+    dy: float,
+) -> tuple[float, float, float]:
+    """Warp frame B by isotropic scale + translation into frame A and measure interior residuals."""
+    resampling = getattr(Image, "Resampling", Image).BILINEAR
+    affine = getattr(Image, "Transform", Image).AFFINE
+    h, w = a.shape
+    cx, cy = w / 2.0, h / 2.0
+    tx = cx * (1.0 - scale) + dx
+    ty = cy * (1.0 - scale) + dy
+    warped = b_im.transform(
+        (w, h),
+        affine,
+        (scale, 0.0, tx, 0.0, scale, ty),
+        resample=resampling,
+    )
+    wb = np.asarray(warped, dtype=np.float32)
+
+    pad = 4
+    xs = np.arange(w, dtype=np.float32)
+    ys = np.arange(h, dtype=np.float32)
+    src_x = scale * xs + tx
+    src_y = scale * ys + ty
+    vx = (xs >= pad) & (xs <= w - 1 - pad) & (src_x >= pad) & (src_x <= w - 1 - pad)
+    vy = (ys >= pad) & (ys <= h - 1 - pad) & (src_y >= pad) & (src_y <= h - 1 - pad)
+    if int(vx.sum()) < w * 0.5 or int(vy.sum()) < h * 0.5:
+        return 999.0, 999.0, 999.0
+
+    sub_a = a[np.ix_(vy, vx)]
+    sub_b = wb[np.ix_(vy, vx)]
+    delta = sub_a - sub_b
+    # Absorb tiny global luminance/codec drift (<= 4 gray levels) while preserving real object/bird motion
+    diff = np.abs(delta - float(np.clip(float(delta.mean()), -4.0, 4.0)))
+    return float(diff.mean()), float(np.percentile(diff, 95)), float(np.percentile(diff, 99))
+
+
+def compute_frame_motion_metrics(
+    path_a: Path,
+    path_b: Path,
+    *,
+    max_dim: int = 120,
+) -> MotionMetrics:
+    """Measure raw and rigid pan/zoom-aligned residuals to separate real wildlife video from still/Ken-Burns photos."""
+    resampling = getattr(Image, "Resampling", Image).BILINEAR
+    affine = getattr(Image, "Transform", Image).AFFINE
+
+    im_a = _load_motion_gray_pil(path_a, max_dim=max_dim)
+    im_b = _load_motion_gray_pil(path_b, max_dim=max_dim)
+    if im_b.size != im_a.size:
+        im_b = im_b.resize(im_a.size, resampling)
+
+    a = np.asarray(im_a, dtype=np.float32)
+    raw = _warp_motion_stats(a, im_b, 1.0, 0.0, 0.0)
+
+    # Fast path #1: unmistakably frozen still image / freeze-frame (< 1ms)
+    if raw[0] <= 1.65 and raw[1] <= 5.5 and raw[2] <= 12.5:
+        return MotionMetrics(raw[0], raw[1], raw[2], raw[0], raw[1], raw[2], 1.0, 0.0, 0.0)
+
+    # Fast path #2: tiny global change with localized p95/p99 spike -> genuine small bird movement on a tripod
+    if raw[0] < 2.2:
+        return MotionMetrics(raw[0], raw[1], raw[2], raw[0], raw[1], raw[2], 1.0, 0.0, 0.0)
+
+    best = raw
+    best_sc, best_dx, best_dy = 1.0, 0.0, 0.0
+    h, w = a.shape
+    cx, cy = w / 2.0, h / 2.0
+    max_dy, max_dx = h * 0.24, w * 0.24
+
+    # Coarse rigid search over pan + zoom scales (catches Ken Burns pan, zoom, and combined pan+zoom)
+    for sc in (1.0, 0.94, 0.97, 1.03, 1.06, 0.91, 1.09, 0.88, 1.12):
+        bs_im = (
+            im_b
+            if sc == 1.0
+            else im_b.transform(
+                (w, h),
+                affine,
+                (sc, 0.0, cx * (1.0 - sc), 0.0, sc, cy * (1.0 - sc)),
+                resample=resampling,
+            )
+        )
+        bs = np.asarray(bs_im, dtype=np.float32)
+        dy0, dx0 = _phase_shift_subpixel(a, bs)
+        for sgn in (1.0, -1.0):
+            cdy, cdx = sgn * dy0 * sc, sgn * dx0 * sc
+            if abs(cdy) <= max_dy and abs(cdx) <= max_dx:
+                st = _warp_motion_stats(a, im_b, sc, cdx, cdy)
+                if st[0] < best[0]:
+                    best = st
+                    best_sc, best_dx, best_dy = sc, cdx, cdy
+        if sc != 1.0:
+            st0 = _warp_motion_stats(a, im_b, sc, 0.0, 0.0)
+            if st0[0] < best[0]:
+                best = st0
+                best_sc, best_dx, best_dy = sc, 0.0, 0.0
+        if best[0] <= 1.5 and best[2] <= 12.0:
+            break
+
+    # Sub-pixel coordinate refinement ONLY when coarse rigid match looks plausibly Ken-Burns-like
+    if best[0] <= 6.2:
+        sc, dx, dy = best_sc, best_dx, best_dy
+        for step_s, step_p in ((0.015, 0.75), (0.005, 0.25)):
+            for _ in range(3):
+                improved = False
+                for ds in (-step_s, step_s):
+                    cs = sc + ds
+                    if 0.82 <= cs <= 1.20:
+                        st = _warp_motion_stats(a, im_b, cs, dx, dy)
+                        if st[0] + 1e-4 < best[0]:
+                            best, sc, improved = st, cs, True
+                for ddx in (-step_p, step_p):
+                    st = _warp_motion_stats(a, im_b, sc, dx + ddx, dy)
+                    if st[0] + 1e-4 < best[0]:
+                        best, dx, improved = st, dx + ddx, True
+                for ddy in (-step_p, step_p):
+                    st = _warp_motion_stats(a, im_b, sc, dx, dy + ddy)
+                    if st[0] + 1e-4 < best[0]:
+                        best, dy, improved = st, dy + ddy, True
+                if not improved:
+                    break
+        best_sc, best_dx, best_dy = sc, dx, dy
+
+    return MotionMetrics(
+        raw_mad=raw[0],
+        raw_p95=raw[1],
+        raw_p99=raw[2],
+        aligned_mad=best[0],
+        aligned_p95=best[1],
+        aligned_p99=best[2],
+        scale=best_sc,
+        dx=best_dx,
+        dy=best_dy,
+    )
+
+
+def is_frame_pair_static_or_ken_burns(path_a: Path, path_b: Path) -> tuple[bool, str]:
+    """Return (True, reason) when two frames depict a frozen still photo or Ken Burns pan/zoom still photo."""
+    if not path_a.exists() or not path_b.exists():
+        return False, ""
+    try:
+        m = compute_frame_motion_metrics(path_a, path_b)
+    except Exception:
+        return False, ""
+
+    # 1. Exact/near-exact frozen still photograph or freeze-frame
+    if m.raw_mad <= 1.65 and m.raw_p95 <= 5.5 and m.raw_p99 <= 12.5:
+        return True, "frozen_still_photo"
+
+    # 2. Ken Burns pan / zoom / pan+zoom still photograph:
+    #    Entire image moves by one rigid global scale+shift with zero independent bird/foliage motion.
+    ratio = m.aligned_mad / max(0.1, m.raw_mad)
+    moved_rigid = abs(m.scale - 1.0) >= 0.008 or math.hypot(m.dx, m.dy) >= 0.75
+    if moved_rigid and (
+        (m.aligned_mad <= 2.35 and m.aligned_p95 <= 9.5 and m.aligned_p99 <= 24.0 and ratio <= 0.42)
+        or (m.aligned_mad <= 1.85 and m.aligned_p95 <= 7.0 and m.aligned_p99 <= 15.0 and ratio <= 0.75)
+    ):
+        return True, "ken_burns_still_photo"
+
+    return False, ""
+
+
+def detect_static_frames_in_sequence(
+    frame_paths: Sequence[Path],
+) -> tuple[dict[int, str], int, int]:
+    """Scan consecutive frames from one continuous clip and flag every frame inside a static or Ken Burns span."""
+    n = len(frame_paths)
+    if n < 2:
+        return {}, 0, 0
+
+    static_reasons: dict[int, str] = {}
+    static_pairs = 0
+    total_pairs = n - 1
+
+    for idx in range(total_pairs):
+        is_static, reason = is_frame_pair_static_or_ken_burns(frame_paths[idx], frame_paths[idx + 1])
+        if is_static:
+            static_pairs += 1
+            static_reasons.setdefault(idx, reason)
+            static_reasons[idx + 1] = reason
+
+    return static_reasons, static_pairs, total_pairs
+
+
+def detect_stage1_static_slideshow(
+    frame_paths: Sequence[Path],
+) -> tuple[bool, int, int, str]:
+    """Zero-cost Stage 1 detector catching single-still-photo videos and slow photo slideshows before Vision calls."""
+    reasons, static_pairs, total_pairs = detect_static_frames_in_sequence(frame_paths)
+    if total_pairs >= 6 and static_pairs >= 6 and (static_pairs / float(total_pairs)) >= 0.55:
+        dominant = "ken_burns_still_photo" if "ken_burns_still_photo" in reasons.values() else "frozen_still_photo"
+        return True, static_pairs, total_pairs, dominant
+    return False, static_pairs, total_pairs, ""
+
+
+def is_rendered_shot_static(frame_paths: Sequence[Path]) -> tuple[bool, str]:
+    """Zero-cost Final Shot Gate check rejecting any rendered shot with frozen still frames or Ken Burns photos."""
+    valid = [p for p in frame_paths if p.exists()]
+    if len(valid) < 2:
+        return False, ""
+
+    # Check every consecutive interval (start->mid, mid->end) so even a half-shot freeze or multi-slide cut is caught
+    for a, b in zip(valid, valid[1:]):
+        is_static, reason = is_frame_pair_static_or_ken_burns(a, b)
+        if is_static:
+            return True, reason
+
+    # Also check full span (start->end) to catch ultra-slow drift/looping freeze across the whole shot
+    if len(valid) >= 3:
+        is_static, reason = is_frame_pair_static_or_ken_burns(valid[0], valid[-1])
+        if is_static:
+            return True, reason
+
+    return False, ""
 
 
 def _load_badge_font(size: int = 20) -> ImageFont.ImageFont:
@@ -885,6 +1238,20 @@ def sanitize_vision_payload(
                 quality = 7.5
             quality = max(1.0, min(10.0, quality))
 
+            behaviors = normalize_behavior_highlights(
+                item.get("behaviors") or item.get("behavior_highlights")
+            )
+            has_vocal = bool(
+                item.get("is_singing_clip", False)
+                or item.get("has_bird_vocalization", False)
+                or ("singing_calling" in behaviors)
+            )
+            if has_vocal and "singing_calling" not in behaviors:
+                behaviors = (*behaviors, "singing_calling")
+            # Prioritize dynamic wild behaviors (nesting, chicks, colonies, dancing, hunting, flight, singing)
+            if behaviors:
+                quality = min(10.0, round(quality + min(0.6, 0.25 * len(behaviors)), 2))
+
             parsed.append(
                 UsableClip(
                     video_id=video_id,
@@ -894,6 +1261,8 @@ def sanitize_vision_payload(
                     end_sec=end_sec,
                     action_tag=action_tag,
                     visual_quality_score=quality,
+                    behavior_highlights=behaviors,
+                    has_bird_vocalization=has_vocal,
                 )
             )
 
@@ -917,6 +1286,8 @@ def sanitize_vision_payload(
                         end_sec=clip.end_sec,
                         action_tag=clip.action_tag,
                         visual_quality_score=clip.visual_quality_score,
+                        behavior_highlights=clip.behavior_highlights,
+                        has_bird_vocalization=clip.has_bird_vocalization,
                     )
                 )
         else:
@@ -1005,8 +1376,19 @@ class VisionJudge:
             f"0. AI-GENERATED / CGI / SYNTHETIC VIDEO (STRICTLY FORBIDDEN — HIGHEST PRIORITY): REJECT THE ENTIRE VIDEO immediately if EVEN ONE panel looks AI-generated (Veo, Sora, Kling, Runway, Hailuo, Midjourney, etc.), CGI, 3D-rendered, or animated! Watch closely for: plastic/waxy/airbrushed/painterly feathers, bark, or foliage; overly glossy glowing HDR 'AI sheen' lighting; unnaturally smooth ripples/water reflections or bird standing ON TOP of water; deformed/extra toes/talons, melting/warping beaks or feathers, cartoonish/glowing eyes; biologically IMPOSSIBLE habitat (e.g., an Arctic ground-nesting Snowy Owl in a green mossy tree hole); or shifting inconsistent plumage/proportions across panels. ONLY authentic real-world wildlife camera footage is allowed!\n"
             f"1. HUMANS: ANY human face, partial face, presenter, wildlife photographer, host, hat, hand, finger, arm, shoulder, body, clothing, camera strap, or person in the background.\n"
             f"2. TEXT / GRAPHICS / OVERLAYS: ANY hardcoded text, letters, numbers, captions, subtitles, title cards, lower-third bars, channel logos, watermarks, subscribe icons, timestamps, maps, diagrams, OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the 9:16 frame (ignore ONLY our own cyan top-left [MM:SS] stamp).\n"
-            f"3. CAPTIVITY / ARTIFICIAL: Metal cages, wire mesh, aviary netting, fences, metal poles/stakes, concrete enclosures, feeding bowls/dishes, zoos, buildings, patios, or domestic backyard/farm yards.\n"
-            f"4. NON-BIRD / MISSING FACE / DEFECTIVE: Black screens, fade-to-black, solid cards, coins/objects, empty leaves/forest with NO bird visible, wrong species, shots showing ONLY claws/talons/feet/wings/tail/back without a clearly visible bird head/face (eye & beak), bird head/face cut off by frame edges, split-screens, borders, or heavy motion blur.\n\n"
+            f"3. CAPTIVITY / ARTIFICIAL / TERRESTRIAL POULTRY: Metal cages, wire mesh, aviary netting, fences, metal poles/stakes, concrete enclosures, feeding bowls/dishes, zoos, buildings, patios, domestic backyard/farm yards, OR domestic/terrestrial ground poultry (chickens, roosters, turkeys, guineafowl, ostriches, emus, farm fowl).\n"
+            f"4. STATIC PHOTOS / NON-BIRD / MISSING FACE / DEFECTIVE: STILL PHOTOGRAPHS, photo slideshows, Ken Burns pan/zoom still-image galleries, framed/bordered pictures, freeze-frames, black screens, fade-to-black, solid cards, coins/objects, empty leaves/forest with NO bird visible, wrong species, shots showing ONLY claws/talons/feet/wings/tail/back without a clearly visible bird head/face (eye & beak), bird head/face cut off by frame edges, split-screens, borders, or heavy motion blur. ONLY genuine live-action moving wildlife video footage is allowed!\n\n"
+            f"CINEMATIC WILDLIFE BEHAVIOR PRIORITY (ACTIVELY PREFER & SCORE HIGHER):\n"
+            f"- Score 8.5..10.0 for vivid, captivating natural bird behaviors:\n"
+            f"    * colony_flocking: gathering in a wild colony or synchronized flock\n"
+            f"    * nest_eggs: building/weaving a nest, carrying twigs/mud, incubating or guarding eggs\n"
+            f"    * feeding_chicks: feeding baby chicks, brooding, sheltering, or raising fledglings\n"
+            f"    * hunting_foraging: hunting, diving, catching prey, foraging, cracking nuts/nectar\n"
+            f"    * flight_soaring: soaring, hovering, swooping, dramatic takeoff/landing, aerial display\n"
+            f"    * singing_calling: clearly singing, chirping, hooting, or calling (beak open, throat puffed/vibrating -> set is_singing_clip = true!)\n"
+            f"    * courtship_dance: dancing before a mate, plumage fan/feather display, bowing, bower building\n"
+            f"    * unique_behavior: tool use, bathing, mimicry, camouflage, or extraordinary wild traits\n"
+            f"- Score 4.5..6.5 for passive motionless perching with little action. Always prioritize dynamic behavior spans!\n\n"
             f"STRICT TIMELINE RULES:\n"
             f"- If ANY panel is AI-generated, CGI, or synthetic, set is_ai_generated to true, clean_percentage to 0, and usable_clips to [].\n"
             f"- If a persistent watermark, text overlay, or audio waveform bar appears across >= 25% of panels, set clean_percentage to 0 and usable_clips to [].\n"
@@ -1019,7 +1401,9 @@ class VisionJudge:
             f"    * end_sec - start_sec >= {self.min_continuous_clip_sec:.1f} seconds\n"
             f"    * 0 <= start_sec < end_sec <= {video_duration:.1f}\n"
             f"    * action_tag MUST be one of: {tags_str}\n"
-            f"    * visual_quality_score: number 1.0..10.0\n"
+            f"    * visual_quality_score: number 1.0..10.0 (8.5..10.0 for rich behaviors above, 4.5..6.5 for idle perching)\n"
+            f"    * behaviors: array of matching behavior tags from [colony_flocking, nest_eggs, feeding_chicks, hunting_foraging, flight_soaring, singing_calling, courtship_dance, unique_behavior] (empty array if plain perch)\n"
+            f"    * is_singing_clip: boolean — true ONLY if the bird is visibly singing, calling, or vocalizing with open beak / puffed throat\n"
             f"Return JSON object with exact keys: is_ai_generated, clean_percentage, reject_reasons, usable_clips."
         )
 
@@ -1247,6 +1631,7 @@ class VisionJudge:
         tile_count: int,
         *,
         frame_aspect: str = "9:16",
+        check_action_completion: bool = False,
     ) -> str:
         cols = min(4, max(1, tile_count))
         rows = max(1, min(4, (tile_count + cols - 1) // cols))
@@ -1265,6 +1650,17 @@ class VisionJudge:
         else:
             orient = "vertical 9:16"
 
+        action_rule = (
+            "- cut_mid_action = true ONLY if the frame is frozen right in the middle of an UNFINISHED dramatic climax "
+            "(e.g., an eagle/raptor's talons plunging into water/splash without yet lifting the fish/prey out of the water, "
+            "a bird mid-strike/lunge at prey before gripping or catching it, or a bird mid-splash/impact). "
+            "Set cut_mid_action = false for steady flight, perching, swimming, walking, or actions already completed. "
+            "IMPORTANT: cut_mid_action does NOT make clean = false.\n"
+            if check_action_completion
+            else ""
+        )
+        action_example = ', "cut_mid_action": false' if check_action_completion else ""
+
         return (
             f"You are a ZERO-TOLERANCE quality & framing gate auditing a {cols}-column x {rows}-row grid of {tile_count} {orient} video frames "
             f"separated by wide black borders (tiles 1 to {tile_count} strictly in reading order: {row_map}) "
@@ -1281,7 +1677,7 @@ class VisionJudge:
             f"wildlife photographer, hat, hand, arm, shoulder, shirt/clothing, camera strap, or human silhouette ANYWHERE in the tile.\n"
             f"- has_text_or_graphic = true if there is ANY text, letters, words, numbers, hardcoded subtitles, captions, "
             f"lower-third titles, channel logos, watermarks, subscribe badges, timestamps, coins, maps, diagrams, "
-            f"split-screen borders, OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the tile.\n"
+            f"photo-frame/slideshow borders, picture-in-picture photo cards, split-screen borders, OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the tile.\n"
             f"- has_bird = true ONLY if a real wild bird (not AI/CGI, not a coin, object, empty foliage, or black screen) is clearly visible "
             f"in natural wild habitat (NOT in a metal cage, wire mesh, aviary, feeding bowl, or domestic farm yard).\n"
             f"- has_bird_face = true ONLY if the MAIN wild bird's HEAD/FACE (clearly recognizable head with visible eye and beak/face) "
@@ -1291,12 +1687,13 @@ class VisionJudge:
             f"by ANY of the 4 black borders (left, right, top, or bottom) of the tile, OR if the shot is zoomed in so tightly that "
             f"the primary bird's face/head is clipped at the edges. Even if one eye and beak remain visible, if the back of the main bird's head or beak tip "
             f"is sliced or touching an edge, face_cropped MUST be true! IMPORTANT: Do NOT set face_cropped = true when only the bird's tail, wings, legs, or back feathers touch an edge while the full head/face is uncropped; in flock shots, judge only the main foreground bird.\n"
+            f"{action_rule}"
             f"- clean = true ONLY if is_ai_or_cgi is false AND has_human is false AND has_text_or_graphic is false AND has_bird is true "
             f"AND has_bird_face is true AND face_cropped is false AND the frame is sharp/usable.\n"
             f"- When in ANY doubt at all (especially if a frame looks slightly AI-generated or synthetic), set clean = false.\n"
             f"- Keep JSON ultra-compact: set \"reason\": \"\" (empty string) for EVERY tile with clean = true, and <= 6 words for rejected tiles.\n\n"
             f"Return STRICT JSON object with key 'tiles' as a JSON ARRAY containing {tile_count} objects (tile 1 through {tile_count}):\n"
-            f'{{"tiles": [{{"tile": 1, "clean": true, "is_ai_or_cgi": false, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "has_bird_face": true, "face_cropped": false, "reason": ""}}]}}'
+            f'{{"tiles": [{{"tile": 1, "clean": true, "is_ai_or_cgi": false, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "has_bird_face": true, "face_cropped": false{action_example}, "reason": ""}}]}}'
         )
 
     @staticmethod
@@ -1362,6 +1759,7 @@ class VisionJudge:
             has_bird = bool(item.get("has_bird", False))
             has_bird_face = bool(item.get("has_bird_face", False)) if require_bird_face else True
             face_cropped = bool(item.get("face_cropped", False))
+            cut_mid_action = bool(item.get("cut_mid_action", False))
             declared_clean = bool(item.get("clean", False))
             is_clean = (
                 declared_clean
@@ -1400,6 +1798,7 @@ class VisionJudge:
                     has_bird=has_bird,
                     has_bird_face=has_bird_face,
                     face_cropped=face_cropped,
+                    cut_mid_action=cut_mid_action,
                     reason=reason,
                 )
             )
@@ -1414,21 +1813,34 @@ class VisionJudge:
         audit_label: str = "audit",
         batch_size: int = 16,
         frame_aspect: str = "9:16",
+        check_action_completion: bool = False,
+        pre_rejected_reasons: Optional[dict[int, str]] = None,
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
     ) -> list[FrameAuditVerdict]:
-        """Run local blank/dark filter + batched 4x4 fail-closed Gemini Vision audit across all frames."""
+        """Run local static/blank filters + batched 4x4 fail-closed Gemini Vision audit across remaining frames."""
         total = len(frame_paths)
         if total == 0:
             return []
 
         results: list[Optional[FrameAuditVerdict]] = [None] * total
         pending_indices: list[int] = []
+        pre_rej = pre_rejected_reasons or {}
 
-        # Local zero-cost pass: reject missing or solid-black/blank transition frames immediately
+        # Local zero-cost pass: skip pre-flagged static/Ken-Burns frames and missing/solid-black frames immediately
         for idx, fp in enumerate(frame_paths):
-            if not fp.exists() or await asyncio.to_thread(is_blank_or_dark_frame, fp):
+            if idx in pre_rej:
+                results[idx] = FrameAuditVerdict(
+                    index=idx,
+                    clean=False,
+                    is_static_photo=True,
+                    has_bird=True,
+                    has_bird_face=True,
+                    face_cropped=False,
+                    reason=pre_rej[idx],
+                )
+            elif not fp.exists() or await asyncio.to_thread(is_blank_or_dark_frame, fp):
                 results[idx] = FrameAuditVerdict(
                     index=idx,
                     clean=False,
@@ -1469,6 +1881,7 @@ class VisionJudge:
                 species,
                 len(chunk_paths),
                 frame_aspect=frame_aspect,
+                check_action_completion=check_action_completion,
             )
             image_bytes = sheet_path.read_bytes()
             attempt_counter = {"n": 0}
@@ -1526,6 +1939,7 @@ class VisionJudge:
                     has_bird=v.has_bird,
                     has_bird_face=v.has_bird_face,
                     face_cropped=v.face_cropped,
+                    cut_mid_action=v.cut_mid_action,
                     reason=v.reason,
                 )
 
@@ -1820,10 +2234,57 @@ class VisionJudge:
         if not all_frame_paths:
             return []
 
+        # Local zero-cost motion pre-filter: detect frozen still photos & Ken Burns pan/zoom slideshows BEFORE Gemini Vision
+        def _scan_static_clips() -> tuple[dict[int, str], dict[str, int], dict[str, int]]:
+            global_static: dict[int, str] = {}
+            v_static_pairs: dict[str, int] = {}
+            v_total_pairs: dict[str, int] = {}
+            for c_idx, entries in clip_frame_meta:
+                vid = downloaded_clips[c_idx].video_id
+                seq_paths = [all_frame_paths[g_idx] for _, g_idx in entries]
+                local_reasons, st_pairs, tot_pairs = detect_static_frames_in_sequence(seq_paths)
+                v_static_pairs[vid] = v_static_pairs.get(vid, 0) + st_pairs
+                v_total_pairs[vid] = v_total_pairs.get(vid, 0) + tot_pairs
+                for local_k, reason in local_reasons.items():
+                    global_static[entries[local_k][1]] = reason
+            return global_static, v_static_pairs, v_total_pairs
+
+        static_pre_rejected, vid_static_pairs, vid_total_pairs = await asyncio.to_thread(_scan_static_clips)
+
+        # Whole-video static/slideshow quarantine: if >= 45% of 2s pairs (and >= 4 pairs) are dead photos/Ken Burns,
+        # reject ALL clips from that video_id before spending a single Gemini Vision token on it.
+        static_quarantined_vids: set[str] = {
+            vid
+            for vid, st_cnt in vid_static_pairs.items()
+            if st_cnt >= 4 and (st_cnt / float(max(1, vid_total_pairs.get(vid, 1)))) >= 0.45
+        }
+        for q_vid in sorted(static_quarantined_vids):
+            self.db.add_log(
+                "WARNING",
+                "VISION",
+                f"QUARANTINED STATIC/SLIDESHOW VIDEO [{q_vid}]: "
+                f"{vid_static_pairs[q_vid]}/{vid_total_pairs[q_vid]} consecutive 2s pairs are frozen/Ken-Burns still photos "
+                f"— discarding ALL clips before Vision audit.",
+            )
+            self.db.record_processed_video(
+                video_id=q_vid,
+                species_id=species.get("id"),
+                title=f"Static-slideshow quarantined ({q_vid})",
+                clean_ratio=0.0,
+                usable_seconds=0.0,
+                verdict="static_rejected",
+            )
+            for c_idx, entries in clip_frame_meta:
+                if downloaded_clips[c_idx].video_id == q_vid:
+                    for _, g_idx in entries:
+                        static_pre_rejected.setdefault(g_idx, "static_slideshow_video")
+
+        moving_to_audit = len(all_frame_paths) - len(static_pre_rejected)
         self.db.add_log(
             "INFO",
             "VISION",
-            f"Zero-tolerance dense scrub: auditing {len(all_frame_paths)} center-safe samples (inner 66%, every {step:.1f}s) "
+            f"Zero-tolerance dense scrub: pre-filtered {len(static_pre_rejected)}/{len(all_frame_paths)} static/Ken-Burns frame(s) ($0) -> "
+            f"auditing {moving_to_audit} moving center-safe samples (inner 66%, every {step:.1f}s) "
             f"across {len(clip_frame_meta)} downloaded HD clip(s) for 0 humans, 0 text, & clear uncropped bird faces...",
         )
 
@@ -1834,11 +2295,13 @@ class VisionJudge:
             audit_label="hd_scrub",
             batch_size=16,
             frame_aspect="safe_center",
+            pre_rejected_reasons=static_pre_rejected,
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,
             cost_tracker=cost_tracker,
         )
 
+        dirty_static = sum(1 for v in verdicts if v.is_static_photo)
         dirty_ai = sum(1 for v in verdicts if v.is_ai_or_cgi)
         dirty_humans = sum(1 for v in verdicts if v.has_human)
         dirty_text = sum(1 for v in verdicts if v.has_text_or_graphic)
@@ -1877,12 +2340,14 @@ class VisionJudge:
                 verdict="ai_rejected",
             )
 
+        quarantined_vids = ai_quarantined_vids | static_quarantined_vids
+
         # Compute phashes for all clean frames before cleanup so replayed B-roll across clips is stripped early
         def _hash_clean_clips() -> tuple[list[list[Optional[imagehash.ImageHash]]], list[list[bool]]]:
             per_clip_hashes: list[list[Optional[imagehash.ImageHash]]] = []
             per_clip_flags: list[list[bool]] = []
             for c_idx, entries in clip_frame_meta:
-                is_quarantined = downloaded_clips[c_idx].video_id in ai_quarantined_vids
+                is_quarantined = downloaded_clips[c_idx].video_id in quarantined_vids
                 c_hashes: list[Optional[imagehash.ImageHash]] = []
                 c_flags: list[bool] = []
                 for _, g_idx in entries:
@@ -1903,7 +2368,7 @@ class VisionJudge:
         cleaned_segments: list[DownloadedClipSegment] = []
         for (c_idx, entries), flags in zip(clip_frame_meta, deduped_flags):
             clip = downloaded_clips[c_idx]
-            if clip.video_id in ai_quarantined_vids:
+            if clip.video_id in quarantined_vids:
                 continue
             timestamps = [ts for ts, _ in entries]
 
@@ -1927,6 +2392,9 @@ class VisionJudge:
                         local_end_sec=sp_end,
                         source_start_sec=clip.source_start_sec + (sp_start - clip.local_start_sec),
                         source_end_sec=clip.source_start_sec + (sp_end - clip.local_start_sec),
+                        behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
+                        has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
+                        has_audio_track=bool(getattr(clip, "has_audio_track", False)),
                     )
                 )
 
@@ -1936,9 +2404,9 @@ class VisionJudge:
             "INFO" if clean_total_sec >= self.min_verified_clean_sec else "WARNING",
             "VISION",
             f"Dense scrub complete: rejected {dirty_total}/{len(verdicts)} frame(s) "
-            f"(ai/cgi={dirty_ai}, human={dirty_humans}, text/graphic={dirty_text}, no_face={dirty_no_face}, face_cropped={dirty_cropped}, "
-            f"cross-clip replay={cross_clip_dups}) -> "
-            f"kept {len(cleaned_segments)} verified-clean unique sub-clip(s) totaling {clean_total_sec:.1f}s "
+            f"(static/photo={dirty_static}, ai/cgi={dirty_ai}, human={dirty_humans}, text/graphic={dirty_text}, "
+            f"no_face={dirty_no_face}, face_cropped={dirty_cropped}, cross-clip replay={cross_clip_dups}) -> "
+            f"kept {len(cleaned_segments)} verified-clean unique moving sub-clip(s) totaling {clean_total_sec:.1f}s "
             f"(min required: {self.min_verified_clean_sec:.0f}s).",
         )
         return cleaned_segments
@@ -1952,11 +2420,12 @@ class VisionJudge:
         job_dir: Path,
         audit_label: str = "shot_gate",
         out_shot_phashes: Optional[dict[int, list[imagehash.ImageHash]]] = None,
+        out_mid_action_shots: Optional[dict[int, str]] = None,
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
     ) -> dict[int, tuple[bool, str]]:
-        """Final pre-burn-in audit: inspect 3 frames (start, middle, end) + compute phashes for EVERY rendered shot."""
+        """Final pre-burn-in audit: inspect 3 frames (start, middle, end) + compute phashes & detect mid-action cuts."""
         if not shot_paths:
             return {}
 
@@ -1971,9 +2440,9 @@ class VisionJudge:
         for s_idx, (sp, dur) in enumerate(zip(shot_paths, shot_durations)):
             safe_dur = max(0.8, float(dur))
             probe_times = [
-                min(0.25, safe_dur * 0.15),
+                min(0.25, safe_dur * 0.12),
                 safe_dur * 0.50,
-                max(safe_dur * 0.85, safe_dur - 0.25),
+                max(safe_dur * 0.92, safe_dur - 0.22),
             ]
             indices: list[int] = []
             for p_i, ts in enumerate(probe_times):
@@ -2018,11 +2487,33 @@ class VisionJudge:
 
             out_shot_phashes.update(await asyncio.to_thread(_compute_all_shot_phashes))
 
+        # Local zero-cost Final Shot Gate motion guard: reject any frozen still photo or Ken Burns shot BEFORE Vision
+        def _detect_static_rendered_shots() -> tuple[dict[int, str], dict[int, str]]:
+            static_shots: dict[int, str] = {}
+            pre_rej_frames: dict[int, str] = {}
+            for s_idx, idxs in shot_frame_ranges:
+                is_st, st_reason = is_rendered_shot_static([all_frames[i] for i in idxs])
+                if is_st:
+                    static_shots[s_idx] = st_reason
+                    for f_i in idxs:
+                        pre_rej_frames[f_i] = st_reason
+            return static_shots, pre_rej_frames
+
+        static_shot_map, static_frame_pre_rej = await asyncio.to_thread(_detect_static_rendered_shots)
+        if static_shot_map:
+            self.db.add_log(
+                "WARNING",
+                "VISION",
+                f"Final shot gate [{safe_label}] blocked {len(static_shot_map)} static/Ken-Burns photo shot(s) locally ($0): "
+                + ", ".join(f"shot#{k + 1}({v})" for k, v in sorted(static_shot_map.items())),
+            )
+
         self.db.add_log(
             "INFO",
             "VISION",
-            f"Final shot gate [{safe_label}]: auditing {len(all_frames)} 9:16 frames (3 per shot x {len(shot_paths)} shots) "
-            f"for 0 humans, 0 source text, uncropped bird faces & perceptual uniqueness...",
+            f"Final shot gate [{safe_label}]: auditing {len(all_frames) - len(static_frame_pre_rej)} moving 9:16 frames "
+            f"(3 per shot x {len(shot_paths)} shots, {len(static_shot_map)} static pre-blocked) "
+            f"for 0 static photos, 0 AI, 0 humans, 0 source text, uncropped bird faces & action completion...",
         )
 
         verdicts = await self.audit_frames_zero_tolerance(
@@ -2032,6 +2523,8 @@ class VisionJudge:
             audit_label=safe_label,
             batch_size=16,
             frame_aspect="9:16",
+            check_action_completion=(out_mid_action_shots is not None),
+            pre_rejected_reasons=static_frame_pre_rej,
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,
             cost_tracker=cost_tracker,
@@ -2040,9 +2533,14 @@ class VisionJudge:
 
         shot_status: dict[int, tuple[bool, str]] = {}
         for s_idx, idxs in shot_frame_ranges:
+            if s_idx in static_shot_map:
+                shot_status[s_idx] = (False, f"static_photo: {static_shot_map[s_idx]}")
+                continue
             bad = [verdicts[i] for i in idxs if not verdicts[i].clean]
             if bad:
                 tags: list[str] = []
+                if any(b.is_static_photo for b in bad):
+                    tags.append("static_photo")
                 if any(b.is_ai_or_cgi for b in bad):
                     tags.append("ai_or_cgi")
                 if any(b.has_human for b in bad):
@@ -2062,4 +2560,6 @@ class VisionJudge:
                 shot_status[s_idx] = (False, combined)
             else:
                 shot_status[s_idx] = (True, "")
+                if out_mid_action_shots is not None and idxs and verdicts[idxs[-1]].cut_mid_action:
+                    out_mid_action_shots[s_idx] = verdicts[idxs[-1]].reason or "unresolved_action_climax"
         return shot_status

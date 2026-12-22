@@ -23,6 +23,10 @@ from app.video_renderer import (
     VideoRenderer,
     estimate_effective_unique_footage_sec,
 )
+from app.vocalization_engine import (
+    extract_and_verify_bird_vocalization,
+    find_cta_split_timestamp,
+)
 from app.youtube_scout import (
     NetworkUnavailableError,
     YouTubeBotBlockedError,
@@ -697,18 +701,36 @@ class StudioWorker:
         else:
             weighted_clean_avg = 100.0
 
+        # Detect & verify optional pure natural bird vocalization clip (bioacoustic + zero-human-speech check)
+        # so the script can naturally invite viewers to hear the wild bird's real voice right before the CTA.
+        vocal_showcase = await extract_and_verify_bird_vocalization(
+            species=species,
+            cleaned_clips=downloaded_clips,
+            job_dir=job_dir,
+            subtitle_engine=self.subtitle_engine,
+            db=self.db,
+            target_duration_sec=4.4,
+            cancel_event=self._cancel_event,
+        )
+        vocal_dur_reserve = vocal_showcase.duration if vocal_showcase is not None else 0.0
+
         # Adapt script duration to stay safely below verified-clean unique footage supply (>= 22% reserve pool)
         target_duration_sec = round(
-            min(max_output_sec, max(min_output_sec, effective_supply * reserve_ratio)),
+            min(
+                max(min_output_sec, max_output_sec - vocal_dur_reserve),
+                max(min_output_sec - vocal_dur_reserve, (effective_supply - vocal_dur_reserve) * reserve_ratio),
+            ),
             1,
         )
-        reserve_headroom = max(0.0, effective_supply - target_duration_sec)
+        reserve_headroom = max(0.0, effective_supply - target_duration_sec - vocal_dur_reserve)
         self.db.add_log(
             "INFO",
             "SCRIPT",
             f"Adaptive duration plan for [{name}]: {downloaded_total:.1f}s verified-clean "
             f"({effective_supply:.1f}s packable across {max(1, len(contributing_candidates))} video(s)) -> "
-            f"targeting {target_duration_sec:.1f}s narration (~{reserve_headroom:.1f}s unused reserve for 0% scene repetition).",
+            f"targeting {target_duration_sec:.1f}s narration"
+            + (f" + {vocal_dur_reserve:.1f}s natural bird call" if vocal_dur_reserve > 0 else "")
+            + f" (~{reserve_headroom:.1f}s unused reserve for 0% scene repetition).",
         )
 
         # 3. Audio-First Step A: 6-Segment Documentary Scriptwriter (Script Pool)
@@ -720,6 +742,7 @@ class StudioWorker:
         script = await self.script_tts_engine.generate_script(
             species,
             target_duration_sec=target_duration_sec,
+            has_vocalization_showcase=(vocal_showcase is not None),
             cancel_event=self._cancel_event,
             on_cooldown_wait=self._handle_cooldown_wait,
             cost_tracker=cost_tracker,
@@ -773,6 +796,14 @@ class StudioWorker:
             else narration.duration_sec
         )
 
+        # Anchor natural bird vocalization right BEFORE the final spoken Like & Subscribe CTA
+        if vocal_showcase is not None:
+            vocal_showcase.insert_at_sec = find_cta_split_timestamp(
+                sub_result.words,
+                sub_result.aligned_segments,
+                effective_audio_dur,
+            )
+
         # 6. Audio-First Step D: Vertical GPU/CPU Render synced to Whisper durations + Ducking + Cover
         # If final shot gate exhausts reserve (e.g. hidden text/watermark inside video #1), top up ONCE from another
         # video of the SAME species and retry render reusing the already-paid Script + TTS + Whisper!
@@ -808,6 +839,7 @@ class StudioWorker:
                     vision_judge=self.vision_judge,
                     cost_tracker=cost_tracker,
                     on_cooldown_wait=self._handle_cooldown_wait,
+                    vocalization_showcase=vocal_showcase,
                     cancel_event=self._cancel_event,
                 )
                 break

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -38,6 +39,13 @@ from app.vision_judge import (
     ShotFramingPlan,
     find_duplicate_shot_indices,
     is_shot_visually_duplicate,
+)
+from app.vocalization_engine import (
+    VocalizationShowcase,
+    carve_out_vocalization_span_from_clips,
+    shift_ass_subtitles_for_vocalization,
+    splice_vocalization_into_wav,
+    split_aligned_segments_for_vocalization,
 )
 from app.youtube_scout import DownloadedClipSegment
 
@@ -340,6 +348,52 @@ def split_segment_into_shot_durations(
 
 INTER_SHOT_GAP_SEC = 0.15
 MIN_SUBSPLIT_SHOT_SEC = 2.0
+ACTION_CLIMAX_TAGS: frozenset[str] = frozenset(
+    {"hook_behavior", "foraging_ecology", "social_courtship"}
+)
+
+
+async def detect_clip_scene_cuts(
+    clip_path: Path,
+    *,
+    threshold: float = 0.30,
+    ffmpeg_bin: Optional[str] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+) -> list[float]:
+    """Fast local FFmpeg scene-cut detector ($0 API cost) so shots snap to real camera cuts instead of cutting mid-action."""
+    if not clip_path.exists():
+        return []
+    ff_bin = ffmpeg_bin or resolve_binary_or_name("ffmpeg")
+    cmd = [
+        ff_bin,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-i",
+        str(clip_path),
+        "-an",
+        "-vf",
+        f"fps=4,scale=160:-2:flags=fast_bilinear,select='gt(scene,{threshold:.2f})',showinfo",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        _, _, stderr = await run_tracked_subprocess(
+            cmd,
+            timeout=25.0,
+            cancel_event=cancel_event,
+        )
+    except Exception:
+        return []
+
+    cuts: list[float] = []
+    for m in re.finditer(r"pts_time:(\d+(?:\.\d+)?)", stderr or ""):
+        ts = float(m.group(1))
+        if ts >= 0.4 and (not cuts or ts - cuts[-1] >= 0.6):
+            cuts.append(round(ts, 3))
+    return cuts
 
 
 def _deoverlap_downloaded_clips(
@@ -382,6 +436,9 @@ def _deoverlap_downloaded_clips(
                     local_end_sec=round(end, 3),
                     source_start_sec=round(float(clip.source_start_sec) + shift, 3),
                     source_end_sec=round(float(clip.source_end_sec), 3),
+                    behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
+                    has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
+                    has_audio_track=bool(getattr(clip, "has_audio_track", False)),
                 )
             )
             last_end = end
@@ -450,6 +507,9 @@ def pop_fresh_reserve_span(
         local_end_sec=round(span_end, 3),
         source_start_sec=clip.source_start_sec,
         source_end_sec=round(clip.source_start_sec + (span_end - trim_start), 3),
+        behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
+        has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
+        has_audio_track=bool(getattr(clip, "has_audio_track", False)),
     )
 
     next_start = round(trim_start + dur + gap_sec, 3)
@@ -464,6 +524,9 @@ def pop_fresh_reserve_span(
             local_end_sec=clip.local_end_sec,
             source_start_sec=round(clip.source_start_sec + shift, 3),
             source_end_sec=clip.source_end_sec,
+            behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
+            has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
+            has_audio_track=bool(getattr(clip, "has_audio_track", False)),
         )
     else:
         reserve_clips.pop(chosen_idx)
@@ -476,8 +539,9 @@ def plan_visual_shots_with_reserve(
     downloaded_clips: Sequence[DownloadedClipSegment],
     *,
     inter_shot_gap_sec: float = INTER_SHOT_GAP_SEC,
+    scene_cuts_by_file: Optional[dict[str, Sequence[float]]] = None,
 ) -> tuple[list[PlannedShot], list[DownloadedClipSegment]]:
-    """Map Audio-First durations onto strictly non-repeating unique clip spans + return unused reserve pool."""
+    """Map Audio-First durations onto strictly non-repeating unique clip spans, holding continuous action takes intact."""
     unique_clips = _deoverlap_downloaded_clips(downloaded_clips, min_usable_sec=MIN_SUBSPLIT_SHOT_SEC)
     if not unique_clips:
         raise InsufficientUniqueFootageError("No valid downloaded HD clips available for visual planning.")
@@ -531,6 +595,47 @@ def plan_visual_shots_with_reserve(
         prev_clip_idx = idx
         return trim_start
 
+    def _snap_shot_to_natural_cut(
+        clip_idx: int,
+        desired_dur: float,
+        next_dur: float,
+        *,
+        is_action_seg: bool,
+    ) -> Optional[tuple[float, float]]:
+        """Snap shot boundary onto a real documentary camera cut so dramatic actions finish naturally before cutting."""
+        if not scene_cuts_by_file:
+            return None
+        clip = unique_clips[clip_idx]
+        cuts = scene_cuts_by_file.get(str(clip.file_path)) or ()
+        if not cuts:
+            return None
+        start = clip_cursors[clip_idx]
+        avail = float(clip.local_end_sec) - start
+        max_hold = 9.5 if is_action_seg else 6.8
+        min_hold = 3.5
+        min_next = 2.8
+
+        best_snap: Optional[tuple[float, float, float]] = None  # (abs_delta, new_dur, new_next)
+        for cut_t in cuts:
+            cand_dur = round(float(cut_t) - 0.08 - start, 3)
+            if cand_dur < min_hold or cand_dur > min(max_hold, avail):
+                continue
+            delta = cand_dur - desired_dur
+            # Allow modest pull-back (-1.1s) OR generous forward hold (+3.2s) to capture the action payoff!
+            if delta < -1.1 or delta > (3.2 if is_action_seg else 1.6):
+                continue
+            new_next = round(next_dur - delta, 3)
+            if new_next < min_next or new_next > max_hold:
+                continue
+            # Prefer snapping forward to complete an action rather than cutting early
+            score = abs(delta) - (0.35 if delta > 0 else 0.0)
+            if best_snap is None or score < best_snap[0]:
+                best_snap = (score, cand_dur, new_next)
+
+        if best_snap is None:
+            return None
+        return best_snap[1], best_snap[2]
+
     def _find_clean_subsplit(action_tag: str, shot_dur: float) -> Optional[list[tuple[int, float]]]:
         """If no single clip holds shot_dur, split across 2 distinct unused clips (>= 2.0s each) without repeating."""
         if shot_dur < MIN_SUBSPLIT_SHOT_SEC * 2.0:
@@ -569,10 +674,33 @@ def plan_visual_shots_with_reserve(
     planned: list[PlannedShot] = []
 
     for seg_idx, seg in enumerate(aligned_segments):
-        shot_durs = split_segment_into_shot_durations(seg.seg_duration)
-        for sdur in shot_durs:
+        is_action_seg = seg.action_tag in ACTION_CLIMAX_TAGS
+        # When scene-cut metadata is supplied (production render), allow longer natural action holds (up to 9.0s)
+        # on foraging/hunting/hook/courtship segments so diving eagles finish lifting prey out of the water!
+        if scene_cuts_by_file is not None and is_action_seg:
+            shot_durs = split_segment_into_shot_durations(
+                seg.seg_duration,
+                min_shot=4.5,
+                max_shot=8.2,
+                hard_max=9.2,
+            )
+        else:
+            shot_durs = split_segment_into_shot_durations(seg.seg_duration)
+
+        s_pos = 0
+        while s_pos < len(shot_durs):
+            sdur = shot_durs[s_pos]
             chosen_idx = _pick_single_clip(seg.action_tag, sdur)
             if chosen_idx is not None:
+                if s_pos + 1 < len(shot_durs):
+                    snapped = _snap_shot_to_natural_cut(
+                        chosen_idx,
+                        sdur,
+                        shot_durs[s_pos + 1],
+                        is_action_seg=is_action_seg,
+                    )
+                    if snapped is not None:
+                        sdur, shot_durs[s_pos + 1] = snapped
                 trim_start = _consume_clip(chosen_idx, sdur)
                 planned.append(
                     PlannedShot(
@@ -583,6 +711,7 @@ def plan_visual_shots_with_reserve(
                         duration=sdur,
                     )
                 )
+                s_pos += 1
                 continue
 
             subsplit = _find_clean_subsplit(seg.action_tag, sdur)
@@ -598,6 +727,7 @@ def plan_visual_shots_with_reserve(
                             duration=sub_dur,
                         )
                     )
+                s_pos += 1
                 continue
 
             planned_so_far = sum(p.duration for p in planned)
@@ -642,6 +772,142 @@ def plan_visual_shots(
     """Map Audio-First segment durations onto strictly non-repeating unique downloaded HD clips."""
     planned, _ = plan_visual_shots_with_reserve(aligned_segments, downloaded_clips)
     return planned
+
+
+def try_extend_mid_action_shot(
+    planned_shots: list[PlannedShot],
+    reserve_clips: list[DownloadedClipSegment],
+    shot_idx: int,
+    *,
+    scene_cuts_by_file: Optional[dict[str, Sequence[float]]] = None,
+    protected_indices: Sequence[int] = (),
+    gap_sec: float = INTER_SHOT_GAP_SEC,
+    max_extension_sec: float = 4.2,
+    max_total_shot_sec: float = 10.5,
+) -> Optional[dict[str, Any]]:
+    """Extend a shot ending mid-action (e.g. talons hitting water) into its own unused tail, borrowing exact time from a neighbor."""
+    if not (0 <= shot_idx < len(planned_shots)):
+        return None
+    shot = planned_shots[shot_idx]
+    cur_end = round(float(shot.trim_start) + float(shot.duration), 3)
+
+    # Locate strictly contiguous unused tail on the EXACT same source file
+    r_idx: Optional[int] = None
+    for i, rc in enumerate(reserve_clips):
+        if rc.file_path != shot.clip.file_path:
+            continue
+        if cur_end - 0.05 <= rc.local_start_sec <= cur_end + gap_sec + 0.30:
+            r_idx = i
+            break
+    if r_idx is None:
+        return None
+
+    res_clip = reserve_clips[r_idx]
+    avail_tail = round(float(res_clip.local_end_sec) - cur_end, 3)
+
+    # Guard against colliding with any other planned shot placed later in the same file
+    for j, other in enumerate(planned_shots):
+        if j == shot_idx or other.clip.file_path != shot.clip.file_path:
+            continue
+        if other.trim_start >= cur_end - 0.05:
+            avail_tail = min(avail_tail, round(other.trim_start - cur_end - gap_sec, 3))
+
+    max_ext = min(float(max_extension_sec), max(0.0, float(max_total_shot_sec) - float(shot.duration)), avail_tail)
+    if max_ext < 1.4:
+        return None
+
+    desired_ext = max_ext
+    if scene_cuts_by_file:
+        cuts = scene_cuts_by_file.get(str(shot.clip.file_path)) or ()
+        for cut_t in cuts:
+            cand_ext = round(float(cut_t) - 0.08 - cur_end, 3)
+            if 1.4 <= cand_ext <= max_ext:
+                desired_ext = cand_ext
+                break
+
+    protected = set(protected_indices) | {shot_idx}
+    chosen_donor: Optional[tuple[int, float, float, bool]] = None  # (donor_idx, ext, new_donor_dur, absorbed)
+    for cand_idx in (shot_idx + 1, shot_idx - 1):
+        if not (0 <= cand_idx < len(planned_shots)) or cand_idx in protected:
+            continue
+        donor = planned_shots[cand_idx]
+        if donor.duration - desired_ext >= 2.6:
+            ext = round(desired_ext, 3)
+            chosen_donor = (cand_idx, ext, round(donor.duration - ext, 3), False)
+            break
+        if (
+            len(planned_shots) > 2
+            and donor.duration <= avail_tail + 0.02
+            and shot.duration + donor.duration <= max_total_shot_sec + 0.05
+        ):
+            ext = round(donor.duration, 3)
+            chosen_donor = (cand_idx, ext, 0.0, True)
+            break
+        if donor.duration - 2.6 >= 1.5:
+            ext = round(min(desired_ext, donor.duration - 2.6), 3)
+            chosen_donor = (cand_idx, ext, round(donor.duration - ext, 3), False)
+            break
+
+    if chosen_donor is None:
+        return None
+
+    donor_idx, ext, new_donor_dur, absorbed = chosen_donor
+    new_end = round(cur_end + ext, 3)
+    new_shot_dur = round(float(shot.duration) + ext, 3)
+
+    extended_clip = DownloadedClipSegment(
+        file_path=shot.clip.file_path,
+        video_id=shot.clip.video_id,
+        action_tag=shot.clip.action_tag,
+        visual_quality_score=shot.clip.visual_quality_score,
+        local_start_sec=shot.clip.local_start_sec,
+        local_end_sec=max(float(shot.clip.local_end_sec), float(res_clip.local_end_sec)),
+        source_start_sec=shot.clip.source_start_sec,
+        source_end_sec=max(float(shot.clip.source_end_sec), float(res_clip.source_end_sec)),
+    )
+    planned_shots[shot_idx] = PlannedShot(
+        segment_index=shot.segment_index,
+        action_tag=shot.action_tag,
+        clip=extended_clip,
+        trim_start=shot.trim_start,
+        duration=new_shot_dur,
+    )
+
+    # Shift or consume the reserve tail strictly past new_end + gap_sec (0% overlap / 0% repetition)
+    next_res_start = round(new_end + gap_sec, 3)
+    if float(res_clip.local_end_sec) - next_res_start >= MIN_SUBSPLIT_SHOT_SEC:
+        shift = next_res_start - float(res_clip.local_start_sec)
+        reserve_clips[r_idx] = DownloadedClipSegment(
+            file_path=res_clip.file_path,
+            video_id=res_clip.video_id,
+            action_tag=res_clip.action_tag,
+            visual_quality_score=res_clip.visual_quality_score,
+            local_start_sec=next_res_start,
+            local_end_sec=res_clip.local_end_sec,
+            source_start_sec=round(float(res_clip.source_start_sec) + shift, 3),
+            source_end_sec=res_clip.source_end_sec,
+        )
+    else:
+        reserve_clips.pop(r_idx)
+
+    if not absorbed:
+        donor = planned_shots[donor_idx]
+        planned_shots[donor_idx] = PlannedShot(
+            segment_index=donor.segment_index,
+            action_tag=donor.action_tag,
+            clip=donor.clip,
+            trim_start=donor.trim_start,
+            duration=new_donor_dur,
+        )
+
+    return {
+        "shot_idx": shot_idx,
+        "donor_idx": donor_idx,
+        "ext_sec": ext,
+        "absorbed": absorbed,
+        "new_shot_dur": new_shot_dur,
+        "new_donor_dur": new_donor_dur,
+    }
 
 
 def ensure_nature_ambience_file(ambience_dir: Path = AMBIENCE_DIR) -> Path:
@@ -1042,13 +1308,19 @@ def build_final_ffmpeg_cmd(
     fps: int,
     mp4_path: Path,
     ffmpeg_bin: Optional[str] = None,
+    vocal_start_sec: float = 0.0,
+    vocal_duration_sec: float = 0.0,
 ) -> list[str]:
-    """Build Pass 2 final render FFmpeg command (subtitles + 2/3-layer audio mix + ducking + encoder)."""
+    """Build Pass 2 final render FFmpeg command (subtitles + 2/3-layer mix + ambience/music ducking for bird call)."""
     bin_path = ffmpeg_bin or resolve_binary_or_name("ffmpeg")
     dur = max(2.5, float(duration_sec))
     fade_out_start = max(0.5, dur - 2.0)
     escaped_ass = _escape_ffmpeg_filter_filename(local_ass_name)
     v_filter = f"[0:v]ass=filename='{escaped_ass}'{encoder.vf_suffix}[vout];"
+
+    has_vocal_duck = float(vocal_duration_sec) >= 1.5
+    v_start = max(0.0, float(vocal_start_sec))
+    v_end = v_start + max(0.0, float(vocal_duration_sec))
 
     cmd: list[str] = [
         bin_path,
@@ -1072,6 +1344,17 @@ def build_final_ffmpeg_cmd(
         str(ambience_path.resolve()),
     ]
 
+    amb_vocal_duck = (
+        f",volume=eval=frame:volume='if(between(t,{v_start:.3f},{v_end:.3f}),0.10,1.0)'"
+        if has_vocal_duck
+        else ""
+    )
+    mus_vocal_duck = (
+        f",volume=eval=frame:volume='if(between(t,{v_start:.3f},{v_end:.3f}),0.03,1.0)'"
+        if has_vocal_duck
+        else ""
+    )
+
     if music_path is not None:
         cmd.extend(["-stream_loop", "-1", "-i", str(music_path.resolve())])
         filter_complex = (
@@ -1079,11 +1362,11 @@ def build_final_ffmpeg_cmd(
             f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[narr_mix][narr_sc];"
             f"[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{dur:.3f},"
             f"asetpts=PTS-STARTPTS,volume=-27dB,afade=t=in:st=0:d=1.5,"
-            f"afade=t=out:st={fade_out_start:.3f}:d=2.0[amb];"
+            f"afade=t=out:st={fade_out_start:.3f}:d=2.0{amb_vocal_duck}[amb];"
             f"[3:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{dur:.3f},"
             f"asetpts=PTS-STARTPTS,volume=-23dB,afade=t=in:st=0:d=1.5,"
             f"afade=t=out:st={fade_out_start:.3f}:d=2.0[mus_raw];"
-            f"[mus_raw][narr_sc]sidechaincompress=threshold=0.02:ratio=6:attack=40:release=450:makeup=1[mus_duck];"
+            f"[mus_raw][narr_sc]sidechaincompress=threshold=0.02:ratio=6:attack=40:release=450:makeup=1{mus_vocal_duck}[mus_duck];"
             f"[narr_mix][amb][mus_duck]amix=inputs=3:duration=first:dropout_transition=2:normalize=0[aout]"
         )
     else:
@@ -1092,7 +1375,7 @@ def build_final_ffmpeg_cmd(
             f"[1:a]aformat=sample_rates=48000:channel_layouts=stereo[narr];"
             f"[2:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{dur:.3f},"
             f"asetpts=PTS-STARTPTS,volume=-27dB,afade=t=in:st=0:d=1.5,"
-            f"afade=t=out:st={fade_out_start:.3f}:d=2.0[amb];"
+            f"afade=t=out:st={fade_out_start:.3f}:d=2.0{amb_vocal_duck}[amb];"
             f"[narr][amb]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
         )
 
@@ -1192,6 +1475,7 @@ class VideoRenderer:
         vision_judge: Any = None,
         cost_tracker: Any = None,
         on_cooldown_wait: Any = None,
+        vocalization_showcase: Optional[VocalizationShowcase] = None,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> RenderOutput:
         """Render standardized 1440x2560 video synced to audio segments, mix 2-3 audio layers, extract cover."""
@@ -1204,9 +1488,118 @@ class VideoRenderer:
         shots_dir = job_dir / "shots"
         shots_dir.mkdir(parents=True, exist_ok=True)
 
-        planned_shots, reserve_clips = plan_visual_shots_with_reserve(
-            aligned_segments, downloaded_clips
-        )
+        # Fast local FFmpeg scene-cut scan ($0 API cost) so action shots snap onto real documentary cuts
+        # instead of cutting mid-dive / mid-catch before an eagle lifts its prey out of the water.
+        scene_cuts_by_file: dict[str, list[float]] = {}
+        seen_clip_files: set[str] = set()
+        for clip in downloaded_clips:
+            fkey = str(clip.file_path)
+            if fkey in seen_clip_files:
+                continue
+            seen_clip_files.add(fkey)
+            scene_cuts_by_file[fkey] = await detect_clip_scene_cuts(
+                clip.file_path,
+                ffmpeg_bin=ffmpeg_bin,
+                cancel_event=cancel_event,
+            )
+
+        # Optional End-of-Video Original Bird Vocalization Showcase (placed right before closing CTA, 0% voice-over):
+        # Carve out the exact vocalization clip span so it never repeats earlier, and plan normal shots around it.
+        active_vocal: Optional[VocalizationShowcase] = None
+        vocal_insert_t: float = 0.0
+        vocal_shot_idx: Optional[int] = None
+        effective_segments: list[AlignedSegment] = list(aligned_segments)
+
+        if (
+            vocalization_showcase is not None
+            and vocalization_showcase.duration >= 3.2
+            and Path(vocalization_showcase.audio_wav_path).exists()
+            and Path(vocalization_showcase.clip.file_path).exists()
+        ):
+            try:
+                carved_clips = carve_out_vocalization_span_from_clips(
+                    downloaded_clips,
+                    vocalization_showcase.clip,
+                    vocalization_showcase.trim_start,
+                    vocalization_showcase.duration,
+                )
+                split_segs, resolved_insert_t = split_aligned_segments_for_vocalization(
+                    aligned_segments,
+                    insert_at_sec=vocalization_showcase.insert_at_sec,
+                    vocal_duration_sec=vocalization_showcase.duration,
+                )
+                vocal_seg_pos = next(
+                    (i for i, s in enumerate(split_segs) if s.action_tag == "bird_vocalization"),
+                    None,
+                )
+                if vocal_seg_pos is not None and carved_clips:
+                    pre_segs = split_segs[:vocal_seg_pos]
+                    post_segs = split_segs[vocal_seg_pos + 1 :]
+                    reg_shots, reserve_clips = plan_visual_shots_with_reserve(
+                        [*pre_segs, *post_segs],
+                        carved_clips,
+                        scene_cuts_by_file=scene_cuts_by_file,
+                    )
+                    pre_shot_count = sum(1 for sh in reg_shots if sh.segment_index < len(pre_segs))
+                    reindexed_shots: list[PlannedShot] = []
+                    for sh in reg_shots:
+                        if sh.segment_index < len(pre_segs):
+                            reindexed_shots.append(sh)
+                        else:
+                            reindexed_shots.append(
+                                PlannedShot(
+                                    segment_index=sh.segment_index + 1,
+                                    action_tag=sh.action_tag,
+                                    clip=sh.clip,
+                                    trim_start=sh.trim_start,
+                                    duration=sh.duration,
+                                )
+                            )
+                    vocal_shot = PlannedShot(
+                        segment_index=vocal_seg_pos,
+                        action_tag="bird_vocalization",
+                        clip=vocalization_showcase.clip,
+                        trim_start=vocalization_showcase.trim_start,
+                        duration=vocalization_showcase.duration,
+                    )
+                    planned_shots = (
+                        reindexed_shots[:pre_shot_count]
+                        + [vocal_shot]
+                        + reindexed_shots[pre_shot_count:]
+                    )
+                    vocal_shot_idx = pre_shot_count
+                    vocal_insert_t = resolved_insert_t
+                    active_vocal = vocalization_showcase
+                    effective_segments = split_segs
+                    self.db.add_log(
+                        "INFO",
+                        "VOCAL",
+                        f"Scheduled original bird vocalization shot #{vocal_shot_idx + 1} "
+                        f"({active_vocal.duration:.1f}s @ t={vocal_insert_t:.1f}s, right before closing CTA).",
+                    )
+                else:
+                    planned_shots, reserve_clips = plan_visual_shots_with_reserve(
+                        aligned_segments,
+                        downloaded_clips,
+                        scene_cuts_by_file=scene_cuts_by_file,
+                    )
+            except InsufficientUniqueFootageError:
+                self.db.add_log(
+                    "INFO",
+                    "VOCAL",
+                    "Skipping vocalization interlude to keep full unique footage pool for narration.",
+                )
+                planned_shots, reserve_clips = plan_visual_shots_with_reserve(
+                    aligned_segments,
+                    downloaded_clips,
+                    scene_cuts_by_file=scene_cuts_by_file,
+                )
+        else:
+            planned_shots, reserve_clips = plan_visual_shots_with_reserve(
+                aligned_segments,
+                downloaded_clips,
+                scene_cuts_by_file=scene_cuts_by_file,
+            )
         reserve_total_sec = sum(c.duration for c in reserve_clips)
 
         # Smart 16:9 -> 9:16 bird-face framing planner BEFORE Pass 1 render:
@@ -1236,6 +1629,24 @@ class VideoRenderer:
                 framing_plans[s_idx] = plan
 
             # Pre-render swap for any shot whose 16:9 source lacks an uncropped visible bird face
+            # If the optional vocalization showcase shot lacks a clear bird face, drop it cleanly (preserve exact narration duration).
+            if vocal_shot_idx is not None and not framing_plans[vocal_shot_idx].has_bird_face:
+                self.db.add_log(
+                    "WARNING",
+                    "VOCAL",
+                    f"Dropping optional bird vocalization showcase shot #{vocal_shot_idx + 1} "
+                    f"({framing_plans[vocal_shot_idx].reason}) -> rendering normal narration timeline cleanly.",
+                )
+                planned_shots.pop(vocal_shot_idx)
+                new_fp: dict[int, ShotFramingPlan] = {}
+                for k_i in range(len(planned_shots)):
+                    orig_k = k_i if k_i < vocal_shot_idx else k_i + 1
+                    new_fp[k_i] = framing_plans[orig_k]
+                framing_plans = new_fp
+                active_vocal = None
+                vocal_shot_idx = None
+                effective_segments = list(aligned_segments)
+
             missing_face_indices = [
                 i for i in range(len(planned_shots)) if not framing_plans[i].has_bird_face
             ]
@@ -1277,7 +1688,7 @@ class VideoRenderer:
                         self.db.add_log(
                             "INFO",
                             "VISION",
-                            f"Pre-render swap: shot #{bad_idx + 1} lacked clear bird face ({analyzed[bad_idx].reason}) -> "
+                            f"Pre-render swap: shot #{bad_idx + 1} lacked clear bird face ({framing_plans[bad_idx].reason or 'missing_face'}) -> "
                             f"swapped with fresh reserve [{res_clip.video_id} @ {res_start:.1f}s, mode={cand_plan.mode}].",
                         )
                         break
@@ -1405,6 +1816,7 @@ class VideoRenderer:
 
         if vision_judge is not None and hasattr(vision_judge, "audit_rendered_shots"):
             shot_phashes: dict[int, list[Any]] = {}
+            mid_action_shots: dict[int, str] = {}
             shot_verdicts = await vision_judge.audit_rendered_shots(
                 species=species,
                 shot_paths=rendered_shot_paths,
@@ -1412,6 +1824,7 @@ class VideoRenderer:
                 job_dir=job_dir,
                 audit_label="shot_gate",
                 out_shot_phashes=shot_phashes,
+                out_mid_action_shots=mid_action_shots,
                 cancel_event=cancel_event,
                 on_cooldown_wait=on_cooldown_wait,
                 cost_tracker=cost_tracker,
@@ -1439,6 +1852,7 @@ class VideoRenderer:
                 i: shot_phashes[i] for i in verified_clean_indices if i in shot_phashes
             }
 
+            dropped_vocal_idx: Optional[int] = None
             if flagged_entries:
                 self.db.add_log(
                     "WARNING",
@@ -1460,6 +1874,12 @@ class VideoRenderer:
                         and not any(
                             bad_tok in reason_low
                             for bad_tok in (
+                                "static",
+                                "photo",
+                                "freeze",
+                                "frozen",
+                                "ken_burns",
+                                "slideshow",
                                 "ai_or_cgi",
                                 "ai_generated",
                                 "cgi",
@@ -1532,6 +1952,21 @@ class VideoRenderer:
                             )
 
                     if replaced:
+                        continue
+
+                    # Optional bird-vocalization showcase cannot swap to unrelated video (would break beak-sync):
+                    # if not rescued by zoom-out, drop it gracefully so normal narration renders 100% cleanly!
+                    if vocal_shot_idx is not None and bad_idx == vocal_shot_idx:
+                        dropped_vocal_idx = vocal_shot_idx
+                        active_vocal = None
+                        vocal_shot_idx = None
+                        effective_segments = list(aligned_segments)
+                        self.db.add_log(
+                            "WARNING",
+                            "VOCAL",
+                            f"Final shot gate rejected optional vocalization shot #{bad_idx + 1} ({reason}) -> "
+                            f"skipping vocalization interlude gracefully (keeping full clean narration).",
+                        )
                         continue
 
                     for attempt in range(1, 5):
@@ -1649,9 +2084,148 @@ class VideoRenderer:
                 self.db.add_log(
                     "INFO",
                     "VISION",
-                    f"Final shot gate PASSED 100% ({len(rendered_shot_paths)}/{len(rendered_shot_paths)} shots clean & unique: "
-                    f"0 humans, 0 source text, 0 repeated scenes).",
+                    f"Final shot gate PASSED 100% ({len(rendered_shot_paths)}/{len(rendered_shot_paths)} shots clean, moving & unique: "
+                    f"0 static photos, 0 humans, 0 source text, 0 repeated scenes).",
                 )
+
+            if dropped_vocal_idx is not None:
+                rendered_shot_paths.pop(dropped_vocal_idx)
+                planned_shots.pop(dropped_vocal_idx)
+                shot_durations.pop(dropped_vocal_idx)
+                framing_plans = {
+                    (k if k < dropped_vocal_idx else k - 1): v
+                    for k, v in framing_plans.items()
+                    if k != dropped_vocal_idx
+                }
+                verified_clean_indices = [
+                    (i if i < dropped_vocal_idx else i - 1)
+                    for i in verified_clean_indices
+                    if i != dropped_vocal_idx
+                ]
+                mid_action_shots = {
+                    (k if k < dropped_vocal_idx else k - 1): v
+                    for k, v in mid_action_shots.items()
+                    if k != dropped_vocal_idx
+                }
+                flagged_set = {
+                    (i if i < dropped_vocal_idx else i - 1)
+                    for i in flagged_set
+                    if i != dropped_vocal_idx
+                }
+
+            # Action-Completion Rescue: if any clean shot ended right in the middle of an unresolved climax
+            # (e.g., eagle talons plunging into water before lifting prey out), automatically extend it into its
+            # own unused continuous tail and rebalance duration with a neighbor (total duration stays 100% exact).
+            if mid_action_shots:
+                absorbed_indices: set[int] = set()
+                for ma_idx, ma_reason in sorted(mid_action_shots.items()):
+                    if (
+                        ma_idx in flagged_set
+                        or ma_idx in absorbed_indices
+                        or (vocal_shot_idx is not None and ma_idx == vocal_shot_idx)
+                        or ma_idx >= len(planned_shots)
+                    ):
+                        continue
+                    orig_planned_snapshot = list(planned_shots)
+                    orig_reserve_snapshot = list(reserve_clips)
+                    protected = set(mid_action_shots.keys()) | absorbed_indices
+                    if vocal_shot_idx is not None:
+                        protected.add(vocal_shot_idx)
+                    ext_info = try_extend_mid_action_shot(
+                        planned_shots,
+                        reserve_clips,
+                        ma_idx,
+                        scene_cuts_by_file=scene_cuts_by_file,
+                        protected_indices=tuple(protected),
+                    )
+                    if ext_info is None:
+                        continue
+
+                    ext_shot = planned_shots[ma_idx]
+                    ext_plan = framing_plans.get(ma_idx, ShotFramingPlan())
+                    if hasattr(vision_judge, "analyze_shots_framing"):
+                        ext_map = await vision_judge.analyze_shots_framing(
+                            species=species,
+                            shots=[ext_shot],
+                            job_dir=job_dir,
+                            label=f"midact_{ma_idx:03d}",
+                            cancel_event=cancel_event,
+                            on_cooldown_wait=on_cooldown_wait,
+                            cost_tracker=cost_tracker,
+                        )
+                        cand_ext_plan = ext_map.get(0)
+                        if cand_ext_plan is not None and cand_ext_plan.has_bird_face:
+                            ext_plan = cand_ext_plan
+
+                    ext_out = shots_dir / f"shot_{ma_idx:03d}_extended.mp4"
+                    await _render_single_shot_file(
+                        clip=ext_shot.clip,
+                        trim_start=ext_shot.trim_start,
+                        duration=ext_shot.duration,
+                        out_path=ext_out,
+                        label=f"Mid-action climax extension shot #{ma_idx + 1}",
+                        framing=ext_plan,
+                    )
+                    ext_verdicts = await vision_judge.audit_rendered_shots(
+                        species=species,
+                        shot_paths=[ext_out],
+                        shot_durations=[ext_shot.duration],
+                        job_dir=job_dir,
+                        audit_label=f"midact_gate_{ma_idx:03d}",
+                        cancel_event=cancel_event,
+                        on_cooldown_wait=on_cooldown_wait,
+                        cost_tracker=cost_tracker,
+                    )
+                    ext_ok, ext_fail_reason = ext_verdicts.get(0, (False, "unverified"))
+                    if not ext_ok:
+                        # Roll back cleanly if the extended tail contained any artifact/cropped face
+                        planned_shots[:] = orig_planned_snapshot
+                        reserve_clips[:] = orig_reserve_snapshot
+                        self.db.add_log(
+                            "INFO",
+                            "RENDER",
+                            f"Mid-action extension for shot #{ma_idx + 1} rolled back ({ext_fail_reason}); keeping verified original.",
+                        )
+                        continue
+
+                    rendered_shot_paths[ma_idx] = ext_out
+                    shot_durations[ma_idx] = ext_shot.duration
+                    framing_plans[ma_idx] = ext_plan
+                    donor_idx = ext_info["donor_idx"]
+                    if ext_info["absorbed"]:
+                        absorbed_indices.add(donor_idx)
+                    else:
+                        donor_shot = planned_shots[donor_idx]
+                        donor_out = shots_dir / f"shot_{donor_idx:03d}_trimmed.mp4"
+                        await _render_single_shot_file(
+                            clip=donor_shot.clip,
+                            trim_start=donor_shot.trim_start,
+                            duration=donor_shot.duration,
+                            out_path=donor_out,
+                            label=f"Rebalanced neighbor shot #{donor_idx + 1}",
+                            framing=framing_plans.get(donor_idx),
+                        )
+                        rendered_shot_paths[donor_idx] = donor_out
+                        shot_durations[donor_idx] = donor_shot.duration
+
+                    donor_note = (
+                        "absorbed"
+                        if ext_info["absorbed"]
+                        else f"rebalanced to {ext_info['new_donor_dur']:.1f}s"
+                    )
+                    self.db.add_log(
+                        "INFO",
+                        "RENDER",
+                        f"Extended mid-action climax shot #{ma_idx + 1} ({ma_reason}) by +{ext_info['ext_sec']:.1f}s -> "
+                        f"{ext_shot.duration:.1f}s unbroken payoff (donor shot #{donor_idx + 1} {donor_note}).",
+                    )
+
+                if absorbed_indices:
+                    keep_mask = [i for i in range(len(rendered_shot_paths)) if i not in absorbed_indices]
+                    rendered_shot_paths = [rendered_shot_paths[i] for i in keep_mask]
+                    planned_shots = [planned_shots[i] for i in keep_mask]
+                    shot_durations = [shot_durations[i] for i in keep_mask]
+                    verified_clean_indices = list(range(len(rendered_shot_paths)))
 
         # Guarantee cover.jpg comes strictly from a verified-clean shot (preferring hook_behavior)
         hook_shot_path = None
@@ -1740,17 +2314,53 @@ class VideoRenderer:
         # Layer 3 optional slow documentary music with sidechaincompress auto-ducking
         music_path = find_optional_music_file(MUSIC_DIR)
 
-        # Ensure subtitles.ass lives directly in job_dir so cwd=job_dir keeps filter path simple & safe
-        local_ass_name = ass_path.name
-        if ass_path.parent.resolve() != job_dir.resolve():
-            local_ass_target = job_dir / local_ass_name
-            local_ass_target.write_bytes(ass_path.read_bytes())
-
+        # Sample-accurately splice natural bird vocalization between pre-narration & CTA (0% VO overlap, immune to concat adelay quirks)
+        effective_master_wav = master_wav_path
+        effective_ass_path = ass_path
         dur = max(2.5, float(audio_duration_sec))
+        vocal_start_for_mix: float = 0.0
+        vocal_dur_for_mix: float = 0.0
+
+        if active_vocal is not None:
+            spliced_wav = job_dir / "narration_with_vocal.wav"
+            shifted_ass = job_dir / "subtitles_with_vocal.ass"
+            new_total_dur = await asyncio.to_thread(
+                splice_vocalization_into_wav,
+                master_wav_path,
+                active_vocal.audio_wav_path,
+                spliced_wav,
+                insert_at_sec=vocal_insert_t,
+                vocal_duration_sec=active_vocal.duration,
+            )
+            await asyncio.to_thread(
+                shift_ass_subtitles_for_vocalization,
+                ass_path,
+                shifted_ass,
+                insert_at_sec=vocal_insert_t,
+                vocal_duration_sec=active_vocal.duration,
+                species_name=str(species.get("common_name") or "Wild Bird"),
+            )
+            effective_master_wav = spliced_wav
+            effective_ass_path = shifted_ass
+            dur = max(2.5, float(new_total_dur))
+            vocal_start_for_mix = vocal_insert_t
+            vocal_dur_for_mix = active_vocal.duration
+
+        # Ensure subtitles.ass lives directly in job_dir so cwd=job_dir keeps filter path simple & safe
+        local_ass_name = effective_ass_path.name
+        if effective_ass_path.parent.resolve() != job_dir.resolve():
+            local_ass_target = job_dir / local_ass_name
+            local_ass_target.write_bytes(effective_ass_path.read_bytes())
+
+        vocal_note = (
+            f" + natural bird vocalization ({vocal_dur_for_mix:.1f}s @ {vocal_start_for_mix:.1f}s, 0% VO overlap)"
+            if active_vocal is not None
+            else ""
+        )
         mix_desc = (
-            f"3-layer mix (narration + {ambience_path.name} + ducked {music_path.name})"
+            f"3-layer mix (narration + {ambience_path.name} + ducked {music_path.name}){vocal_note}"
             if music_path is not None
-            else f"2-layer mix (narration + {ambience_path.name})"
+            else f"2-layer mix (narration + {ambience_path.name}){vocal_note}"
         )
 
         self.db.add_log(
@@ -1762,7 +2372,7 @@ class VideoRenderer:
         cmd_final = build_final_ffmpeg_cmd(
             encoder=self.encoder,
             concat_list_path=concat_list_path,
-            master_wav_path=master_wav_path,
+            master_wav_path=effective_master_wav,
             ambience_path=ambience_path,
             music_path=music_path,
             local_ass_name=local_ass_name,
@@ -1770,6 +2380,8 @@ class VideoRenderer:
             fps=self.fps,
             mp4_path=mp4_path,
             ffmpeg_bin=ffmpeg_bin,
+            vocal_start_sec=vocal_start_for_mix,
+            vocal_duration_sec=vocal_dur_for_mix,
         )
 
         rc, _, stderr = await run_tracked_subprocess(
@@ -1783,7 +2395,7 @@ class VideoRenderer:
             cmd_final = build_final_ffmpeg_cmd(
                 encoder=self.encoder,
                 concat_list_path=concat_list_path,
-                master_wav_path=master_wav_path,
+                master_wav_path=effective_master_wav,
                 ambience_path=ambience_path,
                 music_path=music_path,
                 local_ass_name=local_ass_name,
@@ -1791,6 +2403,8 @@ class VideoRenderer:
                 fps=self.fps,
                 mp4_path=mp4_path,
                 ffmpeg_bin=ffmpeg_bin,
+                vocal_start_sec=vocal_start_for_mix,
+                vocal_duration_sec=vocal_dur_for_mix,
             )
             rc, _, stderr = await run_tracked_subprocess(
                 cmd_final,
@@ -1871,6 +2485,14 @@ class VideoRenderer:
                 "ambient_fit_shots_count": sum(1 for p in framing_plans.values() if p.mode == "ambient_fit"),
                 "full_bleed_shots_count": sum(1 for p in framing_plans.values() if p.mode != "ambient_fit"),
                 "headless_shots_swapped": headless_shots_swapped,
+                "vocalization_showcase": {
+                    "enabled": active_vocal is not None,
+                    "start_sec": round(vocal_start_for_mix, 2) if active_vocal is not None else None,
+                    "duration_sec": round(vocal_dur_for_mix, 2) if active_vocal is not None else None,
+                    "source_video_id": active_vocal.clip.video_id if active_vocal is not None else None,
+                    "acoustic_score": active_vocal.score if active_vocal is not None else None,
+                    "source_reason": active_vocal.source_reason if active_vocal is not None else None,
+                },
             },
             "segments": [
                 {
@@ -1880,7 +2502,7 @@ class VideoRenderer:
                     "duration_sec": round(seg.seg_duration, 3),
                     "text": seg.text,
                 }
-                for seg in aligned_segments
+                for seg in effective_segments
             ],
             "files": {
                 "mp4": str(mp4_path),

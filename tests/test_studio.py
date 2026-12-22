@@ -2289,3 +2289,707 @@ def test_generate_json_with_budget_uses_minimal_level_and_recovers_from_generic_
     assert str(seen_configs[0].thinking_config.thinking_level).upper().endswith("MINIMAL")
     assert seen_configs[1].thinking_config is None
     assert seen_configs[1].max_output_tokens == 1536
+
+
+def test_action_complete_scene_cut_snapping_and_mid_action_extension(tmp_path: Path) -> None:
+    """Verify action shots hold unbroken up to 9s, snap to real camera cuts, and auto-extend when cut mid-action."""
+    from app.subtitle_engine import AlignedSegment
+    from app.video_renderer import (
+        plan_visual_shots_with_reserve,
+        try_extend_mid_action_shot,
+    )
+
+    f1 = tmp_path / "eagle_dive.mp4"
+    f2 = tmp_path / "eagle_soar.mp4"
+    f1.write_bytes(b"0")
+    f2.write_bytes(b"0")
+
+    # 1. An 8.6s foraging_ecology segment with scene_cuts_by_file stays ONE unbroken 8.6s hunting shot (not chopped at 4.3s!)
+    clips_hold = [
+        DownloadedClipSegment(f1, "vid1", "foraging_ecology", 9.0, 0.0, 16.0, 0.0, 16.0),
+        DownloadedClipSegment(f2, "vid2", "habitat_life", 8.5, 0.0, 14.0, 0.0, 14.0),
+    ]
+    segs_hold = [
+        AlignedSegment("foraging_ecology", "Eagle dives and lifts the fish cleanly from icy water.", 0.0, 8.6),
+        AlignedSegment("habitat_life", "Across the frozen sea coast.", 8.6, 15.6),
+    ]
+    planned_hold, _ = plan_visual_shots_with_reserve(
+        segs_hold, clips_hold, scene_cuts_by_file={str(f1): [], str(f2): []}
+    )
+    foraging_shots = [p for p in planned_hold if p.action_tag == "foraging_ecology"]
+    assert len(foraging_shots) == 1
+    assert abs(foraging_shots[0].duration - 8.6) < 0.01
+
+    # 2. On a 12.0s foraging_ecology segment where real documentary cut is at 7.4s (after fish lift), snap Shot #1 to ~7.32s!
+    segs_snap = [AlignedSegment("foraging_ecology", "Full dive splash and fish lift.", 0.0, 12.0)]
+    planned_snap, _ = plan_visual_shots_with_reserve(
+        segs_snap,
+        clips_hold,
+        scene_cuts_by_file={str(f1): [7.4], str(f2): []},
+    )
+    assert len(planned_snap) == 2
+    assert abs(planned_snap[0].duration - 7.32) < 0.05
+    assert abs(sum(p.duration for p in planned_snap) - 12.0) < 0.01
+
+    # 3. Mid-action extension extends Shot #0 into its unused continuous reserve tail up to camera cut (7.8s), rebalancing Shot #1 cleanly!
+    segs_ext = [
+        AlignedSegment("habitat_life", "Shot A.", 0.0, 4.5),
+        AlignedSegment("closing_shot", "Shot B.", 4.5, 10.5),
+    ]
+    clips_ext = [
+        DownloadedClipSegment(f1, "vid1", "habitat_life", 9.0, 0.0, 14.0, 0.0, 14.0),
+        DownloadedClipSegment(f2, "vid2", "closing_shot", 8.5, 0.0, 12.0, 0.0, 12.0),
+    ]
+    p_ext, res_ext = plan_visual_shots_with_reserve(segs_ext, clips_ext)
+    orig_total = sum(p.duration for p in p_ext)
+    info = try_extend_mid_action_shot(
+        p_ext,
+        res_ext,
+        0,
+        scene_cuts_by_file={str(f1): [7.8]},
+    )
+    assert info is not None
+    assert info["absorbed"] is False
+    assert abs(p_ext[0].duration - 7.72) < 0.05
+    assert abs(sum(p.duration for p in p_ext) - orig_total) < 0.01
+    # Verify remaining reserve on f1 starts strictly AFTER extended shot + gap (0% overlap!)
+    f1_res = [r for r in res_ext if r.file_path == f1]
+    assert f1_res and f1_res[0].local_start_sec >= (p_ext[0].trim_start + p_ext[0].duration + 0.10)
+
+    # 4. Verify parse_tile_audit_payload captures cut_mid_action=True while keeping clean=True
+    verdicts = VisionJudge.parse_tile_audit_payload(
+        {
+            "tiles": [
+                {
+                    "tile": 1,
+                    "clean": True,
+                    "is_ai_or_cgi": False,
+                    "has_human": False,
+                    "has_text_or_graphic": False,
+                    "has_bird": True,
+                    "has_bird_face": True,
+                    "face_cropped": False,
+                    "cut_mid_action": True,
+                    "reason": "talons entering water mid-catch",
+                }
+            ]
+        },
+        1,
+    )
+    assert verdicts[0].clean is True
+    assert verdicts[0].cut_mid_action is True
+
+
+def test_static_photo_and_ken_burns_slideshow_rejection(tmp_path: Path) -> None:
+    """Verify title slideshow filters, frozen still-photo & Ken Burns pan/zoom rejection, and real-motion preservation."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    from app.vision_judge import (
+        detect_stage1_static_slideshow,
+        detect_static_frames_in_sequence,
+        is_frame_pair_static_or_ken_burns,
+        is_rendered_shot_static,
+    )
+
+    # 1. Title filter blocks slideshow/photo/wallpaper titles without false-blocking real wildlife documentaries
+    assert YouTubeScout.is_title_allowed("Snowy Owl Photo Slideshow 4K") is False
+    assert YouTubeScout.is_title_allowed("Beautiful Eagle Pictures of North America") is False
+    assert YouTubeScout.is_title_allowed("Kingfisher Wallpapers & Still Photos") is False
+    assert YouTubeScout.is_title_allowed("Owl Ken Burns Photo Gallery") is False
+    assert YouTubeScout.is_title_allowed("Harpy Eagle Audio Only Nature Ambience") is False
+    assert YouTubeScout.is_title_allowed("Snowy Owl Flying in Arctic Tundra 4K Wildlife") is True
+    assert YouTubeScout.is_title_allowed("Kingfisher Diving Into River Wild Nature") is True
+
+    # 2. Build a textured natural-style 480x480 canvas (foliage + branches + bird)
+    rng = np.random.default_rng(123)
+    yy, xx = np.mgrid[0:480, 0:480].astype(np.float32)
+    bg = (
+        115.0
+        + 38.0 * np.sin(xx * 0.045) * np.cos(yy * 0.038)
+        + 24.0 * np.sin((xx + yy) * 0.085)
+        + 16.0 * np.cos((xx - 1.3 * yy) * 0.14)
+    )
+    canvas = Image.fromarray(np.clip(bg, 20, 235).astype(np.uint8), mode="L").convert("RGB")
+    draw = ImageDraw.Draw(canvas)
+    # Branch & wild bird shape near center
+    draw.line([(40, 320), (440, 285)], fill=(70, 52, 35), width=14)
+    draw.ellipse([(185, 195), (295, 305)], fill=(42, 48, 56), outline=(220, 210, 195), width=4)
+    draw.ellipse([(215, 150), (275, 210)], fill=(235, 232, 225), outline=(35, 35, 35), width=3)
+    draw.polygon([(272, 174), (308, 184), (272, 194)], fill=(240, 190, 40))
+
+    def _save_noisy(im: Image.Image, name: str, sigma: float = 1.0) -> Path:
+        arr = np.asarray(im, dtype=np.float32) + rng.normal(0.0, sigma, (im.height, im.width, 3))
+        out = tmp_path / name
+        Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).save(out, format="JPEG", quality=90)
+        return out
+
+    base = canvas.crop((60, 60, 420, 420))  # 360x360
+    p_base = _save_noisy(base, "base.jpg", sigma=0.0)
+    p_frozen = _save_noisy(base, "frozen.jpg", sigma=1.1)
+    p_pan = _save_noisy(canvas.crop((84, 60, 444, 420)), "ken_burns_pan.jpg", sigma=1.0)
+    p_zoom = _save_noisy(
+        canvas.crop((72, 72, 408, 408)).resize((360, 360), Image.Resampling.BICUBIC),
+        "ken_burns_zoom.jpg",
+        sigma=1.0,
+    )
+    p_panzoom = _save_noisy(
+        canvas.crop((80, 68, 412, 400)).resize((360, 360), Image.Resampling.BICUBIC),
+        "ken_burns_panzoom.jpg",
+        sigma=1.0,
+    )
+
+    # Genuine moving wildlife on tripod: background stays still, bird moves head/wings!
+    moving_im = base.copy()
+    mdraw = ImageDraw.Draw(moving_im)
+    mdraw.ellipse([(140, 110), (235, 215)], fill=(245, 240, 230), outline=(25, 25, 25), width=4)
+    mdraw.polygon([(115, 148), (150, 138), (150, 162)], fill=(240, 185, 35))
+    mdraw.ellipse([(210, 190), (315, 285)], fill=(25, 30, 38), outline=(235, 235, 235), width=4)
+    p_moving_1 = _save_noisy(moving_im, "moving_1.jpg", sigma=0.8)
+
+    moving_im2 = base.copy()
+    mdraw2 = ImageDraw.Draw(moving_im2)
+    mdraw2.ellipse([(190, 90), (290, 195)], fill=(250, 245, 235), outline=(20, 20, 20), width=4)
+    mdraw2.polygon([(285, 128), (325, 140), (285, 152)], fill=(245, 190, 40))
+    mdraw2.ellipse([(140, 205), (245, 300)], fill=(30, 36, 44), outline=(230, 230, 230), width=4)
+    p_moving_2 = _save_noisy(moving_im2, "moving_2.jpg", sigma=0.8)
+
+    # 3. Pairwise frozen & Ken Burns detection
+    assert is_frame_pair_static_or_ken_burns(p_base, p_frozen) == (True, "frozen_still_photo")
+    assert is_frame_pair_static_or_ken_burns(p_base, p_pan) == (True, "ken_burns_still_photo")
+    assert is_frame_pair_static_or_ken_burns(p_base, p_zoom) == (True, "ken_burns_still_photo")
+    assert is_frame_pair_static_or_ken_burns(p_base, p_panzoom) == (True, "ken_burns_still_photo")
+    assert is_frame_pair_static_or_ken_burns(p_base, p_moving_1) == (False, "")
+    assert is_frame_pair_static_or_ken_burns(p_moving_1, p_moving_2) == (False, "")
+
+    # 4. Sequence detection isolates static middle span while keeping genuine moving frames
+    seq_reasons, st_pairs, tot_pairs = detect_static_frames_in_sequence(
+        [p_moving_1, p_moving_2, p_base, p_pan, p_moving_1]
+    )
+    assert tot_pairs == 4
+    assert st_pairs == 1
+    assert set(seq_reasons.keys()) == {2, 3}
+    assert seq_reasons[2] == "ken_burns_still_photo"
+
+    # 5. Stage 1 slideshow guard catches frozen/Ken-Burns slideshow video & passes moving documentary
+    is_ss, _, _, _ = detect_stage1_static_slideshow([p_base, p_frozen, p_base, p_pan, p_base, p_zoom, p_base, p_frozen])
+    assert is_ss is True
+    is_ss_real, _, _, _ = detect_stage1_static_slideshow(
+        [p_base, p_moving_1, p_moving_2, p_base, p_moving_1, p_moving_2, p_base, p_moving_1]
+    )
+    assert is_ss_real is False
+
+    # 6. Final Shot Gate rendered shot check rejects frozen/Ken-Burns/half-frozen & passes moving shots
+    assert is_rendered_shot_static([p_base, p_frozen, p_base]) == (True, "frozen_still_photo")
+    assert is_rendered_shot_static([p_base, p_zoom, p_panzoom])[0] is True
+    assert is_rendered_shot_static([p_moving_1, p_base, p_frozen]) == (True, "frozen_still_photo")
+    assert is_rendered_shot_static([p_base, p_moving_1, p_moving_2]) == (False, "")
+
+    # 7. audit_frames_zero_tolerance honors pre_rejected_reasons at $0 API cost without needing GEMINI_API_KEY
+    db = DatabaseManager(tmp_path / "static_test.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    judge = VisionJudge(db=db, quota_guard=qg)
+    verdicts = asyncio.run(
+        judge.audit_frames_zero_tolerance(
+            species={"common_name": "Snowy Owl", "scientific_name": "Bubo scandiacus"},
+            frame_paths=[p_base, p_frozen],
+            work_dir=tmp_path / "audit_out",
+            pre_rejected_reasons={0: "frozen_still_photo", 1: "frozen_still_photo"},
+        )
+    )
+    assert len(verdicts) == 2
+    assert all((not v.clean) and v.is_static_photo for v in verdicts)
+
+
+def test_terrestrial_ground_fowl_excluded_from_seed_expansion_and_queue(tmp_path: Path) -> None:
+    """Verify terrestrial ground fowl (unggas darat) are excluded from SEED_SPECIES, expansion, title filter, and DB queue."""
+    from data.seed_species import (
+        SEED_SPECIES,
+        VALID_CATEGORIES,
+        build_expansion_prompt,
+        is_terrestrial_ground_fowl,
+        sanitize_species_batch,
+    )
+
+    assert "poultry" not in VALID_CATEGORIES
+    assert "flightless" not in VALID_CATEGORIES
+    assert len(SEED_SPECIES) >= 150
+    for common, sci, cat in SEED_SPECIES:
+        assert is_terrestrial_ground_fowl(common, sci, cat) is False, f"Unexpected ground fowl in seed: {common}"
+
+    # Positive exclusions (terrestrial ground fowl / poultry / ratites)
+    for bad in (
+        ("Wild Turkey", "Meleagris gallopavo", "poultry"),
+        ("Red Junglefowl", "Gallus gallus", "poultry"),
+        ("Helmeted Guineafowl", "Numida meleagris", "poultry"),
+        ("Common Ostrich", "Struthio camelus", "flightless"),
+        ("Southern Cassowary", "Casuarius casuarius", "flightless"),
+        ("North Island Brown Kiwi", "Apteryx mantelli", "flightless"),
+        ("South Island Takahe", "Porphyrio hochstetteri", "flightless"),
+        ("Kakapo", "Strigops habroptilus", "parrot"),
+        ("Southern Ground Hornbill", "Bucorvus leadbeateri", "exotic"),
+        ("Golden Pheasant", "Chrysolophus pictus", "poultry"),
+    ):
+        assert is_terrestrial_ground_fowl(*bad) is True
+
+    # Authentic wild birds (flying, singing, nesting, marine) MUST pass
+    for good in (
+        ("Common Nightingale", "Luscinia megarhynchos", "songbird"),
+        ("Baya Weaver", "Ploceus philippinus", "songbird"),
+        ("Common Kingfisher", "Alcedo atthis", "exotic"),
+        ("Harpy Eagle", "Harpia harpyja", "raptor"),
+        ("Emperor Penguin", "Aptenodytes forsteri", "seabird"),
+        ("Mandarin Duck", "Aix galericulata", "waterfowl"),
+        ("Eurasian Wren", "Troglodytes troglodytes", "songbird"),
+        ("Great Hornbill", "Buceros bicornis", "exotic"),
+    ):
+        assert is_terrestrial_ground_fowl(*good) is False
+
+    # Expansion sanitizer strips terrestrial ground fowl automatically
+    sanitized = sanitize_species_batch(
+        [
+            {"common_name": "Wild Turkey", "scientific_name": "Meleagris gallopavo", "category": "poultry"},
+            {"common_name": "Common Ostrich", "scientific_name": "Struthio camelus", "category": "flightless"},
+            {"common_name": "Azure Kingfisher", "scientific_name": "Ceyx azureus", "category": "exotic"},
+            {"common_name": "Wood Thrush", "scientific_name": "Hylocichla mustelina", "category": "songbird"},
+        ]
+    )
+    assert [r[0] for r in sanitized] == ["Azure Kingfisher", "Wood Thrush"]
+    exp_prompt = build_expansion_prompt(["Harpy Eagle"])
+    assert "STRICTLY EXCLUDE" in exp_prompt and "ostriches" in exp_prompt.lower()
+
+    # Legacy DB migration excludes pending ground fowl and migrates pending marine penguins to seabird
+    db = DatabaseManager(tmp_path / "legacy.db")
+    db.initialize()
+    db.add_species_batch(
+        [
+            ("Wild Turkey", "Meleagris gallopavo", "poultry"),
+            ("Common Ostrich", "Struthio camelus", "flightless"),
+            ("South Island Takahe", "Porphyrio hochstetteri", "flightless"),
+            ("Adelie Penguin", "Pygoscelis adeliae", "flightless"),
+        ]
+    )
+    stats = db.sync_true_bird_species_pool()
+    assert stats["excluded_fowl"] == 3
+    assert stats["migrated_marine"] == 1
+    assert stats["added_wild_birds"] >= 150
+
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    sm = SpeciesManager(db=db, quota_guard=qg)
+    for _ in range(12):
+        picked = sm.pick_next_species()
+        assert picked is not None
+        assert is_terrestrial_ground_fowl(picked["common_name"], picked["scientific_name"], picked["category"]) is False
+        db.mark_species_completed(picked["id"], tmp_path / f"done_{picked['id']}")
+
+    # YouTube title filter blocks poultry/ground-fowl videos
+    assert YouTubeScout.is_title_allowed("Wild Chicken & Rooster Feeding 4K") is False
+    assert YouTubeScout.is_title_allowed("Ostrich Running in Savanna 4K") is False
+    assert YouTubeScout.is_title_allowed("Guineafowl Flock in Africa") is False
+
+
+def test_rich_behavior_queries_vision_prioritization_and_audio_stream_picker(tmp_path: Path) -> None:
+    """Verify behavior-rich queries, Vision behavior/vocalization parsing, Stage 2 clip priority, and audio stream picker."""
+    from app.script_tts_engine import ScriptTTSEngine
+    from app.vision_judge import sanitize_vision_payload
+    from app.youtube_scout import pick_best_audio_stream_format, select_clips_for_download
+
+    # 1. Category-tailored behavior queries preserve exact 3 base / 5 extended contract
+    q_song = YouTubeScout.build_queries(
+        {"common_name": "Common Nightingale", "scientific_name": "Luscinia megarhynchos", "category": "songbird"},
+        include_extended=True,
+    )
+    q_raptor = YouTubeScout.build_queries(
+        {"common_name": "Osprey", "scientific_name": "Pandion haliaetus", "category": "raptor"},
+        include_extended=False,
+    )
+    q_seabird = YouTubeScout.build_queries(
+        {"common_name": "Atlantic Puffin", "scientific_name": "Fratercula arctica", "category": "seabird"},
+        include_extended=False,
+    )
+    assert len(q_song) == 5 and "singing" in q_song[1].lower() and "courtship" in q_song[1].lower()
+    assert len(q_raptor) == 3 and "prey" in q_raptor[1].lower() and "nesting" in q_raptor[1].lower()
+    assert len(q_seabird) == 3 and "colony" in q_seabird[1].lower() and "chicks" in q_seabird[1].lower()
+
+    # 2. Vision payload parses behaviors & is_singing_clip and boosts dynamic behavior clip quality
+    clean_pct, _, clips = sanitize_vision_payload(
+        {
+            "is_ai_generated": False,
+            "clean_percentage": 90,
+            "reject_reasons": [],
+            "usable_clips": [
+                {
+                    "start_sec": 10.0,
+                    "end_sec": 30.0,
+                    "action_tag": "habitat_life",
+                    "visual_quality_score": 6.0,
+                    "behaviors": [],
+                    "is_singing_clip": False,
+                },
+                {
+                    "start_sec": 40.0,
+                    "end_sec": 62.0,
+                    "action_tag": "social_courtship",
+                    "visual_quality_score": 8.6,
+                    "behaviors": ["courtship_dance", "singing_calling"],
+                    "is_singing_clip": True,
+                },
+                {
+                    "start_sec": 80.0,
+                    "end_sec": 110.0,
+                    "action_tag": "foraging_ecology",
+                    "visual_quality_score": 8.8,
+                    "behaviors": ["feeding_chicks", "nest_eggs"],
+                    "is_singing_clip": False,
+                },
+            ],
+        },
+        video_id="vidBehav",
+        video_url="https://youtube.com/watch?v=vidBehav",
+        video_duration=240.0,
+    )
+    assert clean_pct == 90.0
+    assert len(clips) == 3
+    vocal_clip = next(c for c in clips if c.has_bird_vocalization)
+    assert "courtship_dance" in vocal_clip.behavior_highlights
+    assert "singing_calling" in vocal_clip.behavior_highlights
+    assert vocal_clip.visual_quality_score > 8.6
+
+    # 3. select_clips_for_download ALWAYS preserves the vocalization clip even under a tight cap
+    many_idle = [
+        UsableClip("v1", "https://yt/v1", 400.0, i * 25.0, i * 25.0 + 22.0, "habitat_life", 6.2)
+        for i in range(10)
+    ]
+    picked = select_clips_for_download([*many_idle, vocal_clip], max_total_sec=80.0)
+    assert any(c.has_bird_vocalization for c in picked)
+
+    # 4. Audio stream picker selects clean direct HTTPS m4a/aac audio-only stream
+    audio_picked = pick_best_audio_stream_format(
+        [
+            {"vcodec": "avc1", "acodec": "none", "ext": "mp4", "protocol": "https", "url": "https://cdn/v.mp4"},
+            {"vcodec": "none", "acodec": "opus", "ext": "webm", "protocol": "https", "abr": 128, "url": "https://cdn/a.webm"},
+            {"vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "protocol": "https", "abr": 128, "url": "https://cdn/a.m4a", "http_headers": {"User-Agent": "UA"}},
+        ]
+    )
+    assert audio_picked == ("https://cdn/a.m4a", "m4a", "UA")
+
+    # 5. Script prompt celebrates wild behaviors and adds natural bird-call lead-in when showcase available
+    db = DatabaseManager(tmp_path / "script_behav.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    eng = ScriptTTSEngine(db=db, quota_guard=qg)
+    prompt = eng._build_script_prompt(
+        {"common_name": "Common Nightingale", "scientific_name": "Luscinia megarhynchos", "category": "songbird"},
+        hook_archetype=("sensory_immersion", "Drop into sound."),
+        cta_angle=("wonder_invite", "Invite like & subscribe."),
+        target_duration_sec=65.0,
+        has_vocalization_showcase=True,
+    )
+    assert "nest building" in prompt.lower()
+    assert "courtship dances" in prompt.lower()
+    assert "NATURAL BIRD-CALL SHOWCASE ENDING" in prompt
+
+
+def test_end_to_end_bird_vocalization_showcase_zero_vo_overlap_before_cta(tmp_path: Path) -> None:
+    """Verify bioacoustic gate, silence splice, ASS shift, and real FFmpeg render placing pure bird song before CTA."""
+    import subprocess
+
+    import imagehash
+    import numpy as np
+    import soundfile as sf
+
+    from app import OUTPUT_DIR, resolve_binary
+    from app.script_tts_engine import DocumentaryScript
+    from app.subtitle_engine import AlignedSegment
+    from app.video_renderer import VideoRenderer, build_final_ffmpeg_cmd
+    from app.vocalization_engine import (
+        analyze_bird_vocalization_audio,
+        extract_and_verify_bird_vocalization,
+        find_best_vocalization_window_in_signal,
+        find_cta_split_timestamp,
+        shift_ass_subtitles_for_vocalization,
+        splice_silence_into_wav,
+    )
+
+    ffmpeg_bin = resolve_binary("ffmpeg")
+    if not ffmpeg_bin:
+        pytest.skip("ffmpeg not available")
+
+    # 1. Bioacoustic classifier separates genuine bird song/hoots from silence, wind noise, and bass music
+    sr = 16000
+    t4 = np.linspace(0.0, 4.4, int(sr * 4.4), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(99)
+    env_chirp = ((np.sin(2 * np.pi * 1.4 * t4) > 0.25) & (np.sin(2 * np.pi * 5.0 * t4) > -0.2)).astype(np.float32)
+    chirp_freq = 3100.0 + 700.0 * np.sin(2 * np.pi * 6.0 * t4)
+    bird_sig = 0.24 * env_chirp * np.sin(2 * np.pi * np.cumsum(chirp_freq) / sr) + 0.006 * rng.normal(0, 1, t4.size)
+    owl_sig = 0.20 * ((t4 % 1.3) < 0.42).astype(np.float32) * np.sin(2 * np.pi * 540.0 * t4) + 0.005 * rng.normal(0, 1, t4.size)
+    silent_sig = 0.0004 * rng.normal(0, 1, t4.size)
+    noise_sig = rng.normal(0, 0.14, t4.size).astype(np.float32)
+    music_sig = 0.20 * np.sin(2 * np.pi * 95.0 * t4) + 0.16 * np.sin(2 * np.pi * 150.0 * t4) + 0.12 * np.sin(2 * np.pi * 330.0 * t4)
+
+    assert analyze_bird_vocalization_audio(bird_sig, sr).accepted is True
+    assert analyze_bird_vocalization_audio(owl_sig, sr).accepted is True
+    assert analyze_bird_vocalization_audio(silent_sig, sr).accepted is False
+    assert analyze_bird_vocalization_audio(noise_sig, sr).accepted is False
+    assert analyze_bird_vocalization_audio(music_sig, sr).accepted is False
+
+    # 2. Sliding window finds bird chirps in the second half of a 10s clip whose first half is silent
+    full_10s = np.concatenate([np.zeros(int(sr * 5.0), dtype=np.float32), bird_sig, np.zeros(int(sr * 0.6), dtype=np.float32)])
+    win = find_best_vocalization_window_in_signal(full_10s, sr=sr, window_sec=4.2, step_sec=1.0)
+    assert win is not None
+    assert 4.0 <= win[0] <= 5.8 and win[2].accepted is True
+
+    # 3. CTA split point lands cleanly right BEFORE the spoken Like & Subscribe sentence
+    words = [
+        WordTiming("Nightingale", 0.2, 1.0),
+        WordTiming("sings", 1.1, 1.8),
+        WordTiming("at", 1.9, 2.2),
+        WordTiming("dawn.", 2.3, 3.2),
+        WordTiming("Now", 4.1, 4.5),
+        WordTiming("listen", 4.6, 5.1),
+        WordTiming("closely.", 5.2, 5.9),
+        WordTiming("Tap", 6.2, 6.6),
+        WordTiming("like", 6.7, 7.1),
+        WordTiming("and", 7.2, 7.5),
+        WordTiming("subscribe", 7.6, 8.4),
+        WordTiming("today.", 8.5, 9.2),
+    ]
+    aligned = [
+        AlignedSegment("hook_behavior", "Nightingale sings at dawn.", 0.0, 4.0),
+        AlignedSegment("closing_shot", "Now listen closely. Tap like and subscribe today.", 4.0, 9.5),
+    ]
+    split_t = find_cta_split_timestamp(words, aligned, 9.5)
+    assert 5.9 <= split_t <= 6.2
+
+    # 4. Build real 9.5s narration WAV (steady 220 Hz voice tone) + .ass, verify silence splice & subtitle shift
+    narr_sr = 24000
+    t_narr = np.linspace(0.0, 9.5, int(narr_sr * 9.5), endpoint=False, dtype=np.float32)
+    narr_wav = tmp_path / "narr.wav"
+    sf.write(str(narr_wav), 0.18 * np.sin(2 * np.pi * 220.0 * t_narr), narr_sr, subtype="PCM_16")
+    base_ass = generate_ass_subtitles(
+        words,
+        tmp_path / "base.ass",
+        fallback_segments=aligned,
+        video_hook="Voice of the Forest",
+        cta_overlay="Like & Subscribe for Wild Birds",
+        total_audio_duration=9.5,
+    )
+
+    spliced_wav = tmp_path / "spliced.wav"
+    new_dur = splice_silence_into_wav(narr_wav, spliced_wav, insert_at_sec=split_t, silence_duration_sec=4.0)
+    assert abs(new_dur - 13.5) < 0.02
+    sp_data, sp_sr = sf.read(str(spliced_wav), dtype="float32")
+    # Zero voice-over inside [split_t + 0.05, split_t + 3.95]!
+    mid_slice = sp_data[int((split_t + 0.05) * sp_sr) : int((split_t + 3.95) * sp_sr)]
+    assert float(np.max(np.abs(mid_slice))) < 1e-4
+
+    shifted_ass = shift_ass_subtitles_for_vocalization(
+        base_ass,
+        tmp_path / "shifted.ass",
+        insert_at_sec=split_t,
+        vocal_duration_sec=4.0,
+        species_name="Common Nightingale",
+    )
+    ass_txt = shifted_ass.read_text(encoding="utf-8")
+    assert "VocalBadge" in ass_txt
+    assert "♪ NATURAL CALL · COMMON NIGHTINGALE" in ass_txt
+
+    # 5. Real FFmpeg end-to-end render with muxed bird-song video clip -> verify final MP4 audio spectrum!
+    bird_wav_src = tmp_path / "bird_src.wav"
+    t_clip = np.linspace(0.0, 12.0, int(sr * 12.0), endpoint=False, dtype=np.float32)
+    env_c = ((np.sin(2 * np.pi * 1.4 * t_clip) > 0.25) & (np.sin(2 * np.pi * 5.0 * t_clip) > -0.2)).astype(np.float32)
+    bird_12s = 0.28 * env_c * np.sin(2 * np.pi * 3200.0 * t_clip) + 0.005 * rng.normal(0, 1, t_clip.size)
+    sf.write(str(bird_wav_src), bird_12s, sr, subtype="PCM_16")
+
+    clip_main = tmp_path / "main_vid.mp4"
+    clip_vocal = tmp_path / "vocal_vid.mp4"
+    subprocess.run(
+        [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=15:duration=16", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(clip_main)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg_bin, "-y",
+            "-f", "lavfi", "-i", "smptebars=size=360x640:rate=15:duration=12",
+            "-i", str(bird_wav_src),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-shortest",
+            str(clip_vocal),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    dl_clips = [
+        DownloadedClipSegment(clip_main, "vidMain", "hook_behavior", 8.8, 0.0, 15.5, 0.0, 15.5),
+        DownloadedClipSegment(
+            clip_vocal,
+            "vidSong",
+            "social_courtship",
+            9.6,
+            0.0,
+            11.5,
+            0.0,
+            11.5,
+            behavior_highlights=("singing_calling",),
+            has_bird_vocalization=True,
+            has_audio_track=True,
+        ),
+    ]
+
+    db = DatabaseManager(tmp_path / "vocal_render.db")
+    db.initialize()
+    showcase = asyncio.run(
+        extract_and_verify_bird_vocalization(
+            species={"common_name": "Common Nightingale"},
+            cleaned_clips=dl_clips,
+            job_dir=tmp_path / "vjob",
+            subtitle_engine=None,  # bypass model download in unit test; acoustic check runs in full
+            db=db,
+            target_duration_sec=4.0,
+        )
+    )
+    assert showcase is not None
+    assert showcase.audio_wav_path.exists()
+    assert abs(showcase.duration - 4.0) < 0.15
+    showcase.insert_at_sec = split_t
+
+    script = DocumentaryScript(
+        title="The Melodious Common Nightingale",
+        description="Hear the wild nightingale sing. #WildBirds",
+        hashtags=["#WildBirds"],
+        segments=[
+            ScriptSegment("hook_behavior", "Nightingale sings at dawn."),
+            ScriptSegment("closing_shot", "Now listen closely. Tap like and subscribe today."),
+        ],
+        script_model_used="test-model",
+        total_words=12,
+        video_hook="Voice of the Forest",
+        thumbnail_hook="Master of Night Song",
+        cta_overlay="Like & Subscribe for Wild Birds",
+    )
+    species = {"id": 888, "common_name": "Pytest Vocal Nightingale", "scientific_name": "Luscinia testus", "category": "songbird"}
+    renderer = VideoRenderer(db=db, target_resolution=(360, 640), fps=15, encoder_preference=["libx264"])
+
+    # Verify build_final_ffmpeg_cmd includes ambience/music ducking window during natural bird call
+    cmd_check = build_final_ffmpeg_cmd(
+        encoder=renderer.encoder,
+        concat_list_path=tmp_path / "c.txt",
+        master_wav_path=spliced_wav,
+        ambience_path=spliced_wav,
+        music_path=None,
+        local_ass_name="shifted.ass",
+        duration_sec=13.5,
+        fps=15,
+        mp4_path=tmp_path / "out.mp4",
+        vocal_start_sec=split_t,
+        vocal_duration_sec=showcase.duration,
+    )
+    assert "between(t," in " ".join(cmd_check)
+
+    class _PassAllJudge:
+        async def audit_rendered_shots(self, *, shot_paths, out_shot_phashes=None, **_kw):
+            if out_shot_phashes is not None:
+                for i in range(len(shot_paths)):
+                    # Distinct hashes so dedup passes
+                    bits = np.zeros((8, 8), dtype=bool)
+                    bits[i % 8, :] = True
+                    out_shot_phashes[i] = [imagehash.ImageHash(bits)]
+            return {i: (True, "") for i in range(len(shot_paths))}
+
+    out_dir_1: Path | None = None
+    out_dir_2: Path | None = None
+    try:
+        res = asyncio.run(
+            renderer.render_final_short(
+                species=species,
+                script=script,
+                aligned_segments=aligned,
+                downloaded_clips=dl_clips,
+                master_wav_path=narr_wav,
+                ass_path=base_ass,
+                audio_duration_sec=9.5,
+                job_dir=tmp_path / "render_with_vocal",
+                clean_score_avg=92.0,
+                candidates_used=2,
+                source_video_ids=["vidMain", "vidSong"],
+                vision_model_used="test-vision",
+                tts_engine_used="test-tts",
+                vision_judge=_PassAllJudge(),
+                vocalization_showcase=showcase,
+            )
+        )
+        out_dir_1 = res.output_dir
+        assert res.mp4_path.exists()
+        assert abs(res.duration_sec - (9.5 + showcase.duration)) < 0.25
+        meta = json.loads(res.metadata_path.read_text(encoding="utf-8"))
+        assert meta["technical"]["vocalization_showcase"]["enabled"] is True
+        seg_tags = [s["action_tag"] for s in meta["segments"]]
+        assert "bird_vocalization" in seg_tags
+        assert seg_tags[-1] == "closing_shot"
+        assert seg_tags[-2] == "bird_vocalization"
+
+        # Verify actual rendered MP4 audio spectrum: bird 3.2kHz dominates vocal window; 220Hz voice-over is absent during it and returns after!
+        rendered_wav = tmp_path / "rendered_audio.wav"
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(res.mp4_path), "-vn", "-ac", "1", "-ar", "16000", str(rendered_wav)],
+            check=True,
+        )
+        rdata, rsr = sf.read(str(rendered_wav), dtype="float32")
+        v_st = meta["technical"]["vocalization_showcase"]["start_sec"]
+        v_du = meta["technical"]["vocalization_showcase"]["duration_sec"]
+
+        def _band_energy(chunk: np.ndarray, lo: float, hi: float) -> float:
+            spec = np.abs(np.fft.rfft(chunk)) ** 2
+            fr = np.fft.rfftfreq(chunk.size, d=1.0 / float(rsr))
+            return float(spec[(fr >= lo) & (fr <= hi)].sum())
+
+        vocal_chunk = rdata[int((v_st + 0.5) * rsr) : int((v_st + v_du - 0.5) * rsr)]
+        cta_chunk = rdata[int((v_st + v_du + 0.4) * rsr) : int((v_st + v_du + 2.2) * rsr)]
+        assert _band_energy(vocal_chunk, 2900, 3500) > 20.0 * _band_energy(vocal_chunk, 180, 260)
+        assert _band_energy(cta_chunk, 180, 260) > 10.0 * _band_energy(cta_chunk, 2900, 3500)
+
+        # Graceful fallback check: if Final Shot Gate rejects the vocalization shot, render STILL succeeds cleanly at 9.5s!
+        class _RejectVocalShotJudge:
+            async def audit_rendered_shots(self, *, shot_paths, out_shot_phashes=None, **_kw):
+                if out_shot_phashes is not None:
+                    for i in range(len(shot_paths)):
+                        bits = np.zeros((8, 8), dtype=bool)
+                        bits[i % 8, :] = True
+                        out_shot_phashes[i] = [imagehash.ImageHash(bits)]
+                # Flag the vocalization shot (second-to-last shot) as dirty human
+                res_map = {i: (True, "") for i in range(len(shot_paths))}
+                res_map[len(shot_paths) - 2] = (False, "human: presenter")
+                return res_map
+
+        res_fb = asyncio.run(
+            renderer.render_final_short(
+                species=species,
+                script=script,
+                aligned_segments=aligned,
+                downloaded_clips=dl_clips,
+                master_wav_path=narr_wav,
+                ass_path=base_ass,
+                audio_duration_sec=9.5,
+                job_dir=tmp_path / "render_vocal_fallback",
+                clean_score_avg=92.0,
+                candidates_used=2,
+                source_video_ids=["vidMain", "vidSong"],
+                vision_model_used="test-vision",
+                tts_engine_used="test-tts",
+                vision_judge=_RejectVocalShotJudge(),
+                vocalization_showcase=showcase,
+            )
+        )
+        out_dir_2 = res_fb.output_dir
+        assert res_fb.mp4_path.exists()
+        assert abs(res_fb.duration_sec - 9.5) < 0.25
+        meta_fb = json.loads(res_fb.metadata_path.read_text(encoding="utf-8"))
+        assert meta_fb["technical"]["vocalization_showcase"]["enabled"] is False
+    finally:
+        for d in (out_dir_1, out_dir_2):
+            if d is not None and d.parent == OUTPUT_DIR:
+                safe_cleanup(d)
