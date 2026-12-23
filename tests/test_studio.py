@@ -3133,3 +3133,130 @@ def test_anti_monotony_scene_variety_capping_topup_and_alternation(tmp_path: Pat
     assert len(set(scene_keys)) == 3
     for prev_k, next_k in zip(scene_keys, scene_keys[1:]):
         assert prev_k != next_k, f"Back-to-back identical scene scheduled: {scene_keys}"
+
+
+def test_timeout_failover_false_ai_guard_and_cross_clip_reserve_rescue(tmp_path: Path) -> None:
+    """Verify hung-model timeout failover, false Stage-1 AI flag override, query dedup, and cross-clip reserve rescue."""
+    import time
+
+    from app.video_renderer import DownloadedClipSegment, pop_fresh_reserve_span
+    from app.vision_judge import sanitize_vision_payload
+
+    # 1. QuotaGuard immediately times out a hung primary model, puts it on 503 cooldown, and fails over to backup
+    db = DatabaseManager(tmp_path / "timeout_guard.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    called_models: list[str] = []
+
+    def _hanging_primary_then_fast_backup(model_id: str) -> str:
+        called_models.append(model_id)
+        if len(called_models) == 1:
+            time.sleep(0.45)
+            return "too_late"
+        return f"ok:{model_id}"
+
+    result, used_model = asyncio.run(
+        qg.execute_with_routing(
+            "vision",
+            _hanging_primary_then_fast_backup,
+            call_timeout_sec=0.12,
+        )
+    )
+    assert len(called_models) == 2
+    assert called_models[0] != called_models[1]
+    assert used_model == called_models[1]
+    assert result == f"ok:{used_model}"
+
+    # 2. sanitize_vision_payload overrides hallucinated is_ai_generated=True when reasons ONLY describe text/presenter,
+    #    while strictly blocking genuine AI/CGI or empty-reason is_ai_generated=True payloads.
+    clean_pct_ok, reasons_ok, clips_ok = sanitize_vision_payload(
+        {
+            "is_ai_generated": True,
+            "clean_percentage": 76.0,
+            "reject_reasons": [
+                "Panel 00:19 contains hardcoded text overlay",
+                "Panel 02:10 shows human presenter",
+            ],
+            "usable_clips": [
+                {
+                    "start_sec": 28.0,
+                    "end_sec": 64.0,
+                    "action_tag": "foraging_ecology",
+                    "visual_quality_score": 8.9,
+                }
+            ],
+        },
+        video_id="realBirdVid1",
+        video_url="https://youtube.com/watch?v=realBirdVid1",
+        video_duration=180.0,
+    )
+    assert clean_pct_ok == 76.0
+    assert len(clips_ok) == 1
+    assert not any("ai_generated" in r.lower() for r in reasons_ok)
+
+    clean_pct_ai, reasons_ai, clips_ai = sanitize_vision_payload(
+        {
+            "is_ai_generated": True,
+            "clean_percentage": 92.0,
+            "reject_reasons": ["Plastic waxy feathers and synthetic Sora AI motion morphing"],
+            "usable_clips": [
+                {
+                    "start_sec": 5.0,
+                    "end_sec": 45.0,
+                    "action_tag": "habitat_life",
+                    "visual_quality_score": 9.1,
+                }
+            ],
+        },
+        video_id="fakeAiVid1",
+        video_url="https://youtube.com/watch?v=fakeAiVid1",
+        video_duration=180.0,
+    )
+    assert clean_pct_ai == 0.0
+    assert clips_ai == []
+    assert any("ai_generated_video_rejected" in r for r in reasons_ai)
+
+    # 3. pop_fresh_reserve_span jumps immediately to a DIFFERENT clip/video/scene instead of repeating slices
+    #    from an already-flagged clip (even when that flagged clip has matching preferred_action_tag!)
+    f_dup = tmp_path / "dup_clip.mp4"
+    f_alt = tmp_path / "distinct_clip.mp4"
+    f_dup.write_bytes(b"0")
+    f_alt.write_bytes(b"0")
+
+    reserve_pool = [
+        DownloadedClipSegment(
+            f_dup,
+            "vidSame",
+            "foraging_ecology",
+            9.5,
+            0.0,
+            24.0,
+            0.0,
+            24.0,
+            scene_cluster_id=0,
+        ),
+        DownloadedClipSegment(
+            f_alt,
+            "vidOther",
+            "habitat_life",
+            8.7,
+            0.0,
+            18.0,
+            0.0,
+            18.0,
+            scene_cluster_id=2,
+        ),
+    ]
+    popped = pop_fresh_reserve_span(
+        reserve_pool,
+        4.2,
+        preferred_action_tag="foraging_ecology",
+        avoid_video_ids=("vidSame",),
+        avoid_file_paths=(str(f_dup),),
+        avoid_scene_keys=(("vidSame", 0),),
+    )
+    assert popped is not None
+    chosen_clip, _ = popped
+    assert chosen_clip.video_id == "vidOther"
+    assert chosen_clip.file_path == f_alt
+

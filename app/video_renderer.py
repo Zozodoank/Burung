@@ -498,6 +498,8 @@ def pop_fresh_reserve_span(
     *,
     preferred_action_tag: str = "",
     avoid_video_ids: Sequence[str] = (),
+    avoid_file_paths: Sequence[str] = (),
+    avoid_scene_keys: Sequence[tuple[str, int]] = (),
     gap_sec: float = INTER_SHOT_GAP_SEC,
 ) -> Optional[tuple[DownloadedClipSegment, float]]:
     """Pop a strictly unused, never-repeated span of exact target_dur from reserve_clips (mutates pool)."""
@@ -511,6 +513,8 @@ def pop_fresh_reserve_span(
         return None
 
     avoid_set = set(avoid_video_ids)
+    avoid_file_set = {str(p) for p in avoid_file_paths if p}
+    avoid_scene_set = {(str(vid), int(cid)) for vid, cid in avoid_scene_keys}
 
     def _rank(idx: int) -> tuple[Any, ...]:
         clip = reserve_clips[idx]
@@ -518,9 +522,12 @@ def pop_fresh_reserve_span(
         rem = avail - dur
         # Avoid creating awkward 1.2..3.7s stranded stubs when cleaner fits exist
         frag_penalty = 0 if (rem >= 3.8 or rem <= 1.2) else 1
+        scene_key = (clip.video_id, int(getattr(clip, "scene_cluster_id", -1)))
         return (
-            0 if (preferred_action_tag and clip.action_tag == preferred_action_tag) else 1,
+            0 if str(clip.file_path) not in avoid_file_set else 1,
+            0 if scene_key not in avoid_scene_set else 1,
             0 if clip.video_id not in avoid_set else 1,
+            0 if (preferred_action_tag and clip.action_tag == preferred_action_tag) else 1,
             frag_penalty,
             -clip.visual_quality_score,
             -avail,
@@ -2042,7 +2049,15 @@ class VideoRenderer:
                         )
                         continue
 
-                    for attempt in range(1, 5):
+                    avoid_files: list[str] = [str(orig_shot.clip.file_path)]
+                    avoid_scenes: list[tuple[str, int]] = [
+                        (
+                            orig_shot.clip.video_id,
+                            int(getattr(orig_shot.clip, "scene_cluster_id", -1)),
+                        )
+                    ]
+
+                    for attempt in range(1, 11):
                         if cancel_event is not None and cancel_event.is_set():
                             raise asyncio.CancelledError("Render cancelled during fresh reserve replacement")
 
@@ -2051,11 +2066,17 @@ class VideoRenderer:
                             target_dur,
                             preferred_action_tag=orig_shot.action_tag,
                             avoid_video_ids=(orig_shot.clip.video_id,),
+                            avoid_file_paths=avoid_files,
+                            avoid_scene_keys=avoid_scenes,
                         )
                         if popped is None:
                             break
 
                         res_clip, res_start = popped
+                        res_scene_key = (
+                            res_clip.video_id,
+                            int(getattr(res_clip, "scene_cluster_id", -1)),
+                        )
                         res_shot = PlannedShot(
                             segment_index=orig_shot.segment_index,
                             action_tag=orig_shot.action_tag,
@@ -2076,10 +2097,12 @@ class VideoRenderer:
                             )
                             res_plan = res_map.get(0, ShotFramingPlan(has_bird_face=False))
                             if not res_plan.has_bird_face:
+                                avoid_files.append(str(res_clip.file_path))
+                                avoid_scenes.append(res_scene_key)
                                 self.db.add_log(
                                     "WARNING",
                                     "VISION",
-                                    f"Reserve candidate #{attempt} for shot #{bad_idx + 1} has no clear bird face ({res_plan.reason}); trying next fresh span...",
+                                    f"Reserve candidate #{attempt} for shot #{bad_idx + 1} has no clear bird face ({res_plan.reason}); jumping to distinct reserve clip...",
                                 )
                                 continue
 
@@ -2108,10 +2131,12 @@ class VideoRenderer:
                         repl_ok, repl_reason = repl_verdicts.get(0, (False, "unverified_reserve"))
                         cand_hashes = repl_phashes.get(0, [])
                         if not repl_ok:
+                            avoid_files.append(str(res_clip.file_path))
+                            avoid_scenes.append(res_scene_key)
                             self.db.add_log(
                                 "WARNING",
                                 "VISION",
-                                f"Reserve candidate #{attempt} for shot #{bad_idx + 1} rejected by zero-leak/face gate ({repl_reason}); trying next fresh span...",
+                                f"Reserve candidate #{attempt} for shot #{bad_idx + 1} rejected by zero-leak/face gate ({repl_reason}); jumping to distinct reserve clip...",
                             )
                             continue
 
@@ -2124,10 +2149,12 @@ class VideoRenderer:
                             None,
                         )
                         if dup_existing is not None:
+                            avoid_files.append(str(res_clip.file_path))
+                            avoid_scenes.append(res_scene_key)
                             self.db.add_log(
                                 "WARNING",
                                 "VISION",
-                                f"Reserve candidate #{attempt} for shot #{bad_idx + 1} visually duplicates shot #{dup_existing + 1}; trying next fresh span...",
+                                f"Reserve candidate #{attempt} for shot #{bad_idx + 1} visually duplicates shot #{dup_existing + 1}; jumping to distinct reserve clip...",
                             )
                             continue
 

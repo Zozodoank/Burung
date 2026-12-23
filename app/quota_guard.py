@@ -316,7 +316,20 @@ class QuotaGuard:
             )
         )
         is_429 = code == 429 or "resource_exhausted" in msg_lower or "too many requests" in msg_lower
-        is_503 = code in (500, 502, 503, 504) or "unavailable" in msg_lower or "overloaded" in msg_lower
+        is_timeout = (
+            isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+            or code in (408, 504)
+            or "timed out" in msg_lower
+            or "readtimeout" in msg_lower
+            or "connecttimeout" in msg_lower
+            or "timeout" in msg_lower
+        )
+        is_503 = (
+            is_timeout
+            or code in (500, 502, 503, 504)
+            or "unavailable" in msg_lower
+            or "overloaded" in msg_lower
+        )
         mentions_minute = any(pat in msg_lower for pat in MINUTE_QUOTA_PATTERNS)
         mentions_daily = any(pat in msg_lower for pat in DAILY_QUOTA_PATTERNS)
         is_daily = is_429 and mentions_daily and not mentions_minute
@@ -418,6 +431,7 @@ class QuotaGuard:
         *,
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        call_timeout_sec: Optional[float] = None,
     ) -> tuple[T, str]:
         """Execute a Gemini call using Smart Routing, proactive RPM pacing, and cooldown failover."""
         if pool_name not in self.pools:
@@ -494,8 +508,16 @@ class QuotaGuard:
             if pacing_wait > 0:
                 await self._interruptible_sleep(pacing_wait, cancel_event)
 
+            effective_timeout_sec = (
+                float(call_timeout_sec)
+                if call_timeout_sec is not None
+                else (105.0 if pool_name == "tts" else (65.0 if pool_name == "script" else 50.0))
+            )
             try:
-                result = await asyncio.to_thread(call_fn, entry.model_id)
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(call_fn, entry.model_id),
+                    timeout=effective_timeout_sec,
+                )
                 self.record_success(entry.model_id)
                 return result, entry.model_id
             except asyncio.CancelledError:

@@ -16,7 +16,7 @@ from app.db import DatabaseManager
 from app.quota_guard import GlobalAutoStopError, QuotaGuard
 from app.script_tts_engine import ScriptTTSEngine
 from app.species_manager import SpeciesManager
-from app.subtitle_engine import SubtitleEngine
+from app.subtitle_engine import AlignedSegment, SubtitleEngine, WordTiming, generate_ass_subtitles
 from app.video_renderer import (
     DirtyFootageRejectedError,
     InsufficientUniqueFootageError,
@@ -490,6 +490,7 @@ class StudioWorker:
         contributing_candidates: list[Any] = []
         vision_models_used: list[str] = []
         tried_video_ids: set[str] = set()
+        tried_queries: set[str] = set()
         shared_hash_sets: list[Any] = []
         last_stage1_reason = "No eligible clean footage found."
 
@@ -518,6 +519,7 @@ class StudioWorker:
                 cost_tracker=cost_tracker,
                 exclude_video_ids=tried_video_ids,
                 prior_hash_sets=shared_hash_sets,
+                prior_queries=tried_queries,
                 target_clean_sec_override=target_stage1_sec,
                 include_extended_queries=include_extended,
                 max_candidates_override=max_cands,
@@ -656,12 +658,17 @@ class StudioWorker:
                         f"{distinct_scenes} distinct scene(s) across {len(contributing_candidates)} video(s)).",
                     )
 
+            effective_target_scenes = (
+                max(4, target_distinct_scenes - 1)
+                if len(contributing_candidates) >= 2
+                else target_distinct_scenes
+            )
             if (
                 downloaded_clips
                 and downloaded_total >= min_verified_clean_sec
                 and effective_supply >= min_packable_required
                 and diverse_supply >= min_packable_required
-                and distinct_scenes >= target_distinct_scenes
+                and distinct_scenes >= effective_target_scenes
             ):
                 break
 
@@ -676,8 +683,8 @@ class StudioWorker:
                     min_packable_required - diverse_supply,
                 )
                 variety_note = (
-                    f"only {distinct_scenes}/{target_distinct_scenes} distinct scene(s)"
-                    if distinct_scenes < target_distinct_scenes
+                    f"only {distinct_scenes}/{effective_target_scenes} distinct scene(s)"
+                    if distinct_scenes < effective_target_scenes
                     else f"+{next_deficit:.1f}s needed"
                 )
                 self.db.add_log(
@@ -688,11 +695,16 @@ class StudioWorker:
                     f"round {round_num + 1}/{max_footage_rounds})...",
                 )
 
+        effective_min_scenes = (
+            max(3, min_distinct_scenes - 1)
+            if len(contributing_candidates) >= 2
+            else min_distinct_scenes
+        )
         if (
             not downloaded_clips
             or downloaded_total < min_verified_clean_sec
             or effective_supply < min_packable_required
-            or distinct_scenes < min_distinct_scenes
+            or distinct_scenes < effective_min_scenes
         ):
             reason = (
                 last_stage1_reason
@@ -701,7 +713,7 @@ class StudioWorker:
                     f"Rejected after {max_footage_rounds} scout/top-up round(s): accumulated {downloaded_total:.1f}s "
                     f"verified-clean ({effective_supply:.1f}s packable, {distinct_scenes} distinct visual scene(s) "
                     f"across {len(contributing_candidates)} video(s)); need >= {min_verified_clean_sec:.0f}s clean, "
-                    f">= {min_packable_required:.0f}s packable, and >= {min_distinct_scenes} distinct scenes so output is rich & varied."
+                    f">= {min_packable_required:.0f}s packable, and >= {effective_min_scenes} distinct scenes so output is rich & varied."
                 )
             )
             self.db.mark_species_skipped(species["id"], reason)
@@ -786,19 +798,9 @@ class StudioWorker:
             cost_tracker=cost_tracker,
         )
 
-        # Prevent TTS pacing overshoots from exhausting unique footage reserve before Whisper alignment
-        max_safe_narration_sec = round(min(max_output_sec + 2.0, effective_supply * 0.82), 1)
-        if (
-            hasattr(self.script_tts_engine, "fit_narration_duration")
-            and narration.duration_sec > max_safe_narration_sec + 0.35
-        ):
-            narration = await self.script_tts_engine.fit_narration_duration(
-                narration,
-                max_duration_sec=max_safe_narration_sec,
-                cancel_event=self._cancel_event,
-            )
-
         # 5. Audio-First Step C: Local faster-whisper Word Alignment & Clean .ass Subtitles (+ dynamic hook & CTA)
+        # Run Whisper BEFORE duration-fitting so any accidental TTS prompt preamble is trimmed first
+        # without falsely speeding up a natural-length narration!
         self._set_status(
             state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
             stage="WHISPER ALIGNMENT",
@@ -819,6 +821,60 @@ class StudioWorker:
             if sub_result.trimmed_duration_sec > 0
             else narration.duration_sec
         )
+
+        # Prevent post-trim TTS pacing overshoots from exhausting unique footage reserve
+        max_safe_narration_sec = round(min(max_output_sec + 2.0, effective_supply * 0.82), 1)
+        if (
+            hasattr(self.script_tts_engine, "fit_narration_duration")
+            and effective_audio_dur > max_safe_narration_sec + 0.35
+        ):
+            narration.duration_sec = effective_audio_dur
+            fitted = await self.script_tts_engine.fit_narration_duration(
+                narration,
+                max_duration_sec=max_safe_narration_sec,
+                cancel_event=self._cancel_event,
+            )
+            if fitted.duration_sec < effective_audio_dur - 0.05:
+                t_scale = fitted.duration_sec / max(0.01, effective_audio_dur)
+                narration = fitted
+                effective_audio_dur = fitted.duration_sec
+                sub_result.words = [
+                    WordTiming(
+                        word=w.word,
+                        start=round(w.start * t_scale, 3),
+                        end=round(w.end * t_scale, 3),
+                    )
+                    for w in sub_result.words
+                ]
+                scaled_segs: list[AlignedSegment] = []
+                for idx_s, seg_a in enumerate(sub_result.aligned_segments):
+                    st_s = 0.0 if idx_s == 0 else round(seg_a.seg_start * t_scale, 3)
+                    en_s = (
+                        round(effective_audio_dur, 3)
+                        if idx_s == len(sub_result.aligned_segments) - 1
+                        else round(seg_a.seg_end * t_scale, 3)
+                    )
+                    scaled_segs.append(
+                        AlignedSegment(
+                            action_tag=seg_a.action_tag,
+                            text=seg_a.text,
+                            seg_start=st_s,
+                            seg_end=max(st_s + 0.5, en_s),
+                        )
+                    )
+                sub_result.aligned_segments = scaled_segs
+                sub_result.trimmed_duration_sec = effective_audio_dur
+                font_sz = int(getattr(self.subtitle_engine, "font_size", 74))
+                await asyncio.to_thread(
+                    generate_ass_subtitles,
+                    sub_result.words,
+                    sub_result.ass_path,
+                    fallback_segments=sub_result.aligned_segments,
+                    font_size=font_sz,
+                    video_hook=script.video_hook,
+                    cta_overlay=script.cta_overlay,
+                    total_audio_duration=effective_audio_dur,
+                )
 
         # Anchor natural bird vocalization right BEFORE the final spoken Like & Subscribe CTA
         if vocal_showcase is not None:

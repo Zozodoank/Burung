@@ -83,7 +83,10 @@ class SpeciesManager:
             f"Requesting +{batch_size} new authentic wild bird species via Vision pool...",
         )
 
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=60_000),
+        )
 
         def _call(model_id: str) -> dict[str, Any]:
             response = client.models.generate_content(

@@ -362,7 +362,10 @@ class ScriptTTSEngine:
             target_duration_sec=target_duration_sec,
             has_vocalization_showcase=has_vocalization_showcase,
         )
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=55_000),
+        )
 
         def _call(model_id: str) -> tuple[dict[str, Any], Any]:
             cfg_kwargs: dict[str, Any] = {
@@ -657,7 +660,7 @@ class ScriptTTSEngine:
         voice_name = str(self.quota_guard.tts_config.get("gemini_voice", "Despina"))
         client_v1beta = genai.Client(
             api_key=api_key,
-            http_options=types.HttpOptions(api_version="v1beta"),
+            http_options=types.HttpOptions(api_version="v1beta", timeout=90_000),
         )
 
         def _extract_audio_from_response(response: Any) -> Optional[tuple[bytes, str]]:
@@ -701,7 +704,7 @@ class ScriptTTSEngine:
                     # Retry via v1alpha for preview/newer Gemini TTS models requiring v1alpha schema
                     client_v1alpha = genai.Client(
                         api_key=api_key,
-                        http_options=types.HttpOptions(api_version="v1alpha"),
+                        http_options=types.HttpOptions(api_version="v1alpha", timeout=90_000),
                     )
                     response = client_v1alpha.models.generate_content(
                         model=model_id,

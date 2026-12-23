@@ -1170,12 +1170,29 @@ class YouTubeScout:
         cost_tracker: Optional[JobCostTracker] = None,
         exclude_video_ids: Optional[set[str]] = None,
         prior_hash_sets: Optional[list[list[imagehash.ImageHash]]] = None,
+        prior_queries: Optional[set[str]] = None,
         target_clean_sec_override: Optional[float] = None,
         include_extended_queries: bool = False,
         max_candidates_override: Optional[int] = None,
     ) -> AccumulationResult:
         """Stage 1: Search YouTube, sample 9:16 grids, phash dedup, and accumulate candidates (supports multi-round top-up)."""
-        queries = self.build_queries(species, include_extended=include_extended_queries)
+        all_queries = list(self.build_queries(species, include_extended=include_extended_queries))
+        if include_extended_queries:
+            common_q = str(species.get("common_name") or "").strip()
+            sci_q = str(species.get("scientific_name") or "").strip()
+            extra_fallbacks = [
+                f"{common_q} bird wildlife footage 4k",
+                f"{sci_q} wild bird footage" if sci_q else f"{common_q} natural habitat footage",
+            ]
+            for eq in extra_fallbacks:
+                if eq and eq not in all_queries:
+                    all_queries.append(eq)
+
+        if prior_queries is not None:
+            untried = [q for q in all_queries if q not in prior_queries]
+            queries = untried if untried else all_queries
+        else:
+            queries = all_queries
         seen_ids: set[str] = set(exclude_video_ids or ())
         raw_candidates: list[dict[str, Any]] = []
 
@@ -1197,6 +1214,8 @@ class YouTubeScout:
         )
 
         for q_idx, query in enumerate(queries, start=1):
+            if prior_queries is not None:
+                prior_queries.add(query)
             self.db.add_log(
                 "INFO",
                 "SCOUT",
@@ -1336,7 +1355,7 @@ class YouTubeScout:
             cand_scene_count, _ = await asyncio.to_thread(
                 cluster_visual_scenes,
                 [fp for _, fp in frames],
-                similarity_threshold=0.84,
+                similarity_threshold=0.86,
             )
 
             grid_path = job_dir / f"grid_{cand.video_id}.jpg"
