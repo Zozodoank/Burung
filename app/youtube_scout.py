@@ -24,6 +24,8 @@ from app.vision_judge import (
     UsableClip,
     VisionJudge,
     build_contact_sheet_9x16,
+    cap_monotonous_candidate_clips,
+    cluster_visual_scenes,
     detect_stage1_static_slideshow,
     is_perceptual_duplicate,
 )
@@ -449,6 +451,7 @@ class DownloadedClipSegment:
     behavior_highlights: tuple[str, ...] = ()
     has_bird_vocalization: bool = False
     has_audio_track: bool = False
+    scene_cluster_id: int = -1
 
     @property
     def duration(self) -> float:
@@ -1329,6 +1332,13 @@ class YouTubeScout:
                 )
                 continue
 
+            # Measure distinct visual scenes across the 25 sampled frames ($0 local color-layout clustering)
+            cand_scene_count, _ = await asyncio.to_thread(
+                cluster_visual_scenes,
+                [fp for _, fp in frames],
+                similarity_threshold=0.84,
+            )
+
             grid_path = job_dir / f"grid_{cand.video_id}.jpg"
             grid_web_url = f"/temp/{job_id}/grid_{cand.video_id}.jpg"
             _, frame_hashes = await asyncio.to_thread(
@@ -1401,6 +1411,25 @@ class YouTubeScout:
                 on_cooldown_wait=on_cooldown_wait,
                 cost_tracker=cost_tracker,
             )
+            eval_cand.distinct_scene_count = max(1, int(cand_scene_count)) if eval_cand.usable_clips else 0
+            max_per_scene = float(getattr(vision_judge, "max_single_scene_sec", 22.0))
+            if (
+                1 <= eval_cand.distinct_scene_count <= 3
+                and eval_cand.usable_seconds > eval_cand.distinct_scene_count * max_per_scene + 2.0
+            ):
+                prev_sec = eval_cand.usable_seconds
+                eval_cand.usable_clips = cap_monotonous_candidate_clips(
+                    eval_cand.usable_clips,
+                    eval_cand.distinct_scene_count,
+                    max_per_scene_sec=max_per_scene,
+                )
+                eval_cand.usable_seconds = round(sum(c.duration for c in eval_cand.usable_clips), 2)
+                self.db.add_log(
+                    "INFO",
+                    "SCOUT",
+                    f"Anti-monotony cap [{cand.video_id}]: video has only {eval_cand.distinct_scene_count} distinct visual scene(s) -> "
+                    f"taking top {eval_cand.usable_seconds:.1f}s (from {prev_sec:.1f}s) and scouting more videos for rich scene variety.",
+                )
             evaluated.append(eval_cand)
             latest_result = vision_judge.evaluate_accumulation(
                 evaluated,

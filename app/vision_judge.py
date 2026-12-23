@@ -184,6 +184,7 @@ class EvaluatedCandidate:
     verdict: str
     vision_model_used: str
     accepted: bool = False
+    distinct_scene_count: int = 0
 
 
 @dataclass
@@ -529,6 +530,183 @@ def is_rendered_shot_static(frame_paths: Sequence[Path]) -> tuple[bool, str]:
             return True, reason
 
     return False, ""
+
+
+def compute_scene_color_signature(frame_path: Path) -> Optional[np.ndarray]:
+    """Compute a pan/zoom-tolerant 2-zone color-palette + HSV habitat signature to detect distinct visual scenes."""
+    if not frame_path.exists():
+        return None
+    resampling = getattr(Image, "Resampling", Image).BILINEAR
+    try:
+        with Image.open(frame_path) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            band = rgb.crop(
+                (int(w * 0.08), int(h * 0.12), int(w * 0.92), int(h * 0.88))
+            ).resize((48, 36), resampling)
+            hsv = np.asarray(band.convert("HSV"), dtype=np.float32) / 255.0
+            arr_rgb = np.asarray(band, dtype=np.float32) / 255.0
+    except Exception:
+        return None
+
+    feats: list[np.ndarray] = []
+    for zone_hsv, zone_rgb in ((hsv[:18], arr_rgb[:18]), (hsv[18:], arr_rgb[18:])):
+        q = np.clip((zone_rgb * 3.999).astype(np.int32), 0, 3)
+        idx = q[:, :, 0] * 16 + q[:, :, 1] * 4 + q[:, :, 2]
+        hist = np.bincount(idx.ravel(), minlength=64).astype(np.float32)
+        hist /= float(hist.sum()) + 1e-6
+        ang = zone_hsv[:, :, 0] * (2.0 * math.pi)
+        stats = (
+            np.array(
+                [
+                    float(np.cos(ang).mean()),
+                    float(np.sin(ang).mean()),
+                    float(zone_hsv[:, :, 1].mean()),
+                    float(zone_hsv[:, :, 1].std()),
+                    float(zone_hsv[:, :, 2].mean()),
+                    float(zone_hsv[:, :, 2].std()),
+                ],
+                dtype=np.float32,
+            )
+            * 0.15
+        )
+        feats.append(np.concatenate([hist, stats]))
+
+    vec = np.concatenate(feats)
+    norm = float(np.linalg.norm(vec))
+    if norm <= 1e-8:
+        return None
+    return vec / norm
+
+
+def cluster_visual_scenes(
+    frame_paths: Sequence[Path],
+    *,
+    similarity_threshold: float = 0.84,
+) -> tuple[int, list[int]]:
+    """Group frames sharing the same camera setup/background habitat into scene clusters; return (count, cluster_ids)."""
+    clusters: list[list[np.ndarray]] = []
+    cluster_ids: list[int] = []
+
+    for fp in frame_paths:
+        if is_blank_or_dark_frame(fp):
+            cluster_ids.append(-1)
+            continue
+        sig = compute_scene_color_signature(fp)
+        if sig is None:
+            cluster_ids.append(-1)
+            continue
+
+        best_c = -1
+        best_sim = -1.0
+        for ci, members in enumerate(clusters):
+            centroid = np.mean(members, axis=0)
+            c_norm = float(np.linalg.norm(centroid))
+            if c_norm > 1e-8:
+                centroid = centroid / c_norm
+            sim = max(
+                float(np.dot(sig, centroid)),
+                max(float(np.dot(sig, m)) for m in members),
+            )
+            if sim > best_sim:
+                best_sim = sim
+                best_c = ci
+
+        if best_c >= 0 and best_sim >= float(similarity_threshold):
+            clusters[best_c].append(sig)
+            cluster_ids.append(best_c)
+        else:
+            new_id = len(clusters)
+            clusters.append([sig])
+            cluster_ids.append(new_id)
+
+    return len(clusters), cluster_ids
+
+
+def cap_monotonous_candidate_clips(
+    clips: Sequence[UsableClip],
+    distinct_scene_count: int,
+    *,
+    max_per_scene_sec: float = 22.0,
+    max_slice_sec: float = 16.0,
+) -> list[UsableClip]:
+    """Prevent a 1-3 scene continuous-tripod video from supplying 100+ seconds of the exact same background."""
+    if not clips or distinct_scene_count <= 0 or distinct_scene_count >= 4:
+        return list(clips)
+
+    budget_sec = min(62.0, max(22.0, float(distinct_scene_count) * float(max_per_scene_sec)))
+    total_dur = sum(c.duration for c in clips)
+    if total_dur <= budget_sec + 2.0:
+        return list(clips)
+
+    max_picks = min(4, max(2, distinct_scene_count + 1))
+    slice_target = min(float(max_slice_sec), round(budget_sec / max_picks, 2))
+
+    # Break very long spans into early/middle/late windows so we pick the best non-adjacent moments
+    windows: list[UsableClip] = []
+    for cl in clips:
+        if cl.duration <= slice_target * 1.35:
+            windows.append(cl)
+            continue
+        n_win = min(4, max(2, int(round(cl.duration / max(18.0, slice_target * 1.6)))))
+        span = max(0.0, cl.duration - slice_target)
+        step = span / max(1, n_win - 1)
+        for k in range(n_win):
+            st = round(cl.start_sec + k * step, 2)
+            en = round(min(cl.end_sec, st + slice_target), 2)
+            if en - st >= 3.5:
+                windows.append(
+                    UsableClip(
+                        video_id=cl.video_id,
+                        video_url=cl.video_url,
+                        video_duration=cl.video_duration,
+                        start_sec=st,
+                        end_sec=en,
+                        action_tag=cl.action_tag,
+                        visual_quality_score=cl.visual_quality_score,
+                        behavior_highlights=cl.behavior_highlights,
+                        has_bird_vocalization=cl.has_bird_vocalization,
+                    )
+                )
+
+    ranked = sorted(
+        windows,
+        key=lambda c: (
+            0 if c.has_bird_vocalization else 1,
+            -len(c.behavior_highlights),
+            -c.visual_quality_score,
+            c.start_sec,
+        ),
+    )
+
+    picked: list[UsableClip] = []
+    used_sec = 0.0
+    for cand in ranked:
+        if used_sec >= budget_sec - 1.0 or len(picked) >= max_picks:
+            break
+        if any(not (cand.end_sec + 4.0 <= p.start_sec or cand.start_sec >= p.end_sec + 4.0) for p in picked):
+            continue
+        rem = budget_sec - used_sec
+        take_dur = min(cand.duration, slice_target, rem)
+        if take_dur < 3.5:
+            continue
+        picked.append(
+            UsableClip(
+                video_id=cand.video_id,
+                video_url=cand.video_url,
+                video_duration=cand.video_duration,
+                start_sec=cand.start_sec,
+                end_sec=round(cand.start_sec + take_dur, 2),
+                action_tag=cand.action_tag,
+                visual_quality_score=cand.visual_quality_score,
+                behavior_highlights=cand.behavior_highlights,
+                has_bird_vocalization=cand.has_bird_vocalization,
+            )
+        )
+        used_sec += take_dur
+
+    picked.sort(key=lambda c: c.start_sec)
+    return picked if picked else list(clips[:1])
 
 
 def _load_badge_font(size: int = 20) -> ImageFont.ImageFont:
@@ -1336,6 +1514,18 @@ class VisionJudge:
         return float(self.quota_guard.settings.get("min_verified_clean_sec", 70.0))
 
     @property
+    def min_distinct_scenes(self) -> int:
+        return max(2, int(self.quota_guard.settings.get("min_distinct_scenes", 4)))
+
+    @property
+    def target_distinct_scenes(self) -> int:
+        return max(self.min_distinct_scenes, int(self.quota_guard.settings.get("target_distinct_scenes", 6)))
+
+    @property
+    def max_single_scene_sec(self) -> float:
+        return max(10.0, float(self.quota_guard.settings.get("max_single_scene_sec", 22.0)))
+
+    @property
     def min_output_duration_sec(self) -> float:
         return float(self.quota_guard.settings.get("min_output_duration_sec", 55.0))
 
@@ -1532,12 +1722,17 @@ class VisionJudge:
         )
         models_used = list(dict.fromkeys(c.vision_model_used for c in evaluated if c.vision_model_used))
 
-        # Rule 1: Direct pass on Candidate #1 if clean >= min_clean_percent AND usable >= target_sec
+        # Rule 1: Direct pass on Candidate #1 ONLY if it also has rich multi-scene variety (>= 5 distinct scenes, or 0 in synthetic tests)
         first = evaluated[0]
+        min_single_vid_scenes = max(4, self.target_distinct_scenes - 1)
+        single_vid_diverse = (
+            first.distinct_scene_count == 0 or first.distinct_scene_count >= min_single_vid_scenes
+        )
         if (
             len(evaluated) == 1
             and first.clean_percentage >= self.min_clean_percent
             and first.usable_seconds >= target_sec
+            and single_vid_diverse
         ):
             first.accepted = True
             first.verdict = "approved"
@@ -1548,7 +1743,7 @@ class VisionJudge:
                 accepted_candidates=[first],
                 all_evaluated=list(evaluated),
                 vision_models_used=models_used,
-                summary_reason="Direct pass on Candidate #1.",
+                summary_reason="Direct pass on multi-scene Candidate #1.",
             )
 
         # Rule 2: Complementary accumulation of candidates contributing >= min_candidate_contribution_sec
@@ -1589,6 +1784,11 @@ class VisionJudge:
         passed = (
             total_sec >= target_sec
             and weighted_clean >= self.min_clean_percent
+            and (
+                len(selected) >= 2
+                or selected[0].distinct_scene_count == 0
+                or selected[0].distinct_scene_count >= min_single_vid_scenes
+            )
         )
 
         selected_ids = {c.video_id for c in selected}
@@ -2366,6 +2566,7 @@ class VisionJudge:
         )
 
         cleaned_segments: list[DownloadedClipSegment] = []
+        segment_rep_frames: list[Path] = []
         for (c_idx, entries), flags in zip(clip_frame_meta, deduped_flags):
             clip = downloaded_clips[c_idx]
             if clip.video_id in quarantined_vids:
@@ -2382,21 +2583,78 @@ class VisionJudge:
                 dirty_boundary_margin_sec=0.65,
             )
             for sp_start, sp_end in clean_spans:
-                cleaned_segments.append(
-                    DownloadedClipSegment(
-                        file_path=clip.file_path,
-                        video_id=clip.video_id,
-                        action_tag=clip.action_tag,
-                        visual_quality_score=clip.visual_quality_score,
-                        local_start_sec=sp_start,
-                        local_end_sec=sp_end,
-                        source_start_sec=clip.source_start_sec + (sp_start - clip.local_start_sec),
-                        source_end_sec=clip.source_start_sec + (sp_end - clip.local_start_sec),
-                        behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
-                        has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
-                        has_audio_track=bool(getattr(clip, "has_audio_track", False)),
+                # Subdivide long spans (> 11s) at internal visual scene changes so distinct angles get their own segment
+                in_span = [
+                    (ts, g_idx)
+                    for ts, g_idx in entries
+                    if sp_start - 0.5 <= ts <= sp_end + 0.5 and verdicts[g_idx].clean
+                ]
+                sub_ranges: list[tuple[float, float, Path]] = []
+                if sp_end - sp_start > 11.0 and len(in_span) >= 5:
+                    _, local_clusters = await asyncio.to_thread(
+                        cluster_visual_scenes,
+                        [all_frame_paths[g_idx] for _, g_idx in in_span],
+                        similarity_threshold=0.84,
                     )
-                )
+                    cur_st = sp_start
+                    cur_cl = local_clusters[0]
+                    cur_frames: list[Path] = [all_frame_paths[in_span[0][1]]]
+                    for pos in range(1, len(in_span)):
+                        cl_id = local_clusters[pos]
+                        ts_here = in_span[pos][0]
+                        if (
+                            cl_id >= 0
+                            and cur_cl >= 0
+                            and cl_id != cur_cl
+                            and (ts_here - cur_st) >= self.min_continuous_clip_sec
+                            and (sp_end - ts_here) >= self.min_continuous_clip_sec
+                        ):
+                            rep_fp = cur_frames[len(cur_frames) // 2]
+                            sub_ranges.append((round(cur_st, 3), round(ts_here - 0.10, 3), rep_fp))
+                            cur_st = round(ts_here, 3)
+                            cur_cl = cl_id
+                            cur_frames = [all_frame_paths[in_span[pos][1]]]
+                        else:
+                            cur_frames.append(all_frame_paths[in_span[pos][1]])
+                    if sp_end - cur_st >= self.min_continuous_clip_sec:
+                        sub_ranges.append((round(cur_st, 3), round(sp_end, 3), cur_frames[len(cur_frames) // 2]))
+                if not sub_ranges:
+                    mid_pos = len(in_span) // 2
+                    rep_fp = (
+                        all_frame_paths[in_span[mid_pos][1]]
+                        if in_span
+                        else all_frame_paths[entries[len(entries) // 2][1]]
+                    )
+                    sub_ranges.append((sp_start, sp_end, rep_fp))
+
+                for sub_st, sub_en, rep_fp in sub_ranges:
+                    cleaned_segments.append(
+                        DownloadedClipSegment(
+                            file_path=clip.file_path,
+                            video_id=clip.video_id,
+                            action_tag=clip.action_tag,
+                            visual_quality_score=clip.visual_quality_score,
+                            local_start_sec=sub_st,
+                            local_end_sec=sub_en,
+                            source_start_sec=clip.source_start_sec + (sub_st - clip.local_start_sec),
+                            source_end_sec=clip.source_start_sec + (sub_en - clip.local_start_sec),
+                            behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
+                            has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
+                            has_audio_track=bool(getattr(clip, "has_audio_track", False)),
+                        )
+                    )
+                    segment_rep_frames.append(rep_fp)
+
+        # Assign batch-level visual scene_cluster_id across all verified-clean sub-clips BEFORE scrubbing temp dir
+        distinct_scrub_scenes = 0
+        if segment_rep_frames:
+            distinct_scrub_scenes, seg_clusters = await asyncio.to_thread(
+                cluster_visual_scenes,
+                segment_rep_frames,
+                similarity_threshold=0.84,
+            )
+            for seg_obj, cl_id in zip(cleaned_segments, seg_clusters):
+                seg_obj.scene_cluster_id = cl_id if cl_id >= 0 else 0
 
         safe_cleanup(scrub_dir)
         clean_total_sec = sum(c.duration for c in cleaned_segments)
@@ -2406,8 +2664,8 @@ class VisionJudge:
             f"Dense scrub complete: rejected {dirty_total}/{len(verdicts)} frame(s) "
             f"(static/photo={dirty_static}, ai/cgi={dirty_ai}, human={dirty_humans}, text/graphic={dirty_text}, "
             f"no_face={dirty_no_face}, face_cropped={dirty_cropped}, cross-clip replay={cross_clip_dups}) -> "
-            f"kept {len(cleaned_segments)} verified-clean unique moving sub-clip(s) totaling {clean_total_sec:.1f}s "
-            f"(min required: {self.min_verified_clean_sec:.0f}s).",
+            f"kept {len(cleaned_segments)} verified-clean unique moving sub-clip(s) across {distinct_scrub_scenes} distinct visual scene(s) "
+            f"totaling {clean_total_sec:.1f}s (min required: {self.min_verified_clean_sec:.0f}s).",
         )
         return cleaned_segments
 

@@ -766,6 +766,7 @@ def carve_out_vocalization_span_from_clips(
                     behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
                     has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
                     has_audio_track=bool(getattr(clip, "has_audio_track", False)),
+                    scene_cluster_id=int(getattr(clip, "scene_cluster_id", -1)),
                 )
             )
         # Keep non-overlapping right portion if long enough
@@ -784,6 +785,7 @@ def carve_out_vocalization_span_from_clips(
                     behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
                     has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
                     has_audio_track=bool(getattr(clip, "has_audio_track", False)),
+                    scene_cluster_id=int(getattr(clip, "scene_cluster_id", -1)),
                 )
             )
     return remaining

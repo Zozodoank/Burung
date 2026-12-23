@@ -2993,3 +2993,143 @@ def test_end_to_end_bird_vocalization_showcase_zero_vo_overlap_before_cta(tmp_pa
         for d in (out_dir_1, out_dir_2):
             if d is not None and d.parent == OUTPUT_DIR:
                 safe_cleanup(d)
+
+
+def test_anti_monotony_scene_variety_capping_topup_and_alternation(tmp_path: Path) -> None:
+    """Verify 1-scene continuous videos never pass alone, get capped, and shot planner alternates visual scenes."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    from app.subtitle_engine import AlignedSegment
+    from app.video_renderer import plan_visual_shots_with_reserve, summarize_scene_variety
+    from app.vision_judge import (
+        cap_monotonous_candidate_clips,
+        cluster_visual_scenes,
+    )
+
+    rng = np.random.default_rng(321)
+
+    def _make_scene_img(name: str, top_rgb: tuple[int, int, int], bot_rgb: tuple[int, int, int], bird_x: int) -> Path:
+        im = Image.new("RGB", (240, 240))
+        d = ImageDraw.Draw(im)
+        d.rectangle([(0, 0), (240, 120)], fill=top_rgb)
+        d.rectangle([(0, 120), (240, 240)], fill=bot_rgb)
+        d.ellipse([(bird_x, 85), (bird_x + 48, 155)], fill=(230, 225, 210), outline=(30, 30, 30), width=3)
+        arr = np.asarray(im, dtype=np.float32) + rng.normal(0.0, 5.0, (240, 240, 3))
+        out = tmp_path / name
+        Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).save(out, format="JPEG", quality=90)
+        return out
+
+    # 1. Same habitat (green reeds + blue river) with bird moving across frame -> still 1 single scene cluster!
+    s1_a = _make_scene_img("river_a.jpg", (50, 145, 55), (25, 85, 175), 40)
+    s1_b = _make_scene_img("river_b.jpg", (54, 140, 58), (28, 82, 172), 110)
+    s1_c = _make_scene_img("river_c.jpg", (48, 148, 52), (24, 88, 178), 165)
+    n_same, cl_same = cluster_visual_scenes([s1_a, s1_b, s1_c], similarity_threshold=0.84)
+    assert n_same == 1 and cl_same == [0, 0, 0]
+
+    # 4 genuinely different habitats -> 4 distinct visual scene clusters
+    s2 = _make_scene_img("sky.jpg", (135, 195, 245), (120, 180, 235), 90)
+    s3 = _make_scene_img("desert.jpg", (215, 175, 95), (185, 130, 65), 100)
+    s4 = _make_scene_img("night_pine.jpg", (20, 42, 32), (38, 28, 22), 80)
+    n_div, cl_div = cluster_visual_scenes([s1_a, s1_b, s2, s3, s4], similarity_threshold=0.84)
+    assert n_div == 4 and len(set(cl_div)) == 4
+
+    # 2. Monotonous 1-scene 180s clip gets capped to <= 23s; 5-scene multi-angle video stays uncapped
+    mono_clips = [UsableClip("vMono", "https://yt/vMono", 220.0, 5.0, 185.0, "foraging_ecology", 9.0)]
+    capped_1 = cap_monotonous_candidate_clips(mono_clips, distinct_scene_count=1, max_per_scene_sec=22.0)
+    assert sum(c.duration for c in capped_1) <= 23.0
+    uncapped_5 = cap_monotonous_candidate_clips(mono_clips, distinct_scene_count=5, max_per_scene_sec=22.0)
+    assert abs(sum(c.duration for c in uncapped_5) - 180.0) < 0.01
+
+    # 3. evaluate_accumulation refuses 1-video direct pass when distinct_scene_count < 5, forcing multi-video combo
+    db = DatabaseManager(tmp_path / "variety.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    judge = VisionJudge(db=db, quota_guard=qg)
+
+    cand_mono = EvaluatedCandidate(
+        index=1,
+        video_id="vMono",
+        video_url="https://yt/vMono",
+        title="Single Tripod Heron",
+        duration_sec=200.0,
+        grid_path=s1_a,
+        grid_web_url="/temp/g1.jpg",
+        clean_percentage=92.0,
+        usable_seconds=135.0,
+        reject_reasons=[],
+        usable_clips=mono_clips,
+        verdict="rejected",
+        vision_model_used="test-vision",
+        distinct_scene_count=2,
+    )
+    assert judge.evaluate_accumulation([cand_mono]).passed is False
+
+    cand_second = EvaluatedCandidate(
+        index=2,
+        video_id="vSecond",
+        video_url="https://yt/vSecond",
+        title="Heron Flying & Nesting",
+        duration_sec=210.0,
+        grid_path=s2,
+        grid_web_url="/temp/g2.jpg",
+        clean_percentage=84.0,
+        usable_seconds=65.0,
+        reject_reasons=[],
+        usable_clips=[UsableClip("vSecond", "https://yt/vSecond", 210.0, 10.0, 75.0, "habitat_life", 8.9)],
+        verdict="rejected",
+        vision_model_used="test-vision",
+        distinct_scene_count=3,
+    )
+    assert judge.evaluate_accumulation([cand_mono, cand_second]).passed is True
+
+    cand_rich = EvaluatedCandidate(
+        index=1,
+        video_id="vRich",
+        video_url="https://yt/vRich",
+        title="BBC Multi-Scene Documentary",
+        duration_sec=300.0,
+        grid_path=s2,
+        grid_web_url="/temp/g3.jpg",
+        clean_percentage=88.0,
+        usable_seconds=140.0,
+        reject_reasons=[],
+        usable_clips=mono_clips,
+        verdict="rejected",
+        vision_model_used="test-vision",
+        distinct_scene_count=6,
+    )
+    assert judge.evaluate_accumulation([cand_rich]).passed is True
+
+    # 4. summarize_scene_variety caps single-scene supply so 90s of 1 scene only counts as 22s diverse supply
+    f_a = tmp_path / "a.mp4"
+    f_b = tmp_path / "b.mp4"
+    f_c = tmp_path / "c.mp4"
+    for fp in (f_a, f_b, f_c):
+        fp.write_bytes(b"0")
+
+    one_scene_dl = [
+        DownloadedClipSegment(f_a, "vidA", "habitat_life", 9.0, 0.0, 48.0, 0.0, 48.0, scene_cluster_id=0),
+        DownloadedClipSegment(f_a, "vidA", "habitat_life", 8.8, 50.0, 95.0, 50.0, 95.0, scene_cluster_id=0),
+    ]
+    n_sc, div_sec = summarize_scene_variety(one_scene_dl, max_single_scene_sec=22.0)
+    assert n_sc == 1 and div_sec == 22.0
+
+    # 5. Shot planner uses brisk multi-scene cuts & NEVER schedules the same scene back-to-back when alternatives exist
+    multi_dl = [
+        DownloadedClipSegment(f_a, "vidA", "habitat_life", 9.2, 0.0, 30.0, 0.0, 30.0, scene_cluster_id=0),
+        DownloadedClipSegment(f_b, "vidB", "habitat_life", 9.0, 0.0, 30.0, 0.0, 30.0, scene_cluster_id=1),
+        DownloadedClipSegment(f_c, "vidC", "habitat_life", 8.9, 0.0, 30.0, 0.0, 30.0, scene_cluster_id=2),
+    ]
+    segs = [
+        AlignedSegment("hook_behavior", "Hook.", 0.0, 11.0),
+        AlignedSegment("habitat_life", "Habitat.", 11.0, 23.0),
+        AlignedSegment("social_courtship", "Dance.", 23.0, 35.0),
+    ]
+    planned, _ = plan_visual_shots_with_reserve(segs, multi_dl, scene_cuts_by_file={})
+    # 35s across non-foraging segments produces >= 8 brisk cuts (avg ~4.1s, never sluggish 9s holds)
+    assert len(planned) >= 8
+    scene_keys = [(p.clip.video_id, p.clip.scene_cluster_id) for p in planned]
+    assert len(set(scene_keys)) == 3
+    for prev_k, next_k in zip(scene_keys, scene_keys[1:]):
+        assert prev_k != next_k, f"Back-to-back identical scene scheduled: {scene_keys}"

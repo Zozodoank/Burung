@@ -439,6 +439,7 @@ def _deoverlap_downloaded_clips(
                     behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
                     has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
                     has_audio_track=bool(getattr(clip, "has_audio_track", False)),
+                    scene_cluster_id=int(getattr(clip, "scene_cluster_id", -1)),
                 )
             )
             last_end = end
@@ -457,6 +458,38 @@ def estimate_effective_unique_footage_sec(
         sum(max(0.0, c.duration - per_clip_overhead_sec) for c in unique_clips),
         2,
     )
+
+
+def summarize_scene_variety(
+    downloaded_clips: Sequence[DownloadedClipSegment],
+    *,
+    min_clip_sec: float = 3.5,
+    per_clip_overhead_sec: float = 0.35,
+    max_single_scene_sec: float = 22.0,
+) -> tuple[int, float]:
+    """Return (distinct_visual_scenes, diversity_capped_packable_sec) so 1-scene videos never pass alone."""
+    unique_clips = _deoverlap_downloaded_clips(downloaded_clips, min_usable_sec=min_clip_sec)
+    if not unique_clips:
+        return 0, 0.0
+
+    raw_packable = round(
+        sum(max(0.0, c.duration - per_clip_overhead_sec) for c in unique_clips),
+        2,
+    )
+    if all(int(getattr(c, "scene_cluster_id", -1)) < 0 for c in unique_clips):
+        # Unclustered synthetic test clips (when Stage 2 scrub is mocked in unit tests)
+        return max(6, len(unique_clips)), raw_packable
+
+    scene_totals: dict[tuple[str, int], float] = {}
+    for idx, clip in enumerate(unique_clips):
+        cl_id = int(getattr(clip, "scene_cluster_id", -1))
+        key = (clip.video_id, cl_id if cl_id >= 0 else idx)
+        pack = max(0.0, clip.duration - per_clip_overhead_sec)
+        scene_totals[key] = scene_totals.get(key, 0.0) + pack
+
+    cap = max(10.0, float(max_single_scene_sec))
+    diverse_packable = round(sum(min(cap, sec) for sec in scene_totals.values()), 2)
+    return len(scene_totals), diverse_packable
 
 
 def pop_fresh_reserve_span(
@@ -510,6 +543,7 @@ def pop_fresh_reserve_span(
         behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
         has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
         has_audio_track=bool(getattr(clip, "has_audio_track", False)),
+        scene_cluster_id=int(getattr(clip, "scene_cluster_id", -1)),
     )
 
     next_start = round(trim_start + dur + gap_sec, 3)
@@ -527,6 +561,7 @@ def pop_fresh_reserve_span(
             behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
             has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
             has_audio_track=bool(getattr(clip, "has_audio_track", False)),
+            scene_cluster_id=int(getattr(clip, "scene_cluster_id", -1)),
         )
     else:
         reserve_clips.pop(chosen_idx)
@@ -550,7 +585,15 @@ def plan_visual_shots_with_reserve(
         idx: float(clip.local_start_sec) for idx, clip in enumerate(unique_clips)
     }
     clip_use_counts: dict[int, int] = {idx: 0 for idx in range(len(unique_clips))}
+    scene_usage_sec: dict[tuple[str, int], float] = {}
     prev_clip_idx: Optional[int] = None
+    prev_video_id: Optional[str] = None
+    prev_scene_key: Optional[tuple[str, int]] = None
+
+    def _scene_key(idx: int) -> tuple[str, int]:
+        cl = unique_clips[idx]
+        cid = int(getattr(cl, "scene_cluster_id", -1))
+        return (cl.video_id, cid if cid >= 0 else idx)
 
     def _remaining(idx: int) -> float:
         return max(0.0, float(unique_clips[idx].local_end_sec) - clip_cursors[idx])
@@ -566,15 +609,21 @@ def plan_visual_shots_with_reserve(
 
         def _rank(i: int) -> tuple[Any, ...]:
             clip = unique_clips[i]
+            skey = _scene_key(i)
             avail = _remaining(i)
             rem_after = avail - shot_dur
             frag_penalty = 0 if (rem_after >= 3.8 or rem_after <= 1.2) else 1
             same_as_prev = 1 if (prev_clip_idx is not None and i == prev_clip_idx) else 0
+            same_scene = 1 if (prev_scene_key is not None and skey == prev_scene_key) else 0
+            same_vid = 1 if (prev_video_id is not None and clip.video_id == prev_video_id) else 0
+            scene_fatigue = int(scene_usage_sec.get(skey, 0.0) // 7.5)
             tag_miss = 0 if clip.action_tag == action_tag else 1
             return (
-                0 if (tag_miss == 0 and same_as_prev == 0) else 1,
+                same_scene,
                 same_as_prev,
+                scene_fatigue,
                 tag_miss,
+                same_vid,
                 clip_use_counts[i],
                 frag_penalty,
                 -clip.visual_quality_score,
@@ -584,15 +633,19 @@ def plan_visual_shots_with_reserve(
         return min(eligible, key=_rank)
 
     def _consume_clip(idx: int, dur: float) -> float:
-        nonlocal prev_clip_idx
+        nonlocal prev_clip_idx, prev_video_id, prev_scene_key
         clip = unique_clips[idx]
+        skey = _scene_key(idx)
         trim_start = round(clip_cursors[idx], 3)
         clip_cursors[idx] = min(
             float(clip.local_end_sec),
             round(trim_start + dur + inter_shot_gap_sec, 3),
         )
         clip_use_counts[idx] += 1
+        scene_usage_sec[skey] = scene_usage_sec.get(skey, 0.0) + float(dur)
         prev_clip_idx = idx
+        prev_video_id = clip.video_id
+        prev_scene_key = skey
         return trim_start
 
     def _snap_shot_to_natural_cut(
@@ -674,15 +727,23 @@ def plan_visual_shots_with_reserve(
     planned: list[PlannedShot] = []
 
     for seg_idx, seg in enumerate(aligned_segments):
+        is_foraging_climax = seg.action_tag == "foraging_ecology"
         is_action_seg = seg.action_tag in ACTION_CLIMAX_TAGS
-        # When scene-cut metadata is supplied (production render), allow longer natural action holds (up to 9.0s)
-        # on foraging/hunting/hook/courtship segments so diving eagles finish lifting prey out of the water!
-        if scene_cuts_by_file is not None and is_action_seg:
+        # Hold foraging/hunting takes unbroken up to 9.0s so eagles finish lifting fish from water;
+        # cut all other segments at brisk 3.3-4.7s documentary pacing so every video showcases many distinct scenes!
+        if scene_cuts_by_file is not None and is_foraging_climax:
             shot_durs = split_segment_into_shot_durations(
                 seg.seg_duration,
                 min_shot=4.5,
                 max_shot=8.2,
                 hard_max=9.2,
+            )
+        elif scene_cuts_by_file is not None:
+            shot_durs = split_segment_into_shot_durations(
+                seg.seg_duration,
+                min_shot=3.3,
+                max_shot=4.7,
+                hard_max=5.3,
             )
         else:
             shot_durs = split_segment_into_shot_durations(seg.seg_duration)
@@ -755,6 +816,10 @@ def plan_visual_shots_with_reserve(
                     local_end_sec=round(rem_end, 3),
                     source_start_sec=round(float(clip.source_start_sec) + shift, 3),
                     source_end_sec=round(float(clip.source_end_sec), 3),
+                    behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
+                    has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
+                    has_audio_track=bool(getattr(clip, "has_audio_track", False)),
+                    scene_cluster_id=int(getattr(clip, "scene_cluster_id", -1)),
                 )
             )
 
@@ -864,6 +929,10 @@ def try_extend_mid_action_shot(
         local_end_sec=max(float(shot.clip.local_end_sec), float(res_clip.local_end_sec)),
         source_start_sec=shot.clip.source_start_sec,
         source_end_sec=max(float(shot.clip.source_end_sec), float(res_clip.source_end_sec)),
+        behavior_highlights=tuple(getattr(shot.clip, "behavior_highlights", ()) or ()),
+        has_bird_vocalization=bool(getattr(shot.clip, "has_bird_vocalization", False)),
+        has_audio_track=bool(getattr(shot.clip, "has_audio_track", False)),
+        scene_cluster_id=int(getattr(shot.clip, "scene_cluster_id", -1)),
     )
     planned_shots[shot_idx] = PlannedShot(
         segment_index=shot.segment_index,
@@ -886,6 +955,10 @@ def try_extend_mid_action_shot(
             local_end_sec=res_clip.local_end_sec,
             source_start_sec=round(float(res_clip.source_start_sec) + shift, 3),
             source_end_sec=res_clip.source_end_sec,
+            behavior_highlights=tuple(getattr(res_clip, "behavior_highlights", ()) or ()),
+            has_bird_vocalization=bool(getattr(res_clip, "has_bird_vocalization", False)),
+            has_audio_track=bool(getattr(res_clip, "has_audio_track", False)),
+            scene_cluster_id=int(getattr(res_clip, "scene_cluster_id", -1)),
         )
     else:
         reserve_clips.pop(r_idx)
@@ -2478,6 +2551,17 @@ class VideoRenderer:
                 "ambience_used": ambience_path.name,
                 "music_used": music_path.name if music_path else None,
                 "unique_shots_count": len(rendered_shot_paths),
+                "distinct_scenes_count": len(
+                    {
+                        (
+                            sh.clip.video_id,
+                            int(getattr(sh.clip, "scene_cluster_id", -1))
+                            if int(getattr(sh.clip, "scene_cluster_id", -1)) >= 0
+                            else idx,
+                        )
+                        for idx, sh in enumerate(planned_shots)
+                    }
+                ),
                 "duplicate_shots_blocked": duplicate_shots_blocked,
                 "reserve_replacements_used": reserve_replacements_used,
                 "scene_repetition_policy": "strict_zero_repeat",

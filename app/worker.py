@@ -22,6 +22,7 @@ from app.video_renderer import (
     InsufficientUniqueFootageError,
     VideoRenderer,
     estimate_effective_unique_footage_sec,
+    summarize_scene_variety,
 )
 from app.vocalization_engine import (
     extract_and_verify_bird_vocalization,
@@ -583,12 +584,19 @@ class StudioWorker:
 
         downloaded_total = 0.0
         effective_supply = 0.0
+        distinct_scenes = 0
+        diverse_supply = 0.0
+        min_distinct_scenes = int(getattr(self.vision_judge, "min_distinct_scenes", 4))
+        target_distinct_scenes = int(getattr(self.vision_judge, "target_distinct_scenes", 6))
+        max_single_scene_sec = float(getattr(self.vision_judge, "max_single_scene_sec", 22.0))
 
         for round_num in range(1, max_footage_rounds + 1):
             is_topup = round_num > 1
             deficit_sec = max(
                 min_verified_clean_sec - downloaded_total,
                 min_packable_required - effective_supply,
+                min_packable_required - diverse_supply,
+                max(0, target_distinct_scenes - distinct_scenes) * 14.0 if is_topup else 0.0,
             )
             target_s1 = (
                 None
@@ -609,7 +617,7 @@ class StudioWorker:
             banner_txt = (
                 f"[{species['category'].upper()}] Scouting & evaluating 9:16 footage for {name}..."
                 if not is_topup
-                else f"[{species['category'].upper()}] Topping up {name} with more clean videos (+{deficit_sec:.0f}s needed, round {round_num}/{max_footage_rounds})..."
+                else f"[{species['category'].upper()}] Topping up {name} with more clean videos (+{deficit_sec:.0f}s / scene variety round {round_num}/{max_footage_rounds})..."
             )
 
             round_acc, round_cands, round_clean = await _acquire_and_scrub_round(
@@ -634,18 +642,26 @@ class StudioWorker:
                 effective_supply = estimate_effective_unique_footage_sec(
                     downloaded_clips, min_clip_sec=min_clip_sec
                 )
+                distinct_scenes, diverse_supply = summarize_scene_variety(
+                    downloaded_clips,
+                    min_clip_sec=min_clip_sec,
+                    max_single_scene_sec=max_single_scene_sec,
+                )
                 if is_topup:
                     self.db.add_log(
                         "INFO",
                         "VISION",
                         f"Top-up round {round_num}/{max_footage_rounds} for [{name}] added +{sum(c.duration for c in round_clean):.1f}s "
-                        f"-> accumulated {downloaded_total:.1f}s verified-clean ({effective_supply:.1f}s packable across {len(contributing_candidates)} video(s)).",
+                        f"-> accumulated {downloaded_total:.1f}s verified-clean ({effective_supply:.1f}s packable, "
+                        f"{distinct_scenes} distinct scene(s) across {len(contributing_candidates)} video(s)).",
                     )
 
             if (
                 downloaded_clips
                 and downloaded_total >= min_verified_clean_sec
                 and effective_supply >= min_packable_required
+                and diverse_supply >= min_packable_required
+                and distinct_scenes >= target_distinct_scenes
             ):
                 break
 
@@ -655,29 +671,37 @@ class StudioWorker:
 
             if round_num < max_footage_rounds:
                 next_deficit = max(
+                    0.0,
                     min_verified_clean_sec - downloaded_total,
-                    min_packable_required - effective_supply,
+                    min_packable_required - diverse_supply,
+                )
+                variety_note = (
+                    f"only {distinct_scenes}/{target_distinct_scenes} distinct scene(s)"
+                    if distinct_scenes < target_distinct_scenes
+                    else f"+{next_deficit:.1f}s needed"
                 )
                 self.db.add_log(
                     "INFO",
                     "SCOUT",
-                    f"Keeping {downloaded_total:.1f}s verified-clean ({effective_supply:.1f}s packable) for [{name}] "
-                    f"and searching additional {name} videos to top up +{next_deficit:.1f}s "
-                    f"(round {round_num + 1}/{max_footage_rounds})...",
+                    f"Keeping {downloaded_total:.1f}s verified-clean ({distinct_scenes} scene(s) across {len(contributing_candidates)} video(s)) "
+                    f"for [{name}] and searching additional {name} videos ({variety_note}, "
+                    f"round {round_num + 1}/{max_footage_rounds})...",
                 )
 
         if (
             not downloaded_clips
             or downloaded_total < min_verified_clean_sec
             or effective_supply < min_packable_required
+            or distinct_scenes < min_distinct_scenes
         ):
             reason = (
                 last_stage1_reason
                 if downloaded_total <= 0.0 and not contributing_candidates
                 else (
-                    f"Rejected after {max_footage_rounds} scout/top-up round(s): accumulated only {downloaded_total:.1f}s "
-                    f"verified-clean ({effective_supply:.1f}s packable unique footage across {len(contributing_candidates)} video(s)); "
-                    f"need >= {min_verified_clean_sec:.0f}s clean and >= {min_packable_required:.0f}s packable so scenes never repeat."
+                    f"Rejected after {max_footage_rounds} scout/top-up round(s): accumulated {downloaded_total:.1f}s "
+                    f"verified-clean ({effective_supply:.1f}s packable, {distinct_scenes} distinct visual scene(s) "
+                    f"across {len(contributing_candidates)} video(s)); need >= {min_verified_clean_sec:.0f}s clean, "
+                    f">= {min_packable_required:.0f}s packable, and >= {min_distinct_scenes} distinct scenes so output is rich & varied."
                 )
             )
             self.db.mark_species_skipped(species["id"], reason)
