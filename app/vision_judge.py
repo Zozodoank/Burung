@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import math
 import os
@@ -18,10 +19,11 @@ from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
 
 from app import resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
+from app.aivene_client import AiveneAuthOrBillingError, call_aivene_json_sync
 from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.fonts import load_pil_font
-from app.quota_guard import QuotaGuard
+from app.quota_guard import AiveneFallbackRequired, GlobalAutoStopError, QuotaGuard
 
 ACTION_TAGS: tuple[str, ...] = (
     "hook_behavior",
@@ -59,16 +61,38 @@ ACTION_TAG_ALIASES: dict[str, str] = {
 
 BEHAVIOR_HIGHLIGHTS: tuple[str, ...] = (
     "colony_flocking",
+    "nest_building",
     "nest_eggs",
     "feeding_chicks",
     "hunting_foraging",
     "flight_soaring",
     "singing_calling",
     "courtship_dance",
+    "territorial_chase",
+    "bathing_preening",
     "unique_behavior",
 )
 
 BEHAVIOR_HIGHLIGHT_ALIASES: dict[str, str] = {
+    # Priority aliases (first match wins): specific behaviors BEFORE generic 'nest'/'feed'/'display' keys
+    "bower": "courtship_dance",
+    "nest_build": "nest_building",
+    "build": "nest_building",
+    "weav": "nest_building",
+    "twig": "nest_building",
+    "carrying_material": "nest_building",
+    "chase": "territorial_chase",
+    "territor": "territorial_chase",
+    "fight": "territorial_chase",
+    "drive_away": "territorial_chase",
+    "driving": "territorial_chase",
+    "mobbing": "territorial_chase",
+    "rival": "territorial_chase",
+    "intrud": "territorial_chase",
+    "bath": "bathing_preening",
+    "preen": "bathing_preening",
+    "splash": "bathing_preening",
+    "groom": "bathing_preening",
     "colony": "colony_flocking",
     "flock": "colony_flocking",
     "flocking": "colony_flocking",
@@ -107,7 +131,6 @@ BEHAVIOR_HIGHLIGHT_ALIASES: dict[str, str] = {
     "bower": "courtship_dance",
     "unique": "unique_behavior",
     "tool": "unique_behavior",
-    "bath": "unique_behavior",
     "mimic": "unique_behavior",
 }
 
@@ -217,6 +240,19 @@ class FrameAuditVerdict:
     has_bird_face: bool = True
     face_cropped: bool = False
     cut_mid_action: bool = False
+    reason: str = ""
+    behavior: str = ""  # dense per-frame label: canonical active behavior, 'resting_perching', or '' (not labeled)
+
+
+@dataclass(frozen=True)
+class PreTriageVerdict:
+    """Early pre-download Gemini verdict on instant YouTube preview thumbnails (before any video stream is downloaded)."""
+
+    video_id: str
+    passed: bool
+    is_ai_or_cgi: bool = False
+    is_wrong_species_or_owl: bool = False
+    is_static_or_text_heavy: bool = False
     reason: str = ""
 
 
@@ -1353,6 +1389,7 @@ def sanitize_vision_payload(
     video_url: str,
     video_duration: float,
     min_continuous_clip_sec: float = 3.5,
+    allow_vocalization: bool = True,
 ) -> tuple[float, list[str], list[UsableClip]]:
     """Validate and clamp Gemini Vision JSON output, enforcing >= 3.5s continuous clips."""
     raw_pct = raw_data.get("clean_percentage", 0.0)
@@ -1402,6 +1439,19 @@ def sanitize_vision_payload(
         "dall-e",
         "dalle",
         "artificial glow",
+        "not real",
+        "fake",
+        "video game",
+        "illustration",
+        "drawing",
+        "painting",
+        "hyperreal",
+        "photoreal",
+        "deepfake",
+        "computer generated",
+        "unreal engine",
+        "blender",
+        "digitally generated",
     )
     non_ai_defect_tokens = (
         "text",
@@ -1416,7 +1466,6 @@ def sanitize_vision_payload(
         "person",
         "mismatch",
         "wrong species",
-        "not ",
         "cage",
         "feeder",
         "cropped",
@@ -1465,13 +1514,17 @@ def sanitize_vision_payload(
             behaviors = normalize_behavior_highlights(
                 item.get("behaviors") or item.get("behavior_highlights")
             )
-            has_vocal = bool(
-                item.get("is_singing_clip", False)
-                or item.get("has_bird_vocalization", False)
-                or ("singing_calling" in behaviors)
-            )
-            if has_vocal and "singing_calling" not in behaviors:
-                behaviors = (*behaviors, "singing_calling")
+            if not allow_vocalization:
+                behaviors = tuple(b for b in behaviors if b != "singing_calling")
+                has_vocal = False
+            else:
+                has_vocal = bool(
+                    item.get("is_singing_clip", False)
+                    or item.get("has_bird_vocalization", False)
+                    or ("singing_calling" in behaviors)
+                )
+                if has_vocal and "singing_calling" not in behaviors:
+                    behaviors = (*behaviors, "singing_calling")
             # Prioritize dynamic wild behaviors (nesting, chicks, colonies, dancing, hunting, flight, singing)
             if behaviors:
                 quality = min(10.0, round(quality + min(0.6, 0.25 * len(behaviors)), 2))
@@ -1557,7 +1610,7 @@ class VisionJudge:
 
     @property
     def min_verified_clean_sec(self) -> float:
-        return float(self.quota_guard.settings.get("min_verified_clean_sec", 70.0))
+        return float(self.quota_guard.settings.get("min_verified_clean_sec", 60.0))
 
     @property
     def min_distinct_scenes(self) -> int:
@@ -1568,12 +1621,24 @@ class VisionJudge:
         return max(self.min_distinct_scenes, int(self.quota_guard.settings.get("target_distinct_scenes", 6)))
 
     @property
+    def min_distinct_behaviors(self) -> int:
+        return max(0, int(self.quota_guard.settings.get("min_distinct_behaviors", 2)))
+
+    @property
+    def target_distinct_behaviors(self) -> int:
+        return max(self.min_distinct_behaviors, int(self.quota_guard.settings.get("target_distinct_behaviors", 5)))
+
+    @property
+    def max_single_behavior_share(self) -> float:
+        return max(0.15, min(0.9, float(self.quota_guard.settings.get("max_single_behavior_share", 0.34))))
+
+    @property
     def max_single_scene_sec(self) -> float:
         return max(10.0, float(self.quota_guard.settings.get("max_single_scene_sec", 22.0)))
 
     @property
     def min_output_duration_sec(self) -> float:
-        return float(self.quota_guard.settings.get("min_output_duration_sec", 55.0))
+        return float(self.quota_guard.settings.get("min_output_duration_sec", 50.0))
 
     @property
     def target_output_duration_sec(self) -> float:
@@ -1591,6 +1656,292 @@ class VisionJudge:
     def max_candidates_per_species(self) -> int:
         return int(self.quota_guard.settings.get("max_candidates_per_species", 4))
 
+    @staticmethod
+    def parse_pretriage_payload(
+        raw_payload: Any,
+        video_ids: Sequence[str],
+    ) -> dict[str, PreTriageVerdict]:
+        """Parse batch pre-download Gemini AI/relevance triage JSON (fail-closed on AI/CGI)."""
+        by_num: dict[int, dict[str, Any]] = {}
+        raw_items: Any = raw_payload.get("videos", raw_payload) if isinstance(raw_payload, dict) else raw_payload
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                m = re.search(r"\d+", str(item.get("video", item.get("index", item.get("row", "")))))
+                if m:
+                    num = int(m.group(0))
+                    if 1 <= num <= len(video_ids):
+                        by_num[num] = item
+        elif isinstance(raw_items, dict):
+            for k, item in raw_items.items():
+                if not isinstance(item, dict):
+                    continue
+                m = re.search(r"\d+", str(item.get("video", k)))
+                if m:
+                    num = int(m.group(0))
+                    if 1 <= num <= len(video_ids):
+                        by_num[num] = item
+
+        ai_reason_tokens = (
+            "ai",
+            "cgi",
+            "3d",
+            "synthetic",
+            "render",
+            "animated",
+            "animation",
+            "cartoon",
+            "sora",
+            "veo",
+            "kling",
+            "midjourney",
+            "plastic",
+            "waxy",
+            "illustration",
+            "video game",
+            "fake",
+        )
+        verdicts: dict[str, PreTriageVerdict] = {}
+        for idx, vid in enumerate(video_ids, start=1):
+            item = by_num.get(idx)
+            if item is None:
+                # Missing row: let Stage 1 handle it rather than falsely blacklisting
+                verdicts[vid] = PreTriageVerdict(video_id=vid, passed=True, reason="")
+                continue
+            reason = str(item.get("reason") or "").strip()
+            reason_low = reason.lower()
+            declared_ai = bool(item.get("is_ai_or_cgi", False)) or bool(item.get("is_ai_generated", False))
+            reason_ai = any(
+                re.search(rf"\b{re.escape(tok)}\b", reason_low) for tok in ai_reason_tokens
+            )
+            is_ai = declared_ai or reason_ai
+            is_wrong = bool(item.get("is_wrong_species_or_owl", False))
+            is_static_text = bool(item.get("is_static_or_text_heavy", False))
+            declared_pass = bool(item.get("pass", True))
+            passed = declared_pass and (not is_ai) and (not is_wrong) and (not is_static_text)
+            verdicts[vid] = PreTriageVerdict(
+                video_id=vid,
+                passed=passed,
+                is_ai_or_cgi=is_ai,
+                is_wrong_species_or_owl=is_wrong,
+                is_static_or_text_heavy=is_static_text,
+                reason=reason[:160],
+            )
+        return verdicts
+
+    async def _execute_vision_json(
+        self,
+        *,
+        task_tier: str,
+        prompt: str,
+        image_bytes: bytes,
+        temperature: float,
+        max_output_tokens: int,
+        expect_json_array: bool = False,
+        cancel_event: Optional[asyncio.Event] = None,
+        on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        call_timeout_sec: Optional[float] = None,
+    ) -> tuple[Any, Any, str]:
+        """Try ALL Gemini Free Tier Vision models first; seamlessly fall back to Aivene Hybrid on daily exhaustion."""
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        has_gemini = bool(api_key) and api_key != "your_gemini_api_key_here"
+        has_aivene = self.quota_guard.is_aivene_fallback_available()
+        if not has_gemini and not has_aivene:
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env")
+
+        if has_gemini:
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(timeout=int((call_timeout_sec or 45.0) * 1000)),
+            )
+            attempt_n = {"n": 0}
+
+            def _gemini_call(model_id: str) -> tuple[Any, Any]:
+                attempt_n["n"] += 1
+                temp = temperature if attempt_n["n"] == 1 else min(0.2, temperature + 0.1)
+                response = _generate_json_with_budget(
+                    client,
+                    model_id=model_id,
+                    contents=[
+                        types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                        prompt,
+                    ],
+                    temperature=temp,
+                    max_output_tokens=max_output_tokens,
+                    thinking_budget=0,
+                )
+                raw_text = (response.text or "").strip()
+                if not raw_text:
+                    raise ValueError("Empty JSON response from Gemini Vision")
+                return json.loads(raw_text), response
+
+            try:
+                (raw_payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
+                    "vision",
+                    _gemini_call,
+                    cancel_event=cancel_event,
+                    on_cooldown_wait=on_cooldown_wait,
+                    call_timeout_sec=call_timeout_sec,
+                )
+                return raw_payload, raw_response, model_used
+            except AiveneFallbackRequired:
+                pass
+
+        # Hybrid Aivene Fallback:
+        #   bulk      (Pre-Triage / Stage 1 Contact Sheet / Stage 2 Scrub) -> qwen3.7-flash
+        #   precision (Framing box_2d head tracking & Final Shot Gate)     -> gemma-4-31b-it
+        cfg = self.quota_guard.aivene_config
+        bulk_model = str(cfg.get("vision_bulk_model") or "qwen3.7-flash").strip()
+        prec_model = str(cfg.get("vision_precision_model") or "gemma-4-31b-it").strip()
+        if task_tier == "precision":
+            primary_m, backup_models = prec_model, (bulk_model,)
+        else:
+            primary_m, backup_models = bulk_model, (prec_model,)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Vision Aivene fallback cancelled")
+
+        timeout_s = float(call_timeout_sec or 55.0)
+        raw_payload, aivene_resp, used_model = await asyncio.wait_for(
+            asyncio.to_thread(
+                call_aivene_json_sync,
+                model_id=primary_m,
+                prompt=prompt,
+                image_bytes=image_bytes,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                base_url=str(cfg.get("base_url") or ""),
+                timeout_sec=timeout_s,
+                disable_reasoning=True,
+                expect_json_array=expect_json_array,
+                fallback_models=backup_models,
+            ),
+            timeout=timeout_s + 10.0,
+        )
+        self.quota_guard.record_aivene_call("vision", used_model)
+        return raw_payload, aivene_resp, f"aivene/{used_model}"
+
+    async def triage_thumbnails_for_ai_and_relevance(
+        self,
+        *,
+        species: dict[str, Any],
+        candidates: Sequence[tuple[str, str, Sequence[Path]]],
+        work_dir: Path,
+        cancel_event: Optional[asyncio.Event] = None,
+        on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+        cost_tracker: Optional[JobCostTracker] = None,
+    ) -> dict[str, PreTriageVerdict]:
+        """Stage 0.5: Screen up to 6 YouTube candidates via instant thumbnails BEFORE any stream/video download."""
+        valid_cands = [(vid, title, [p for p in paths if Path(p).is_file()]) for vid, title, paths in candidates]
+        valid_cands = [(vid, title, paths) for vid, title, paths in valid_cands if paths]
+        if not valid_cands:
+            return {}
+
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        has_gemini = bool(api_key) and api_key != "your_gemini_api_key_here"
+        if not has_gemini and not self.quota_guard.is_aivene_fallback_available():
+            return {vid: PreTriageVerdict(video_id=vid, passed=True) for vid, _, _ in valid_cands}
+
+        work_dir.mkdir(parents=True, exist_ok=True)
+        all_verdicts: dict[str, PreTriageVerdict] = {}
+        resampling = getattr(Image, "Resampling", Image).LANCZOS
+
+        for batch_i, offset in enumerate(range(0, len(valid_cands), 6), start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Pre-download triage cancelled")
+            chunk = valid_cands[offset : offset + 6]
+            sheet_path = work_dir / f"pretriage_batch_{batch_i:02d}.jpg"
+
+            def _compose_sheet() -> Path:
+                tw, th, gap = 240, 135, 8
+                cols = 4
+                rows = len(chunk)
+                sheet_w = cols * tw + (cols + 1) * gap
+                sheet_h = rows * th + (rows + 1) * gap
+                canvas = Image.new("RGB", (sheet_w, sheet_h), color=(8, 10, 14))
+                font = _load_badge_font(size=18)
+                draw = ImageDraw.Draw(canvas)
+                for r_idx, (_, _, frame_paths) in enumerate(chunk):
+                    y0 = gap + r_idx * (th + gap)
+                    for c_idx in range(cols):
+                        x0 = gap + c_idx * (tw + gap)
+                        if c_idx < len(frame_paths):
+                            try:
+                                with Image.open(frame_paths[c_idx]) as im:
+                                    tile = im.convert("RGB").resize((tw, th), resampling)
+                                canvas.paste(tile, (x0, y0))
+                            except Exception:
+                                pass
+                    # Draw row tag V1..V6 on top-left of column 1
+                    tag = f"V{r_idx + 1}"
+                    draw.rectangle([(gap + 2, y0 + 2), (gap + 44, y0 + 28)], fill=(6, 8, 13), outline=(0, 245, 212), width=2)
+                    draw.text((gap + 8, y0 + 5), tag, fill=(241, 245, 249), font=font)
+                canvas.save(sheet_path, format="JPEG", quality=85, optimize=True)
+                return sheet_path
+
+            await asyncio.to_thread(_compose_sheet)
+            image_bytes = sheet_path.read_bytes()
+            titles_spec = "\n".join(
+                f"  V{i}: {title[:110]}" for i, (_, title, _) in enumerate(chunk, start=1)
+            )
+            prompt = (
+                f"You are an ULTRA-STRICT pre-download wildlife video screener for a documentary about "
+                f"{species['common_name']} ({species['scientific_name']}).\n"
+                f"This grid has {len(chunk)} horizontal rows (V1 to V{len(chunk)}). "
+                f"Each row shows 4 preview thumbnails of ONE YouTube video: "
+                f"Column 1 = YouTube cover thumbnail, Columns 2-4 = real frames sampled at 25%, 50%, 75% inside the video.\n"
+                f"Video titles:\n{titles_spec}\n\n"
+                f"Screen EVERY row V1..V{len(chunk)} strictly BEFORE downloading any video:\n"
+                f"- is_ai_or_cgi = true if ANY column (cover OR in-video frames 2-4) shows AI-generated video (Sora/Veo/Kling/Runway/Hailuo/Midjourney), "
+                f"CGI, 3D render, video game, cartoon, illustration, plastic/waxy airbrushed feathers, artificial HDR glow, or synthetic imagery. "
+                f"ZERO TOLERANCE for AI/CGI!\n"
+                f"- is_wrong_species_or_owl = true if the video shows an OWL / burung hantu (STRICTLY BLOCKED!), a non-bird animal (spider/mammal/reptile), "
+                f"a completely different bird species, OR a captive pet bird in a cage/indoors.\n"
+                f"- is_static_or_text_heavy = true ONLY if the IN-VIDEO frames (Columns 2, 3, 4 — IGNORE title text on Column 1 cover!) are "
+                f"mostly static photo slideshows, talking human hosts/presenters, heavy permanent text/subtitles, or audio waveforms.\n"
+                f"- pass = true ONLY if is_ai_or_cgi=false AND is_wrong_species_or_owl=false AND is_static_or_text_heavy=false "
+                f"(at least 1 in-video frame in Columns 2-4 looks like authentic real-camera wild footage of {species['common_name']}).\n\n"
+                f'Return STRICT JSON ONLY: {{"videos": [{{"video": 1, "pass": true, "is_ai_or_cgi": false, '
+                f'"is_wrong_species_or_owl": false, "is_static_or_text_heavy": false, "reason": ""}}, ...]}}'
+            )
+
+            try:
+                raw_payload, raw_response, model_used = await self._execute_vision_json(
+                    task_tier="bulk",
+                    prompt=prompt,
+                    image_bytes=image_bytes,
+                    temperature=0.0,
+                    max_output_tokens=1024,
+                    cancel_event=cancel_event,
+                    on_cooldown_wait=on_cooldown_wait,
+                    call_timeout_sec=35.0,
+                )
+            except (asyncio.CancelledError, GlobalAutoStopError, AiveneAuthOrBillingError):
+                raise
+            except Exception as exc:
+                self.db.add_log(
+                    "WARNING",
+                    "VISION",
+                    f"Pre-download thumbnail triage skipped due to error ({str(exc)[:120]}); falling back to Stage 1.",
+                )
+                for vid, _, _ in chunk:
+                    all_verdicts[vid] = PreTriageVerdict(video_id=vid, passed=True)
+                continue
+
+            if cost_tracker is not None:
+                cost_tracker.record_response(
+                    stage="vision",
+                    model_id=model_used,
+                    response=raw_response,
+                    note=f"pre_triage#{batch_i}({len(chunk)}v)",
+                )
+
+            parsed = self.parse_pretriage_payload(raw_payload, [vid for vid, _, _ in chunk])
+            all_verdicts.update(parsed)
+
+        return all_verdicts
+
     def _build_vision_prompt(
         self,
         species: dict[str, Any],
@@ -1601,6 +1952,19 @@ class VisionJudge:
         ts_summary = ", ".join(f"{t:.1f}s ({format_mmss(t)})" for t in sampled_timestamps)
         tags_str = ", ".join(ACTION_TAGS)
         grid_desc = f"5x5 ({len(sampled_timestamps)} panels)" if len(sampled_timestamps) > 16 else f"4x4 ({len(sampled_timestamps)} panels)"
+        from app.vocalization_engine import is_vocal_showcase_eligible_species
+
+        can_sing = is_vocal_showcase_eligible_species(species)
+        singing_bullet = (
+            f"    * singing_calling: clearly singing, chirping, or calling (beak open, throat puffed/vibrating -> set is_singing_clip = true!)\n"
+            if can_sing
+            else ""
+        )
+        singing_output_rule = (
+            f"    * is_singing_clip: boolean — true ONLY if the bird is visibly singing, calling, or vocalizing with open beak / puffed throat\n"
+            if can_sing
+            else f"    * is_singing_clip: MUST ALWAYS be false for {species['common_name']} (non-singing species; open beak panting/swallowing/preening is NOT singing!)\n"
+        )
         return (
             f"You are an ULTRA-STRICT ZERO-TOLERANCE BBC Earth 9:16 vertical wildlife footage inspector.\n"
             f"Target wild species: {species['common_name']} ({species['scientific_name']}, category: {species['category']}).\n"
@@ -1617,12 +1981,15 @@ class VisionJudge:
             f"CINEMATIC WILDLIFE BEHAVIOR PRIORITY (ACTIVELY PREFER & SCORE HIGHER):\n"
             f"- Score 8.5..10.0 for vivid, captivating natural bird behaviors:\n"
             f"    * colony_flocking: gathering in a wild colony or synchronized flock\n"
-            f"    * nest_eggs: building/weaving a nest, carrying twigs/mud, incubating or guarding eggs\n"
-            f"    * feeding_chicks: feeding baby chicks, brooding, sheltering, or raising fledglings\n"
+            f"    * nest_building: weaving/building a nest, carrying twigs/mud/grass to a nest\n"
+            f"    * nest_eggs: incubating or guarding eggs, turning eggs, sitting on a nest\n"
+            f"    * feeding_chicks: feeding baby chicks or a mate, brooding, sheltering, or raising fledglings\n"
             f"    * hunting_foraging: hunting, diving, catching prey, foraging, cracking nuts/nectar\n"
             f"    * flight_soaring: soaring, hovering, swooping, dramatic takeoff/landing, aerial display\n"
-            f"    * singing_calling: clearly singing, chirping, hooting, or calling (beak open, throat puffed/vibrating -> set is_singing_clip = true!)\n"
+            f"{singing_bullet}"
             f"    * courtship_dance: dancing before a mate, plumage fan/feather display, bowing, bower building\n"
+            f"    * territorial_chase: chasing/driving away rivals, intruders or prey-thieves, mobbing a predator, fighting over territory\n"
+            f"    * bathing_preening: bathing/splashing, preening, dust-bathing, wing shaking\n"
             f"    * unique_behavior: tool use, bathing, mimicry, camouflage, or extraordinary wild traits\n"
             f"- Score 4.5..6.5 for passive motionless perching with little action. Always prioritize dynamic behavior spans!\n\n"
             f"STRICT TIMELINE RULES:\n"
@@ -1638,8 +2005,8 @@ class VisionJudge:
             f"    * 0 <= start_sec < end_sec <= {video_duration:.1f}\n"
             f"    * action_tag MUST be one of: {tags_str}\n"
             f"    * visual_quality_score: number 1.0..10.0 (8.5..10.0 for rich behaviors above, 4.5..6.5 for idle perching)\n"
-            f"    * behaviors: array of matching behavior tags from [colony_flocking, nest_eggs, feeding_chicks, hunting_foraging, flight_soaring, singing_calling, courtship_dance, unique_behavior] (empty array if plain perch)\n"
-            f"    * is_singing_clip: boolean — true ONLY if the bird is visibly singing, calling, or vocalizing with open beak / puffed throat\n"
+            f"    * behaviors: array of matching behavior tags from [colony_flocking, nest_building, nest_eggs, feeding_chicks, hunting_foraging, flight_soaring, singing_calling, courtship_dance, territorial_chase, bathing_preening, unique_behavior] (empty array if plain perch)\n"
+            f"{singing_output_rule}"
             f"Return JSON object with exact keys: is_ai_generated, clean_percentage, reject_reasons, usable_clips."
         )
 
@@ -1659,56 +2026,29 @@ class VisionJudge:
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
     ) -> EvaluatedCandidate:
-        """Send 4x4 9:16 contact sheet to Vision Pool via QuotaGuard and validate response."""
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key or api_key == "your_gemini_api_key_here":
-            raise RuntimeError("GEMINI_API_KEY is not configured in .env")
-
+        """Send 5x5 9:16 contact sheet to Vision Pool via QuotaGuard (Gemini Free Tier -> Aivene qwen3.7-flash)."""
         prompt = self._build_vision_prompt(species, video_title, video_duration, sampled_timestamps)
         image_bytes = grid_path.read_bytes()
-        client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=45_000),
-        )
-
-        def _call(model_id: str) -> tuple[dict[str, Any], Any]:
-            response = _generate_json_with_budget(
-                client,
-                model_id=model_id,
-                contents=[
-                    types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                    prompt,
-                ],
-                temperature=0.15,
-                max_output_tokens=VISION_CONTACT_MAX_TOKENS,
-                thinking_budget=0,
-            )
-            raw_text = (response.text or "").strip()
-            if not raw_text:
-                raise ValueError("Empty JSON response from Gemini Vision")
-            return json.loads(raw_text), response
-
-        (raw_payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
-            "vision",
-            _call,
+        raw_payload, raw_response, model_used = await self._execute_vision_json(
+            task_tier="bulk",
+            prompt=prompt,
+            image_bytes=image_bytes,
+            temperature=0.15,
+            max_output_tokens=VISION_CONTACT_MAX_TOKENS,
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,
+            call_timeout_sec=50.0,
         )
 
         if cost_tracker is not None:
-            v_cost = cost_tracker.record_response(
+            cost_tracker.record_response(
                 stage="vision",
                 model_id=model_used,
                 response=raw_response,
                 note=f"candidate#{candidate_index}:{video_id}",
             )
-            self.db.add_log(
-                "INFO",
-                "COST",
-                f"Vision API [{model_used}] cand#{candidate_index}: ${v_cost.total_cost_usd:.5f} "
-                f"(~Rp {int(round(v_cost.total_cost_idr)):,}) [{v_cost.input_tokens:,} in / "
-                f"{v_cost.text_output_tokens + v_cost.thoughts_tokens:,} out].",
-            )
+
+        from app.vocalization_engine import is_vocal_showcase_eligible_species
 
         clean_pct, reject_reasons, usable_clips = sanitize_vision_payload(
             raw_payload if isinstance(raw_payload, dict) else {},
@@ -1716,6 +2056,7 @@ class VisionJudge:
             video_url=video_url,
             video_duration=video_duration,
             min_continuous_clip_sec=self.min_continuous_clip_sec,
+            allow_vocalization=is_vocal_showcase_eligible_species(species),
         )
         usable_sec = round(sum(c.duration for c in usable_clips), 2)
 
@@ -1881,6 +2222,7 @@ class VisionJudge:
         *,
         frame_aspect: str = "9:16",
         check_action_completion: bool = False,
+        label_behavior: bool = False,
     ) -> str:
         cols = min(4, max(1, tile_count))
         rows = max(1, min(4, (tile_count + cols - 1) // cols))
@@ -1909,6 +2251,18 @@ class VisionJudge:
             else ""
         )
         action_example = ', "cut_mid_action": false' if check_action_completion else ""
+        if label_behavior:
+            action_rule += (
+                "- behavior = what the MAIN wild bird is visibly DOING in this tile, EXACTLY one of: "
+                "singing_calling (beak open singing/calling), hunting_foraging (hunting, diving, catching/eating prey or food, probing), "
+                "flight_soaring (airborne, takeoff, landing, hovering), nest_building (carrying/weaving nest material), "
+                "nest_eggs (incubating/guarding eggs or nest), feeding_chicks (feeding chicks or a mate, brooding young), "
+                "colony_flocking (several birds gathered in a colony/flock), courtship_dance (dance, display, bowing, plumage fan), "
+                "territorial_chase (chasing/fighting/driving away another bird or animal), bathing_preening (bathing, splashing, preening), "
+                "unique_behavior (tool use, mimicry, other remarkable trait), resting_perching (idle perching/standing/walking with no notable action). "
+                "Be honest: use resting_perching when nothing notable is happening.\n"
+            )
+            action_example += ', "behavior": "resting_perching"'
 
         return (
             f"You are a ZERO-TOLERANCE quality & framing gate auditing a {cols}-column x {rows}-row grid of {tile_count} {orient} video frames "
@@ -2009,6 +2363,12 @@ class VisionJudge:
             has_bird_face = bool(item.get("has_bird_face", False)) if require_bird_face else True
             face_cropped = bool(item.get("face_cropped", False))
             cut_mid_action = bool(item.get("cut_mid_action", False))
+            raw_beh = str(item.get("behavior") or "").strip().lower().replace("-", "_").replace(" ", "_")
+            if raw_beh.startswith("rest") or raw_beh in ("perching", "idle", "none", "walking", "standing"):
+                behavior_label = "resting_perching"
+            else:
+                canon = normalize_behavior_highlights(raw_beh) if raw_beh else ()
+                behavior_label = canon[0] if canon else ""
             declared_clean = bool(item.get("clean", False))
             is_clean = (
                 declared_clean
@@ -2049,6 +2409,7 @@ class VisionJudge:
                     face_cropped=face_cropped,
                     cut_mid_action=cut_mid_action,
                     reason=reason,
+                    behavior=behavior_label,
                 )
             )
         return verdicts
@@ -2063,6 +2424,8 @@ class VisionJudge:
         batch_size: int = 16,
         frame_aspect: str = "9:16",
         check_action_completion: bool = False,
+        label_behavior: bool = False,
+        task_tier: str = "bulk",
         pre_rejected_reasons: Optional[dict[int, str]] = None,
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
@@ -2104,14 +2467,6 @@ class VisionJudge:
         if not pending_indices:
             return [r for r in results if r is not None]
 
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key or api_key == "your_gemini_api_key_here":
-            raise RuntimeError("GEMINI_API_KEY is not configured in .env")
-
-        client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=45_000),
-        )
         work_dir.mkdir(parents=True, exist_ok=True)
         step = max(1, min(16, int(batch_size)))
 
@@ -2134,49 +2489,26 @@ class VisionJudge:
                 len(chunk_paths),
                 frame_aspect=frame_aspect,
                 check_action_completion=check_action_completion,
+                label_behavior=label_behavior,
             )
             image_bytes = sheet_path.read_bytes()
-            attempt_counter = {"n": 0}
-
-            def _call(model_id: str) -> tuple[dict[str, Any], Any]:
-                attempt_counter["n"] += 1
-                temp = 0.0 if attempt_counter["n"] == 1 else 0.15
-                response = _generate_json_with_budget(
-                    client,
-                    model_id=model_id,
-                    contents=[
-                        types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                        prompt,
-                    ],
-                    temperature=temp,
-                    max_output_tokens=VISION_AUDIT_MAX_TOKENS,
-                    thinking_budget=0,
-                )
-                raw_text = (response.text or "").strip()
-                if not raw_text:
-                    raise ValueError("Empty JSON response from Vision tile audit")
-                return json.loads(raw_text), response
-
-            (raw_payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
-                "vision",
-                _call,
+            raw_payload, raw_response, model_used = await self._execute_vision_json(
+                task_tier=task_tier,
+                prompt=prompt,
+                image_bytes=image_bytes,
+                temperature=0.0,
+                max_output_tokens=VISION_AUDIT_MAX_TOKENS,
                 cancel_event=cancel_event,
                 on_cooldown_wait=on_cooldown_wait,
+                call_timeout_sec=50.0,
             )
 
             if cost_tracker is not None:
-                c_cost = cost_tracker.record_response(
+                cost_tracker.record_response(
                     stage="vision",
                     model_id=model_used,
                     response=raw_response,
                     note=f"{audit_label}_batch#{b_num}({len(chunk_paths)}f)",
-                )
-                self.db.add_log(
-                    "INFO",
-                    "COST",
-                    f"Vision Audit [{audit_label} #{b_num}, {model_used}]: ${c_cost.total_cost_usd:.5f} "
-                    f"(~Rp {int(round(c_cost.total_cost_idr)):,}) [{c_cost.input_tokens:,} in / "
-                    f"{c_cost.text_output_tokens + c_cost.thoughts_tokens:,} out].",
                 )
 
             parsed = self.parse_tile_audit_payload(raw_payload, len(chunk_paths))
@@ -2193,6 +2525,7 @@ class VisionJudge:
                     face_cropped=v.face_cropped,
                     cut_mid_action=v.cut_mid_action,
                     reason=v.reason,
+                    behavior=v.behavior,
                 )
 
         return [
@@ -2218,7 +2551,8 @@ class VisionJudge:
             return {}
 
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key or api_key == "your_gemini_api_key_here":
+        has_gemini = bool(api_key) and api_key != "your_gemini_api_key_here"
+        if not has_gemini and not self.quota_guard.is_aivene_fallback_available():
             return {i: ShotFramingPlan() for i in range(len(shots))}
 
         safe_label = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in label) or "framing"
@@ -2279,10 +2613,6 @@ class VisionJudge:
             shot_kf_pairs.append((s_idx, kf_indices[0], kf_indices[-1], src_aspect))
 
         boxes: list[BirdFrameBox] = [BirdFrameBox(has_bird_face=False) for _ in all_keyframes]
-        client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=45_000),
-        )
 
         async def _locate_chunk(
             chunk_paths: Sequence[Path],
@@ -2311,46 +2641,24 @@ class VisionJudge:
                 f'bird head/face (visible eye & beak/face) is clearly present; do NOT emit "bird_head" for talons/wings/tail/empty frames.'
             )
             image_bytes = sheet_path.read_bytes()
-            attempt_n = {"n": 0}
-
-            def _call(model_id: str) -> tuple[Any, Any]:
-                attempt_n["n"] += 1
-                response = _generate_json_with_budget(
-                    client,
-                    model_id=model_id,
-                    contents=[
-                        types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                        prompt,
-                    ],
-                    temperature=0.0 if attempt_n["n"] == 1 else 0.1,
-                    max_output_tokens=VISION_FRAMING_MAX_TOKENS,
-                    thinking_budget=0,
-                )
-                raw_text = (response.text or "").strip()
-                if not raw_text:
-                    raise ValueError("Empty JSON response from Vision framing locator")
-                return json.loads(raw_text), response
-
-            (raw_payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
-                "vision",
-                _call,
+            raw_payload, raw_response, model_used = await self._execute_vision_json(
+                task_tier="precision",
+                prompt=prompt,
+                image_bytes=image_bytes,
+                temperature=0.0,
+                max_output_tokens=VISION_FRAMING_MAX_TOKENS,
+                expect_json_array=True,
                 cancel_event=cancel_event,
                 on_cooldown_wait=on_cooldown_wait,
+                call_timeout_sec=50.0,
             )
 
             if cost_tracker is not None:
-                f_cost = cost_tracker.record_response(
+                cost_tracker.record_response(
                     stage="vision",
                     model_id=model_used,
                     response=raw_response,
                     note=f"{safe_label}_{tag}({len(chunk_paths)}f)",
-                )
-                self.db.add_log(
-                    "INFO",
-                    "COST",
-                    f"Vision Framing [{safe_label} {tag}, {model_used}]: ${f_cost.total_cost_usd:.5f} "
-                    f"(~Rp {int(round(f_cost.total_cost_idr)):,}) [{f_cost.input_tokens:,} in / "
-                    f"{f_cost.text_output_tokens + f_cost.thoughts_tokens:,} out].",
                 )
 
             return parse_box2d_framing_grid(
@@ -2538,7 +2846,7 @@ class VisionJudge:
         self.db.add_log(
             "INFO",
             "VISION",
-            f"Zero-tolerance dense scrub: pre-filtered {len(static_pre_rejected)}/{len(all_frame_paths)} static/Ken-Burns frame(s) ($0) -> "
+            f"Zero-tolerance dense scrub: pre-filtered {len(static_pre_rejected)}/{len(all_frame_paths)} static/Ken-Burns frame(s) -> "
             f"auditing {moving_to_audit} moving pan-reachable samples (inner 84%, every {step:.1f}s) "
             f"across {len(clip_frame_meta)} downloaded HD clip(s) for 0 humans, 0 text, & clear uncropped bird faces...",
         )
@@ -2550,6 +2858,7 @@ class VisionJudge:
             audit_label="hd_scrub",
             batch_size=16,
             frame_aspect="safe_center",
+            label_behavior=True,
             pre_rejected_reasons=static_pre_rejected,
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,
@@ -2645,7 +2954,7 @@ class VisionJudge:
                     if sp_start - 0.5 <= ts <= sp_end + 0.5 and verdicts[g_idx].clean
                 ]
                 sub_ranges: list[tuple[float, float, Path]] = []
-                if sp_end - sp_start > 11.0 and len(in_span) >= 5:
+                if sp_end - sp_start > 8.0 and len(in_span) >= 4:
                     _, local_clusters = await asyncio.to_thread(
                         cluster_visual_scenes,
                         [all_frame_paths[g_idx] for _, g_idx in in_span],
@@ -2653,23 +2962,29 @@ class VisionJudge:
                     )
                     cur_st = sp_start
                     cur_cl = local_clusters[0]
+                    cur_beh = verdicts[in_span[0][1]].behavior
                     cur_frames: list[Path] = [all_frame_paths[in_span[0][1]]]
                     for pos in range(1, len(in_span)):
                         cl_id = local_clusters[pos]
                         ts_here = in_span[pos][0]
+                        beh_here = verdicts[in_span[pos][1]].behavior
+                        scene_changed = cl_id >= 0 and cur_cl >= 0 and cl_id != cur_cl
+                        # Professional clipper cut: split whenever the bird switches behavior (e.g. perch -> sing -> fly)
+                        beh_changed = bool(beh_here) and bool(cur_beh) and beh_here != cur_beh
                         if (
-                            cl_id >= 0
-                            and cur_cl >= 0
-                            and cl_id != cur_cl
+                            (scene_changed or beh_changed)
                             and (ts_here - cur_st) >= self.min_continuous_clip_sec
                             and (sp_end - ts_here) >= self.min_continuous_clip_sec
                         ):
                             rep_fp = cur_frames[len(cur_frames) // 2]
                             sub_ranges.append((round(cur_st, 3), round(ts_here - 0.10, 3), rep_fp))
                             cur_st = round(ts_here, 3)
-                            cur_cl = cl_id
+                            cur_cl = cl_id if cl_id >= 0 else cur_cl
+                            cur_beh = beh_here or cur_beh
                             cur_frames = [all_frame_paths[in_span[pos][1]]]
                         else:
+                            if not cur_beh and beh_here:
+                                cur_beh = beh_here
                             cur_frames.append(all_frame_paths[in_span[pos][1]])
                     if sp_end - cur_st >= self.min_continuous_clip_sec:
                         sub_ranges.append((round(cur_st, 3), round(sp_end, 3), cur_frames[len(cur_frames) // 2]))
@@ -2683,6 +2998,29 @@ class VisionJudge:
                     sub_ranges.append((sp_start, sp_end, rep_fp))
 
                 for sub_st, sub_en, rep_fp in sub_ranges:
+                    # Dense behavior label (verified on the actual downloaded HD frames) overrides coarse Stage-1 guesses
+                    dense_labels = [
+                        verdicts[g_idx].behavior
+                        for ts, g_idx in entries
+                        if sub_st - 0.6 <= ts <= sub_en + 0.6 and verdicts[g_idx].behavior
+                    ]
+                    from app.vocalization_engine import is_vocal_showcase_eligible_species
+
+                    allow_sp_vocal = is_vocal_showcase_eligible_species(species)
+                    if dense_labels:
+                        active_counts = collections.Counter(
+                            lab
+                            for lab in dense_labels
+                            if lab != "resting_perching" and (allow_sp_vocal or lab != "singing_calling")
+                        )
+                        seg_behaviors = tuple(lab for lab, _ in active_counts.most_common(2))
+                    else:
+                        raw_behs = tuple(getattr(clip, "behavior_highlights", ()) or ())
+                        seg_behaviors = (
+                            raw_behs
+                            if allow_sp_vocal
+                            else tuple(b for b in raw_behs if b != "singing_calling")
+                        )
                     cleaned_segments.append(
                         DownloadedClipSegment(
                             file_path=clip.file_path,
@@ -2693,8 +3031,10 @@ class VisionJudge:
                             local_end_sec=sub_en,
                             source_start_sec=clip.source_start_sec + (sub_st - clip.local_start_sec),
                             source_end_sec=clip.source_start_sec + (sub_en - clip.local_start_sec),
-                            behavior_highlights=tuple(getattr(clip, "behavior_highlights", ()) or ()),
-                            has_bird_vocalization=bool(getattr(clip, "has_bird_vocalization", False)),
+                            behavior_highlights=seg_behaviors,
+                            has_bird_vocalization=(
+                                allow_sp_vocal and bool(getattr(clip, "has_bird_vocalization", False))
+                            ),
                             has_audio_track=bool(getattr(clip, "has_audio_track", False)),
                         )
                     )
@@ -2817,7 +3157,7 @@ class VisionJudge:
             self.db.add_log(
                 "WARNING",
                 "VISION",
-                f"Final shot gate [{safe_label}] blocked {len(static_shot_map)} static/Ken-Burns photo shot(s) locally ($0): "
+                f"Final shot gate [{safe_label}] blocked {len(static_shot_map)} static/Ken-Burns photo shot(s) locally: "
                 + ", ".join(f"shot#{k + 1}({v})" for k, v in sorted(static_shot_map.items())),
             )
 
@@ -2837,6 +3177,7 @@ class VisionJudge:
             batch_size=16,
             frame_aspect="9:16",
             check_action_completion=(out_mid_action_shots is not None),
+            task_tier="precision",
             pre_rejected_reasons=static_frame_pre_rej,
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,

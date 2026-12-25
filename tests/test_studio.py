@@ -184,9 +184,11 @@ def test_quota_guard_shared_state_cooldown_exhaustion_and_auto_stop(tmp_path: Pa
     with pytest.raises(GlobalAutoStopError):
         asyncio.run(qg.execute_with_routing("tts", lambda _m: "unused"))
 
-    # 5. Reset back to auto_local and exhaust remaining vision model -> Global Auto-Stop
+    # 5. Reset back to auto_local and exhaust all remaining vision models (with no Aivene key) -> Global Auto-Stop
     qg.set_tts_fallback_mode(FALLBACK_AUTO_LOCAL)
-    qg.record_failure("vision", "gemini-3.1-flash-lite", FakeAPIError(429, "RPD limit reached"))
+    for v_entry in qg.pools["vision"]:
+        if qg.model_states[v_entry.model_id].status != STATUS_EXHAUSTED:
+            qg.record_failure("vision", v_entry.model_id, FakeAPIError(429, "RPD limit reached"))
     assert qg.check_global_auto_stop() == "AUTO-STOPPED: VISION POOL QUOTA EXHAUSTED"
 
 
@@ -440,7 +442,7 @@ def test_whisper_aligner_ass_generator_and_audio_first_shot_planner(tmp_path: Pa
 def test_fastapi_server_boot_endpoints_and_websocket() -> None:
     from fastapi.testclient import TestClient
 
-    from app.main import app
+    from app.main import app, studio
 
     with TestClient(app) as client:
         r_home = client.get("/")
@@ -448,16 +450,50 @@ def test_fastapi_server_boot_endpoints_and_websocket() -> None:
         assert "AVIAN AUTO STUDIO" in r_home.text
         assert "#06080D" in r_home.text
         assert "#00F5D4" in r_home.text
+        # Commercial UI guard: production API costs hidden, commercial Rp 1.500/job tariff visible
+        assert "Rp 1.500" in r_home.text
+        assert "API Cost" not in r_home.text
+        assert "Avg/job" not in r_home.text
+        assert 'value="COST"' not in r_home.text
 
         r_status = client.get("/api/status")
         assert r_status.status_code == 200
         payload = r_status.json()
         assert payload["kpis"]["total_species"] >= 150
+        assert payload["kpis"]["tariff_per_job_idr"] == 1500
+        assert "billing_today_idr" in payload["kpis"]
+        assert "billing_total_idr" in payload["kpis"]
+        assert not any(k.startswith(("api_cost_", "avg_cost_")) for k in payload["kpis"])
+        assert "active_job_cost" not in payload["worker"]
+        assert all(str(l.get("module", "")).upper() != "COST" for l in payload.get("logs", []))
         assert isinstance(payload.get("network_urls"), list)
         assert set(payload["quota"]["pools"].keys()) == {"vision", "script", "tts"}
         assert payload["worker"]["encoder"]["badge"] in {"NVENC", "VAAPI", "AMF", "QSV", "CPU"}
         assert "system" in payload
         assert "python_version" in payload["system"]
+
+        # Verify commercial sanitizers strip all internal production costs & tokens
+        sanitized_out = studio.sanitize_output_for_client(
+            {
+                "id": 1,
+                "common_name": "Kingfisher",
+                "api_cost_usd": 0.0123,
+                "api_cost_idr": 202.0,
+                "api_tokens_in": 90000,
+                "api_tokens_out": 5000,
+                "api_cost_breakdown": {"total_cost_usd": 0.0123},
+            }
+        )
+        assert sanitized_out["job_tariff_idr"] == 1500
+        assert "api_cost_usd" not in sanitized_out
+        assert "api_cost_idr" not in sanitized_out
+        assert "api_tokens_in" not in sanitized_out
+        assert "api_cost_breakdown" not in sanitized_out
+        assert studio.sanitize_log_for_client({"module": "COST", "message": "Job API Cost $0.01"}) is None
+        cleaned_legacy_log = studio.sanitize_log_for_client(
+            {"module": "RENDER", "message": "DELIVERED (Encoder: h264 | Cost: $0.0123)."}
+        )
+        assert cleaned_legacy_log is not None and "$0.0123" not in cleaned_legacy_log["message"]
 
         r_health = client.get("/api/system/health")
         assert r_health.status_code == 200
@@ -1235,8 +1271,8 @@ def test_source_duration_thresholds_and_adaptive_script_word_budget(tmp_path: Pa
     judge = VisionJudge(db=db, quota_guard=qg)
     assert judge.min_source_video_duration_sec == 150.0
     assert judge.target_clean_duration_sec == 110.0
-    assert judge.min_verified_clean_sec == 70.0
-    assert judge.min_output_duration_sec == 55.0
+    assert judge.min_verified_clean_sec == 60.0
+    assert judge.min_output_duration_sec == 50.0
 
     lo_short, hi_short, seg_lo_s, seg_hi_s = compute_script_word_budget(55.0)
     lo_long, hi_long, seg_lo_l, seg_hi_l = compute_script_word_budget(82.0)
@@ -1964,8 +2000,8 @@ def test_worker_multi_video_topup_and_render_rescue_same_species(tmp_path: Path)
 
     db = DatabaseManager(tmp_path / "topup_worker.db")
     db.initialize()
-    db.add_species_batch([("Snowy Owl", "Bubo scandiacus", "owl")])
-    species = db.claim_next_species(["owl"])
+    db.add_species_batch([("Peregrine Falcon", "Falco peregrinus", "raptor")])
+    species = db.claim_next_species(["raptor"])
     assert species is not None
     qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
     judge = VisionJudge(db=db, quota_guard=qg)
@@ -1975,7 +2011,7 @@ def test_worker_multi_video_topup_and_render_rescue_same_species(tmp_path: Path)
         index=1,
         video_id="vid_topup",
         video_url="https://youtube.com/watch?v=vid_topup",
-        title="Snowy Owl Topup",
+        title="Peregrine Falcon Topup",
         duration_sec=200.0,
         grid_path=tmp_path / "g.jpg",
         grid_web_url="/temp/g.jpg",
@@ -2001,7 +2037,7 @@ def test_worker_multi_video_topup_and_render_rescue_same_species(tmp_path: Path)
             index=1,
             video_id=vid,
             video_url=f"https://youtube.com/watch?v={vid}",
-            title=f"Snowy Owl {vid}",
+            title=f"Peregrine Falcon {vid}",
             duration_sec=240.0,
             grid_path=tmp_path / f"{vid}.jpg",
             grid_web_url=f"/temp/{vid}.jpg",
@@ -2031,7 +2067,7 @@ def test_worker_multi_video_topup_and_render_rescue_same_species(tmp_path: Path)
                     "target_override": target_clean_sec_override,
                 }
             )
-            vid = f"snowy_v{len(scout_calls)}"
+            vid = f"falcon_v{len(scout_calls)}"
             assert vid not in excluded
             cand = _make_cand(vid, 120.0 if len(scout_calls) == 1 else 45.0)
             return AccumulationResult(
@@ -2046,8 +2082,8 @@ def test_worker_multi_video_topup_and_render_rescue_same_species(tmp_path: Path)
 
         async def download_approved_sections(self, clips, job_dir, **_kwargs):
             vid = clips[0].video_id
-            # Round 1 yields 59.5s (<70s!), Round 2 adds +30s (total 89.5s!), Round 3 (render rescue) adds +35s!
-            dur = 59.5 if vid == "snowy_v1" else (30.0 if vid == "snowy_v2" else 35.0)
+            # Round 1 yields 52.0s (<60s!), Round 2 adds +30s (total 82.0s!), Round 3 (render rescue) adds +35s!
+            dur = 52.0 if vid == "falcon_v1" else (30.0 if vid == "falcon_v2" else 35.0)
             f = Path(job_dir) / f"{vid}.mp4"
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_bytes(b"fake")
@@ -2063,9 +2099,9 @@ def test_worker_multi_video_topup_and_render_rescue_same_species(tmp_path: Path)
             nonlocal script_calls
             script_calls += 1
             return DocumentaryScript(
-                title="Snowy Owl Mystery",
-                description="Arctic hunter. #SnowyOwl",
-                hashtags=["#SnowyOwl"],
+                title="Peregrine Falcon Mystery",
+                description="Fastest raptor on earth. #PeregrineFalcon",
+                hashtags=["#PeregrineFalcon"],
                 segments=[ScriptSegment(tag, f"Line for {tag}.") for tag in ACTION_TAGS],
                 script_model_used="test-script",
                 total_words=110,
@@ -2093,14 +2129,14 @@ def test_worker_multi_video_topup_and_render_rescue_same_species(tmp_path: Path)
             nonlocal render_calls
             render_calls += 1
             if render_calls == 1:
-                assert set(source_video_ids) == {"snowy_v1", "snowy_v2"}
+                assert set(source_video_ids) == {"falcon_v1", "falcon_v2"}
                 raise DirtyFootageRejectedError("shot #8 dirty; reserve exhausted")
-            # Attempt #2 must include fresh snowy_v3 prioritized ahead of v1/v2!
-            assert downloaded_clips[0].video_id == "snowy_v3"
-            assert set(source_video_ids) == {"snowy_v3", "snowy_v1", "snowy_v2"}
-            out_dir = tmp_path / "out_snowy"
+            # Attempt #2 must include fresh falcon_v3 prioritized ahead of v1/v2!
+            assert downloaded_clips[0].video_id == "falcon_v3"
+            assert set(source_video_ids) == {"falcon_v3", "falcon_v1", "falcon_v2"}
+            out_dir = tmp_path / "out_falcon"
             out_dir.mkdir(exist_ok=True)
-            mp4 = out_dir / "snowy_owl_1080p.mp4"
+            mp4 = out_dir / "peregrine_falcon_1080p.mp4"
             cov = out_dir / "cover.jpg"
             meta = out_dir / "metadata.json"
             for p in (mp4, cov, meta):
@@ -2120,8 +2156,8 @@ def test_worker_multi_video_topup_and_render_rescue_same_species(tmp_path: Path)
     asyncio.run(worker._process_single_species(species))
 
     assert len(scout_calls) == 3
-    assert scout_calls[1]["excluded"] == {"snowy_v1"} and scout_calls[1]["extended"] is True
-    assert scout_calls[2]["excluded"] == {"snowy_v1", "snowy_v2"} and scout_calls[2]["extended"] is True
+    assert scout_calls[1]["excluded"] == {"falcon_v1"} and scout_calls[1]["extended"] is True
+    assert scout_calls[2]["excluded"] == {"falcon_v1", "falcon_v2"} and scout_calls[2]["extended"] is True
     # Script and TTS paid ONLY ONCE even after render rescue!
     assert script_calls == 1
     assert tts_calls == 1
@@ -2398,7 +2434,7 @@ def test_static_photo_and_ken_burns_slideshow_rejection(tmp_path: Path) -> None:
     assert YouTubeScout.is_title_allowed("Kingfisher Wallpapers & Still Photos") is False
     assert YouTubeScout.is_title_allowed("Owl Ken Burns Photo Gallery") is False
     assert YouTubeScout.is_title_allowed("Harpy Eagle Audio Only Nature Ambience") is False
-    assert YouTubeScout.is_title_allowed("Snowy Owl Flying in Arctic Tundra 4K Wildlife") is True
+    assert YouTubeScout.is_title_allowed("Peregrine Falcon Flying in Arctic Tundra 4K Wildlife") is True
     assert YouTubeScout.is_title_allowed("Kingfisher Diving Into River Wild Nature") is True
 
     # 2. Build a textured natural-style 480x480 canvas (foliage + branches + bird)
@@ -3259,4 +3295,759 @@ def test_timeout_failover_false_ai_guard_and_cross_clip_reserve_rescue(tmp_path:
     chosen_clip, _ = popped
     assert chosen_clip.video_id == "vidOther"
     assert chosen_clip.file_path == f_alt
+
+
+
+def test_clipper_director_behavior_labeling_balancing_and_narration_matched_cut(tmp_path: Path) -> None:
+    """Professional-clipper brain: dense behavior labels, text->behavior matching, targeted queries, balanced
+    selection and a director-style cut that alternates behaviors and follows the narration."""
+    from app.clipper_director import (
+        balance_clips_by_behavior,
+        build_behavior_queries,
+        count_distinct_behaviors,
+        director_report,
+        infer_behaviors_from_text,
+        missing_behaviors,
+        summarize_behavior_coverage,
+    )
+    from app.subtitle_engine import AlignedSegment
+    from app.video_renderer import plan_visual_shots_with_reserve
+    from app.youtube_scout import select_clips_for_download
+    from app.vision_judge import normalize_behavior_highlights
+
+    # 1. Behavior taxonomy aliases (new tags win over generic 'nest'/'feed'/'display' keys)
+    assert normalize_behavior_highlights("building nest with twigs") == ("nest_building",)
+    assert normalize_behavior_highlights("chasing rival away") == ("territorial_chase",)
+    assert normalize_behavior_highlights(["bathing", "singing"]) == ("bathing_preening", "singing_calling")
+    assert normalize_behavior_highlights("incubating eggs") == ("nest_eggs",)
+
+    # 2. Dense per-tile behavior label parsed from audit payload (resting -> 'resting_perching', junk -> '')
+    verdicts = VisionJudge.parse_tile_audit_payload(
+        {
+            "tiles": [
+                {"tile": 1, "clean": True, "has_bird": True, "has_bird_face": True, "behavior": "singing_calling"},
+                {"tile": 2, "clean": True, "has_bird": True, "has_bird_face": True, "behavior": "resting_perching"},
+                {"tile": 3, "clean": True, "has_bird": True, "has_bird_face": True, "behavior": "flying"},
+                {"tile": 4, "clean": True, "has_bird": True, "has_bird_face": True},
+            ]
+        },
+        4,
+    )
+    assert [v.behavior for v in verdicts] == ["singing_calling", "resting_perching", "flight_soaring", ""]
+
+    # 3. Narration text -> desired footage behaviors
+    assert infer_behaviors_from_text("The male sings from dawn to defend his territory.")[0] in (
+        "singing_calling",
+        "territorial_chase",
+    )
+    assert "hunting_foraging" in infer_behaviors_from_text("It dives and catches fish in one strike.")
+    assert "nest_building" in infer_behaviors_from_text("She weaves twigs to build the nest.")
+    assert infer_behaviors_from_text("") == ()
+
+    # 4. Coverage, missing behaviors and targeted YouTube queries per bird category
+    f = tmp_path / "c.mp4"
+    f.write_bytes(b"0")
+    mk = lambda vid, beh, a, b, q=8.0: DownloadedClipSegment(  # noqa: E731
+        f, vid, "habitat_life", q, a, b, a, b, behavior_highlights=beh
+    )
+    pool = [
+        mk("v1", ("singing_calling",), 0.0, 12.0),
+        mk("v1", (), 20.0, 60.0),
+        mk("v2", ("flight_soaring",), 0.0, 10.0),
+        mk("v2", ("hunting_foraging",), 20.0, 30.0),
+    ]
+    cov = summarize_behavior_coverage(pool)
+    assert cov == {"singing_calling": 12.0, "flight_soaring": 10.0, "hunting_foraging": 10.0}
+    assert count_distinct_behaviors(cov) == 3
+    sp = {"common_name": "Common Nightingale", "category": "songbird"}
+    miss = missing_behaviors(sp, cov, limit=3)
+    assert "singing_calling" not in miss and miss[0] == "courtship_dance"
+    qs = build_behavior_queries(sp, miss, limit=2)
+    assert len(qs) == 2 and all(q.startswith("Common Nightingale ") for q in qs)
+
+    # 5. Stage-2 selection guarantees every behavior is downloaded before idle perching fills the budget
+    cands = [UsableClip("vx", "u", 600.0, 0.0, 70.0, "habitat_life", 9.9)]  # long idle clip
+    for i, beh in enumerate(("singing_calling", "hunting_foraging", "flight_soaring", "nest_building", "courtship_dance")):
+        cands.append(
+            UsableClip("vx", "u", 600.0, 100.0 + i * 40, 112.0 + i * 40, "social_courtship", 8.0, behavior_highlights=(beh,))
+        )
+    sel = select_clips_for_download(cands, max_total_sec=70.0)
+    sel_behs = {b for c in sel for b in c.behavior_highlights}
+    assert sel_behs == {"singing_calling", "hunting_foraging", "flight_soaring", "nest_building", "courtship_dance"}
+    bal = balance_clips_by_behavior(pool, 25.0)
+    assert {b for c in bal for b in c.behavior_highlights} == {"singing_calling", "flight_soaring", "hunting_foraging"}
+
+    # 6. Director cut: footage follows narration, never repeats a behavior back-to-back, idle clips used last
+    files = []
+    for i in range(10):
+        fp = tmp_path / f"d{i}.mp4"
+        fp.write_bytes(b"0")
+        files.append(fp)
+    clips = [
+        DownloadedClipSegment(files[0], "va", "habitat_life", 7.0, 0.0, 30.0, 0.0, 30.0, scene_cluster_id=0),  # idle
+    ]
+    for n, beh in enumerate(("hunting_foraging", "singing_calling", "flight_soaring", "feeding_chicks")):
+        for rep_i in range(2):
+            clips.append(
+                DownloadedClipSegment(
+                    files[1 + n * 2 + rep_i], f"v{n}{rep_i}", "habitat_life", 8.0, 0.0, 30.0, 0.0, 30.0,
+                    behavior_highlights=(beh,), scene_cluster_id=10 + n * 2 + rep_i,
+                )
+            )
+    segs = [
+        AlignedSegment("hook_behavior", "It sings its heart out at night.", 0.0, 8.0),
+        AlignedSegment("habitat_life", "Then it dives to catch fish.", 8.0, 16.0),
+        AlignedSegment("social_courtship", "Parents feed hungry chicks.", 16.0, 24.0),
+        AlignedSegment("closing_shot", "It soars across the sky.", 24.0, 32.0),
+    ]
+    planned, _ = plan_visual_shots_with_reserve(segs, clips, scene_cuts_by_file={})
+    want = {
+        0: "singing_calling",
+        1: "hunting_foraging",
+        2: "feeding_chicks",
+        3: "flight_soaring",
+    }
+    for sh in planned:
+        assert sh.clip.behavior_highlights == (want[sh.segment_index],), (
+            sh.segment_index,
+            sh.clip.behavior_highlights,
+        )
+    seg_seq = [planned[0].segment_index] + [
+        b.segment_index for a, b in zip(planned, planned[1:]) if a.segment_index != b.segment_index
+    ]
+    assert seg_seq == [0, 1, 2, 3]
+    # visually distinct scenes back-to-back (never the same scene twice in a row)
+    for a, b in zip(planned, planned[1:]):
+        assert (a.clip.video_id, a.clip.scene_cluster_id) != (b.clip.video_id, b.clip.scene_cluster_id)
+    rep = director_report(planned)
+    assert rep["distinct_active_behaviors"] == 4 and rep["active_behavior_share"] == 1.0
+
+
+def test_multilingual_owl_block_species_relevance_and_predownload_gemini_ai_triage(tmp_path: Path) -> None:
+    """Verify multilingual owl blocking, zero-cost species relevance filter, and pre-download Gemini AI triage."""
+    from PIL import Image
+
+    from app.vision_judge import PreTriageVerdict
+    from data.seed_species import (
+        SEED_SPECIES,
+        VALID_CATEGORIES,
+        build_expansion_prompt,
+        detect_owl_multilingual_signal,
+        is_excluded_owl,
+        sanitize_species_batch,
+    )
+
+    # 1. Seed & category pool strictly exclude all owls while keeping 160 active wild diurnal birds
+    assert "owl" not in VALID_CATEGORIES
+    assert len(SEED_SPECIES) == 160
+    for cm, sc, ct in SEED_SPECIES:
+        assert is_excluded_owl(cm, sc, ct) is False, f"Owl leaked into SEED_SPECIES: {cm}"
+
+    # 2. Multilingual owl detection blocks 16+ languages without false-blocking 'waterfowl' / 'bowl' / real birds
+    blocked_owl_titles = [
+        "Snowy Owl Flying in Arctic Tundra 4K",
+        "Spotted Owlet Feeding Chicks",
+        "Burung Hantu Serak Jawa di Alam Liar 4K",
+        "Suara Burung Celepuk di Malam Hari",
+        "Búho Real Cazando en el Bosque 4K",
+        "Lechuza Común en la Naturaleza",
+        "Hibou Grand-Duc et Chouette Effraie 4K",
+        "Schleiereule und Uhu im Wald 4K",
+        "Coruja Buraqueira na Natureza 4K",
+        "Gufo Reale e Barbagianni 4K",
+        "Kerkuil en Bosuil in Nederland",
+        "Дикая сова и филин в лесу 4K",
+        "野生のフクロウとミミズク 4K",
+        "야생 부엉이와 올빼미 4K",
+        "野生猫头鹰 4K 纪录片",
+        "بومة برية في الغابة 4K",
+        "जंगल में उल्लू 4K",
+        "นกฮูกป่า 4K",
+        "Chim cú mèo ngoài tự nhiên 4K",
+        "Vahşi Baykuş Belgeseli 4K",
+        "Sowa Puchacz w Lesie 4K",
+        "Strix nebulosa in the wild 4K",
+    ]
+    for title in blocked_owl_titles:
+        assert detect_owl_multilingual_signal(title) is not None, f"Missed owl title: {title}"
+        assert YouTubeScout.is_title_allowed(title) is False, f"Title filter did not block owl: {title}"
+
+    safe_bird_titles = [
+        "Wild Waterfowl Migration Over Northern Lakes 4K",
+        "Harpy Eagle Wild Behavior in Rainforest Canopy 4K",
+        "Common Kingfisher Diving Into River 4K",
+        "European Bee-eater Catching Insects in Wild 4K",
+        "Great Crested Grebe Courtship Dance 4K",
+    ]
+    for title in safe_bird_titles:
+        assert detect_owl_multilingual_signal(title) is None, f"False owl match on: {title}"
+        assert YouTubeScout.is_title_allowed(title) is True, f"False title block on: {title}"
+
+    # 3. Expander sanitizer & DB sync exclude owls and never pick owls from queue
+    sanitized = sanitize_species_batch(
+        [
+            {"common_name": "Barn Owl", "scientific_name": "Tyto alba", "category": "owl"},
+            {"common_name": "Burung Hantu Celepuk", "scientific_name": "Otus lempiji", "category": "exotic"},
+            {"common_name": "Great Grey Owl", "scientific_name": "Strix nebulosa", "category": "raptor"},
+            {"common_name": "Azure Kingfisher", "scientific_name": "Ceyx azureus", "category": "exotic"},
+        ]
+    )
+    assert [r[0] for r in sanitized] == ["Azure Kingfisher"]
+    assert "ALL OWLS" in build_expansion_prompt(["Harpy Eagle"])
+
+    db = DatabaseManager(tmp_path / "owl_block.db")
+    db.initialize()
+    db.add_species_batch(
+        [
+            ("Snowy Owl", "Bubo scandiacus", "owl"),
+            ("Elf Owl", "Micrathene whitneyi", "owl"),
+            ("Harpy Eagle", "Harpia harpyja", "raptor"),
+        ]
+    )
+    stats = db.sync_true_bird_species_pool()
+    assert stats["excluded_owls"] == 2
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    sm = SpeciesManager(db=db, quota_guard=qg)
+    for _ in range(10):
+        picked = sm.pick_next_species()
+        assert picked is not None
+        assert is_excluded_owl(picked["common_name"], picked["scientific_name"], picked["category"]) is False
+        db.mark_species_completed(picked["id"], tmp_path / f"done_{picked['id']}")
+
+    # 4. Species relevance filter drops spiders, cockatiels, pigeons, and explicit wrong sibling species at $0
+    bee = {"common_name": "European Bee-eater", "scientific_name": "Merops apiaster", "category": "exotic"}
+    assert YouTubeScout.is_title_species_relevant("European Bee Eaters of Cyprus 4K", bee) is True
+    assert YouTubeScout.is_title_species_relevant("Spider Dances For His Life!! | BBC", bee) is False
+    assert YouTubeScout.is_title_species_relevant("Wood Pigeon Courtship | Hopping", bee) is False
+    assert YouTubeScout.is_title_species_relevant("Blue cheeked bee eater 4K", bee) is False
+
+    kite = {"common_name": "Black Kite", "scientific_name": "Milvus migrans", "category": "raptor"}
+    assert YouTubeScout.is_title_species_relevant("Black Kite - Hunters of the skies", kite) is True
+    assert YouTubeScout.is_title_species_relevant("Things you need to know about RED KITES!", kite) is False
+    assert YouTubeScout.is_title_species_relevant("Swallow-Tailed Kite's Perfect Flight", kite) is False
+
+    kf = {"common_name": "Common Kingfisher", "scientific_name": "Alcedo atthis", "category": "exotic"}
+    assert YouTubeScout.is_title_species_relevant("Kingfisher: Fish Get Less Than a Second", kf) is True
+    assert YouTubeScout.is_title_species_relevant("Collared Kingfisher: Finding a Mate", kf) is False
+    assert YouTubeScout.is_title_species_relevant("White-throated Kingfisher Courtship Behavior", kf) is False
+
+    cock = {"common_name": "Red-tailed Black Cockatoo", "scientific_name": "Calyptorhynchus banksii", "category": "parrot"}
+    assert YouTubeScout.is_title_species_relevant("Training a Cockatiel: What You Need to Know", cock) is False
+    assert YouTubeScout.is_title_species_relevant("Black Palm Cockatoo- World of Birds 4K", cock) is False
+    assert YouTubeScout.is_title_species_relevant("Glossy Black-Cockatoo on Kangaroo Island 4K", cock) is False
+    assert YouTubeScout.is_title_species_relevant("Red-tailed Black Cockatoo Flock in Wild 4K", cock) is True
+
+    # 5. Gemini Pre-Download AI Triage blocks AI & wrong-species videos BEFORE _inspect_video_streams / frame sampling
+    parsed_tri = VisionJudge.parse_pretriage_payload(
+        {
+            "videos": [
+                {"video": 1, "pass": False, "is_ai_or_cgi": True, "reason": "Plastic waxy Sora AI bird"},
+                {"video": 2, "pass": True, "is_ai_or_cgi": False, "is_wrong_species_or_owl": False, "reason": ""},
+                {"video": 3, "pass": False, "is_ai_or_cgi": False, "is_wrong_species_or_owl": True, "reason": "Shows owl"},
+            ]
+        },
+        ["aiVid001", "realVid002", "owlVid003"],
+    )
+    assert parsed_tri["aiVid001"].passed is False and parsed_tri["aiVid001"].is_ai_or_cgi is True
+    assert parsed_tri["realVid002"].passed is True
+    assert parsed_tri["owlVid003"].passed is False and parsed_tri["owlVid003"].is_wrong_species_or_owl is True
+
+    scout = YouTubeScout(db=db)
+    probed_ids: list[str] = []
+
+    async def _fake_search(_q, cancel_event=None):
+        return [
+            {"id": "aiVid001", "title": "European Bee-eater Nesting 4K", "duration": 240},
+            {"id": "realVid002", "title": "European Bee-eater Wild Flight 4K", "duration": 260},
+            {"id": "spider003", "title": "Spider Dances For His Life!!", "duration": 220},
+        ]
+
+    def _fake_thumbs(vid: str, out_dir: Path) -> list[Path]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fp = out_dir / f"{vid}_1.jpg"
+        Image.new("RGB", (240, 135), color=(50, 110, 60)).save(fp, format="JPEG")
+        return [fp]
+
+    async def _fake_inspect(vid: str, **_kwargs):
+        probed_ids.append(vid)
+        return None  # Stop after proving only realVid002 ever reaches stream probing!
+
+    class _StubJudge:
+        max_candidates_per_species = 3
+        min_source_video_duration_sec = 150.0
+        max_source_video_duration_sec = 900.0
+        target_clean_duration_sec = 110.0
+
+        async def triage_thumbnails_for_ai_and_relevance(self, *, candidates, **_kwargs):
+            return {
+                "aiVid001": PreTriageVerdict("aiVid001", passed=False, is_ai_or_cgi=True, reason="AI CGI feathers"),
+                "realVid002": PreTriageVerdict("realVid002", passed=True),
+            }
+
+    scout._search_flat_metadata = _fake_search  # type: ignore[method-assign]
+    scout._fetch_preview_thumbnails_sync = _fake_thumbs  # type: ignore[method-assign]
+    scout._inspect_video_streams = _fake_inspect  # type: ignore[method-assign]
+
+    asyncio.run(
+        scout.scout_and_judge_species(
+            species=bee,
+            job_id="triage_test",
+            job_dir=tmp_path / "triage_job",
+            vision_judge=_StubJudge(),  # type: ignore[arg-type]
+        )
+    )
+    # Neither spider003 (filtered at $0) nor aiVid001 (blocked by Gemini pre-triage) EVER reached _inspect_video_streams!
+    assert probed_ids == ["realVid002"]
+    assert db.is_video_processed("aiVid001") is True
+
+
+def test_local_only_kokoro_sky_skips_gemini_tts_completely(tmp_path: Path) -> None:
+    """Verify local_only TTS mode uses Kokoro 'af_sky' (or 'sky' alias), NEVER calls Gemini TTS, and logs $0 cost."""
+    import numpy as np
+
+    from app.cost_tracker import JobCostTracker
+    from app.quota_guard import FALLBACK_LOCAL_ONLY
+    from app.script_tts_engine import DocumentaryScript, ScriptSegment, ScriptTTSEngine
+
+    db = DatabaseManager(tmp_path / "kokoro_sky.db")
+    db.initialize()
+    cfg_path = _copy_settings(tmp_path)
+    qg = QuotaGuard(db=db, config_path=cfg_path)
+
+    assert qg.tts_fallback_mode == FALLBACK_LOCAL_ONLY
+    assert qg.tts_config["kokoro_voice"] == "af_sky"
+    assert qg.local_tts_fallback_active is True
+
+    engine = ScriptTTSEngine(db=db, quota_guard=qg)
+    gemini_called = {"n": 0}
+    kokoro_calls: list[tuple[str, float, str]] = []
+
+    async def _forbid_gemini(**_kwargs):
+        gemini_called["n"] += 1
+        raise AssertionError("Gemini TTS must NEVER be called in local_only mode!")
+
+    class _FakeKokoro:
+        def get_voices(self):
+            return ["af_heart", "af_sky", "bm_george"]
+
+        def create(self, text: str, voice: str, speed: float, lang: str):
+            kokoro_calls.append((voice, speed, lang))
+            sr = 24000
+            t = np.linspace(0.0, 0.35, int(sr * 0.35), dtype=np.float32)
+            return (0.15 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32), sr
+
+    engine._synthesize_gemini_1call = _forbid_gemini  # type: ignore[method-assign]
+    engine._get_kokoro_engine = lambda cancel_event=None: _FakeKokoro()  # type: ignore[method-assign]
+
+    script = DocumentaryScript(
+        title="Test Sky Voice",
+        description="Test #WildBirds",
+        hashtags=["#WildBirds"],
+        segments=[ScriptSegment(tag, f"Segment line for {tag}.") for tag in ACTION_TAGS],
+        script_model_used="test-script",
+        total_words=24,
+    )
+    tracker = JobCostTracker()
+    res = asyncio.run(
+        engine.synthesize_master_narration(
+            script=script,
+            job_dir=tmp_path / "job_sky",
+            cost_tracker=tracker,
+        )
+    )
+    assert gemini_called["n"] == 0
+    assert len(kokoro_calls) == 6
+    assert all(v == "af_sky" and lang == "en-us" for v, _, lang in kokoro_calls)
+    assert res.tts_engine_used == "kokoro-82m (af_sky)"
+    assert res.master_wav_path.exists() and res.duration_sec > 2.0
+    assert tracker.summary()["total_cost_usd"] == 0.0
+
+    # Shorthand "sky" alias also resolves automatically to "af_sky"
+    qg.settings["tts_config"]["kokoro_voice"] = "sky"
+    kokoro_calls.clear()
+    res2 = asyncio.run(
+        engine.synthesize_master_narration(script=script, job_dir=tmp_path / "job_sky_alias")
+    )
+    assert all(v == "af_sky" for v, _, _ in kokoro_calls)
+    assert res2.tts_engine_used == "kokoro-82m (af_sky)"
+
+
+def test_gemini_free_tier_pool_exhaustion_triggers_task_specific_aivene_hybrid_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify ALL 6 Gemini Free Tier models are tried first, then seamless task-specific Aivene Hybrid fallback activates."""
+    import app.script_tts_engine as script_mod
+    import app.vision_judge as vision_mod
+    from app.aivene_client import (
+        AiveneResponse,
+        _AiveneUsageMetadata,
+        extract_json_payload,
+        is_aivene_configured,
+    )
+    from app.cost_tracker import JobCostTracker
+    from app.quota_guard import AiveneFallbackRequired
+    from app.script_tts_engine import ScriptTTSEngine
+
+    # 1. Placeholder AIVENE_API_KEY must be treated as NOT configured
+    monkeypatch.setenv("AIVENE_API_KEY", "your_aivene_api_key_here")
+    assert is_aivene_configured() is False
+
+    # 2. JSON extractor strips <think> tags and ```json fences cleanly
+    assert extract_json_payload('<think>checking</think>\n```json\n{"clean_percentage": 88}\n```') == {
+        "clean_percentage": 88
+    }
+
+    # 3. With a real AIVENE_API_KEY, exhausting ALL 6 Gemini Free Tier Vision + Script models activates Aivene Hybrid (NO auto-stop!)
+    monkeypatch.setenv("AIVENE_API_KEY", "aiv_test_secret_key_123")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem_test_dummy_key")
+    assert is_aivene_configured() is True
+
+    db = DatabaseManager(tmp_path / "aivene_hybrid.db")
+    db.initialize()
+    cfg_path = _copy_settings(tmp_path)
+    qg = QuotaGuard(db=db, config_path=cfg_path)
+
+    vision_ids = [e.model_id for e in qg.pools["vision"]]
+    script_ids = [e.model_id for e in qg.pools["script"]]
+    assert len(vision_ids) == 6
+    assert len(script_ids) == 6
+    assert "gemini-3.1-flash-lite" in vision_ids and "gemini-3.8-flash" in vision_ids
+    assert "gemini-3.5-flash" in script_ids and "gemini-3.7-flash" in script_ids
+
+    for v_entry in qg.pools["vision"]:
+        qg.record_failure("vision", v_entry.model_id, FakeAPIError(429, "Daily RPD quota exceeded per day"))
+    for s_entry in qg.pools["script"]:
+        qg.record_failure("script", s_entry.model_id, FakeAPIError(429, "Daily RPD quota exceeded per day"))
+
+    # Must NOT auto-stop when Aivene fallback is available!
+    assert qg.check_global_auto_stop() is None
+    snap = qg.get_snapshot()
+    assert snap["aivene_fallback"]["configured"] is True
+    assert snap["aivene_fallback"]["active_pools"]["vision"] is True
+    assert snap["aivene_fallback"]["active_pools"]["script"] is True
+
+    with pytest.raises(AiveneFallbackRequired):
+        asyncio.run(qg.execute_with_routing("vision", lambda _m: "unused"))
+    with pytest.raises(AiveneFallbackRequired):
+        asyncio.run(qg.execute_with_routing("script", lambda _m: "unused"))
+
+    # 4. Task-specific Hybrid routing: bulk -> qwen3.7-flash, precision -> gemma-4-31b-it, script -> qwen3.7-flash
+    aivene_invocations: list[tuple[str, bool]] = []
+
+    def _fake_aivene_call(*, model_id: str, expect_json_array: bool = False, **_kwargs):
+        aivene_invocations.append((model_id, expect_json_array))
+        if expect_json_array:
+            payload: Any = [{"label": "bird_head", "box_2d": [100, 200, 400, 500]}]
+        elif "segments" in _kwargs.get("prompt", ""):
+            payload = {
+                "title": "Wild Kingfisher Dive",
+                "thumbnail_hook": "Lightning Water Plunge",
+                "video_hook": "Faster Than A Blink",
+                "cta_overlay": "Like & Subscribe for Wild Birds",
+                "description": "Wild kingfisher documentary. #Kingfisher #Birds #Wildlife #Nature #Shorts",
+                "segments": [{"action_tag": tag, "text": f"Vivid wild line for {tag}."} for tag in ACTION_TAGS],
+            }
+        else:
+            payload = {"tiles": [{"tile": 1, "clean": True, "has_bird": True, "has_bird_face": True}]}
+        resp = AiveneResponse(
+            text=json.dumps(payload),
+            model_id=model_id,
+            usage_metadata=_AiveneUsageMetadata(
+                prompt_token_count=2000,
+                cached_content_token_count=0,
+                candidates_token_count=500,
+            ),
+            raw_json={},
+        )
+        return payload, resp, model_id
+
+    monkeypatch.setattr(vision_mod, "call_aivene_json_sync", _fake_aivene_call)
+    monkeypatch.setattr(script_mod, "call_aivene_json_sync", _fake_aivene_call)
+
+    judge = VisionJudge(db=db, quota_guard=qg)
+    tracker = JobCostTracker(pricing_config=qg.settings.get("api_pricing"))
+
+    # Bulk Vision (Pre-Triage / Stage 1 / Stage 2 Scrub) -> aivene/qwen3.7-flash
+    _, resp_bulk, mod_bulk = asyncio.run(
+        judge._execute_vision_json(
+            task_tier="bulk",
+            prompt="audit tiles",
+            image_bytes=b"\xff\xd8\xff",
+            temperature=0.0,
+            max_output_tokens=1024,
+        )
+    )
+    assert mod_bulk == "aivene/qwen3.7-flash"
+    c_bulk = tracker.record_response(stage="vision", model_id=mod_bulk, response=resp_bulk)
+    assert abs(c_bulk.total_cost_usd - (2000 / 1e6 * 0.03 + 500 / 1e6 * 0.13)) < 1e-6
+
+    # Precision Vision (box_2d Framing / Final Shot Gate) -> aivene/gemma-4-31b-it
+    _, resp_prec, mod_prec = asyncio.run(
+        judge._execute_vision_json(
+            task_tier="precision",
+            prompt="detect bird_head box_2d",
+            image_bytes=b"\xff\xd8\xff",
+            temperature=0.0,
+            max_output_tokens=1024,
+            expect_json_array=True,
+        )
+    )
+    assert mod_prec == "aivene/gemma-4-31b-it"
+    c_prec = tracker.record_response(stage="vision", model_id=mod_prec, response=resp_prec)
+    assert abs(c_prec.total_cost_usd - (2000 / 1e6 * 0.20 + 500 / 1e6 * 0.40)) < 1e-6
+
+    # Scriptwriter -> aivene/qwen3.7-flash
+    script_eng = ScriptTTSEngine(db=db, quota_guard=qg)
+    script_out = asyncio.run(
+        script_eng.generate_script(
+            {"common_name": "Common Kingfisher", "scientific_name": "Alcedo atthis", "category": "exotic"},
+            cost_tracker=tracker,
+        )
+    )
+    assert script_out.script_model_used == "aivene/qwen3.7-flash"
+    assert len(script_out.segments) == 6
+    assert aivene_invocations == [
+        ("qwen3.7-flash", False),
+        ("gemma-4-31b-it", True),
+        ("qwen3.7-flash", False),
+    ]
+
+
+def test_strict_pure_bird_vocalization_species_gate_bgm_block_and_ai_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify non-singing birds (ducks/storks/seabirds/raptors), piano BGM, surf noise, and AI audio rejections."""
+    import subprocess
+
+    import numpy as np
+    import soundfile as sf
+
+    import app.vocalization_engine as vocal_mod
+    from app import resolve_binary
+    from app.video_renderer import VideoRenderer, build_final_ffmpeg_cmd
+    from app.vision_judge import sanitize_vision_payload
+    from app.vocalization_engine import (
+        VocalizationAIAuditResult,
+        analyze_bird_vocalization_audio,
+        extract_and_verify_bird_vocalization,
+        is_vocal_showcase_eligible_species,
+    )
+
+    # 1. Ornithological species gate strictly excludes ducks/waterfowl, storks/waders, seabirds, raptors & silent birds
+    for blocked in (
+        {"common_name": "Mandarin Duck", "scientific_name": "Aix galericulata", "category": "waterfowl"},
+        {"common_name": "Snow Goose", "scientific_name": "Anser caerulescens", "category": "waterfowl"},
+        {"common_name": "Common Loon", "scientific_name": "Gavia immer", "category": "waterfowl"},
+        {"common_name": "White Stork", "scientific_name": "Ciconia ciconia", "category": "wader"},
+        {"common_name": "Shoebill Stork", "scientific_name": "Balaeniceps rex", "category": "wader"},
+        {"common_name": "Great Blue Heron", "scientific_name": "Ardea herodias", "category": "wader"},
+        {"common_name": "Pied Avocet", "scientific_name": "Recurvirostra avosetta", "category": "wader"},
+        {"common_name": "Eurasian Oystercatcher", "scientific_name": "Haematopus ostralegus", "category": "wader"},
+        {"common_name": "Razorbill", "scientific_name": "Alca torda", "category": "seabird"},
+        {"common_name": "Atlantic Puffin", "scientific_name": "Fratercula arctica", "category": "seabird"},
+        {"common_name": "Andean Condor", "scientific_name": "Vultur gryphus", "category": "raptor"},
+        {"common_name": "Bald Eagle", "scientific_name": "Haliaeetus leucocephalus", "category": "raptor"},
+        {"common_name": "Common Raven", "scientific_name": "Corvus corax", "category": "songbird"},
+        {"common_name": "Victoria Crowned Pigeon", "scientific_name": "Goura victoria", "category": "exotic"},
+    ):
+        assert is_vocal_showcase_eligible_species(blocked) is False, f"Expected blocked: {blocked}"
+
+    for allowed in (
+        {"common_name": "Common Nightingale", "scientific_name": "Luscinia megarhynchos", "category": "songbird"},
+        {"common_name": "Eurasian Blue Tit", "scientific_name": "Cyanistes caeruleus", "category": "songbird"},
+        {"common_name": "Superb Lyrebird", "scientific_name": "Menura novaehollandiae", "category": "songbird"},
+        {"common_name": "Scarlet Macaw", "scientific_name": "Ara macao", "category": "parrot"},
+        {"common_name": "Eurasian Hoopoe", "scientific_name": "Upupa epops", "category": "exotic"},
+    ):
+        assert is_vocal_showcase_eligible_species(allowed) is True, f"Expected eligible: {allowed}"
+
+    # 2. Extended YouTube queries never ask for 'singing calling' on ducks/storks/seabirds/raptors
+    q_duck = YouTubeScout.build_queries(
+        {"common_name": "Mandarin Duck", "scientific_name": "Aix galericulata", "category": "waterfowl"},
+        include_extended=True,
+    )
+    q_stork = YouTubeScout.build_queries(
+        {"common_name": "White Stork", "scientific_name": "Ciconia ciconia", "category": "wader"},
+        include_extended=True,
+    )
+    assert all("singing" not in q.lower() for q in q_duck)
+    assert all("singing" not in q.lower() for q in q_stork)
+
+    # 3. Vision payload sanitization strips singing_calling / has_bird_vocalization when allow_vocalization=False
+    _, _, clips_stork = sanitize_vision_payload(
+        {
+            "is_ai_generated": False,
+            "clean_percentage": 90,
+            "reject_reasons": [],
+            "usable_clips": [
+                {
+                    "start_sec": 5.0,
+                    "end_sec": 20.0,
+                    "action_tag": "social_courtship",
+                    "visual_quality_score": 8.5,
+                    "behaviors": ["singing_calling", "courtship_dance"],
+                    "is_singing_clip": True,
+                }
+            ],
+        },
+        video_id="vidStork",
+        video_url="https://youtube.com/watch?v=vidStork",
+        video_duration=200.0,
+        allow_vocalization=False,
+    )
+    assert len(clips_stork) == 1
+    assert clips_stork[0].has_bird_vocalization is False
+    assert "singing_calling" not in clips_stork[0].behavior_highlights
+    assert "courtship_dance" in clips_stork[0].behavior_highlights
+
+    # 4. Bioacoustic DSP gate rejects sustained low-mid piano/strings pad & continuous ocean-surf noise
+    sr = 16000
+    t4 = np.linspace(0.0, 4.4, int(sr * 4.4), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(77)
+    piano_pad = (
+        0.18 * np.sin(2 * np.pi * 440.0 * t4)
+        + 0.14 * np.sin(2 * np.pi * 554.37 * t4)
+        + 0.12 * np.sin(2 * np.pi * 659.25 * t4)
+        + 0.08 * np.sin(2 * np.pi * 220.0 * t4)
+    ) * (0.65 + 0.35 * np.sin(2 * np.pi * 0.8 * t4))
+    assert analyze_bird_vocalization_audio(piano_pad.astype(np.float32), sr).accepted is False
+
+    # Continuous wall of high-frequency colony/surf sound (active_ratio ~1.0)
+    surf_wall = 0.18 * np.sin(2 * np.pi * 2400.0 * t4) + 0.12 * rng.normal(0, 1, t4.size)
+    assert analyze_bird_vocalization_audio(surf_wall.astype(np.float32), sr).accepted is False
+
+    # 5. End-to-end extraction: blocks duck/stork immediately, blocks exotic without visible singing,
+    #    and enforces fail-closed AI audio purity gate when quota_guard is present!
+    ffmpeg_bin = resolve_binary("ffmpeg")
+    if ffmpeg_bin:
+        bird_wav = tmp_path / "pure_chirp.wav"
+        t_clip = np.linspace(0.0, 8.0, int(sr * 8.0), endpoint=False, dtype=np.float32)
+        env_c = ((np.sin(2 * np.pi * 1.4 * t_clip) > 0.25) & (np.sin(2 * np.pi * 5.0 * t_clip) > -0.2)).astype(np.float32)
+        bird_8s = 0.28 * env_c * np.sin(2 * np.pi * 3200.0 * t_clip) + 0.004 * rng.normal(0, 1, t_clip.size)
+        sf.write(str(bird_wav), bird_8s, sr, subtype="PCM_16")
+
+        clip_mp4 = tmp_path / "song_clip.mp4"
+        subprocess.run(
+            [
+                ffmpeg_bin, "-y",
+                "-f", "lavfi", "-i", "smptebars=size=160x120:rate=10:duration=8",
+                "-i", str(bird_wav),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-shortest",
+                str(clip_mp4),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        singing_clip = DownloadedClipSegment(
+            clip_mp4, "vidS", "social_courtship", 9.5, 0.0, 7.8, 0.0, 7.8,
+            behavior_highlights=("singing_calling",), has_bird_vocalization=True, has_audio_track=True,
+        )
+        silent_clip = DownloadedClipSegment(
+            clip_mp4, "vidQ", "habitat_life", 8.5, 0.0, 7.8, 0.0, 7.8,
+            behavior_highlights=(), has_bird_vocalization=False, has_audio_track=True,
+        )
+
+        # Duck & Stork MUST return None even with clean bird-chirp audio & has_bird_vocalization=True
+        assert asyncio.run(
+            extract_and_verify_bird_vocalization(
+                species={"common_name": "Mandarin Duck", "scientific_name": "Aix galericulata", "category": "waterfowl"},
+                cleaned_clips=[singing_clip],
+                job_dir=tmp_path / "duck_job",
+            )
+        ) is None
+        assert asyncio.run(
+            extract_and_verify_bird_vocalization(
+                species={"common_name": "White Stork", "scientific_name": "Ciconia ciconia", "category": "wader"},
+                cleaned_clips=[singing_clip],
+                job_dir=tmp_path / "stork_job",
+            )
+        ) is None
+
+        # Exotic bird without visible singing MUST return None (prevents off-screen audio attachment)
+        assert asyncio.run(
+            extract_and_verify_bird_vocalization(
+                species={"common_name": "Eurasian Hoopoe", "scientific_name": "Upupa epops", "category": "exotic"},
+                cleaned_clips=[silent_clip],
+                job_dir=tmp_path / "hoopoe_silent",
+            )
+        ) is None
+
+        # AI audio purity gate rejects backsound music even if DSP passed
+        async def _fake_ai_reject_music(**_kw):
+            return VocalizationAIAuditResult(
+                accepted=False,
+                pure_bird_vocalization=False,
+                has_music=True,
+                has_human_speech=False,
+                has_non_bird_noise=False,
+                matches_target_species=False,
+                confidence=0.98,
+                what_you_hear="piano background music",
+                model_used="gemini-3.5-flash-lite",
+                reject_reason="music_or_backsound",
+            )
+
+        monkeypatch.setattr(vocal_mod, "audit_vocalization_audio_with_ai", _fake_ai_reject_music)
+        assert asyncio.run(
+            extract_and_verify_bird_vocalization(
+                species={"common_name": "Common Nightingale", "scientific_name": "Luscinia megarhynchos", "category": "songbird"},
+                cleaned_clips=[singing_clip],
+                job_dir=tmp_path / "nightingale_music",
+                quota_guard=object(),
+            )
+        ) is None
+
+        # AI audio purity gate accepts pure verified songbird audio
+        async def _fake_ai_accept_pure(**_kw):
+            return VocalizationAIAuditResult(
+                accepted=True,
+                pure_bird_vocalization=True,
+                has_music=False,
+                has_human_speech=False,
+                has_non_bird_noise=False,
+                matches_target_species=True,
+                confidence=0.97,
+                what_you_hear="clear melodic nightingale song",
+                model_used="gemini-3.5-flash-lite",
+                reject_reason="",
+            )
+
+        monkeypatch.setattr(vocal_mod, "audit_vocalization_audio_with_ai", _fake_ai_accept_pure)
+        ok_showcase = asyncio.run(
+            extract_and_verify_bird_vocalization(
+                species={"common_name": "Common Nightingale", "scientific_name": "Luscinia megarhynchos", "category": "songbird"},
+                cleaned_clips=[singing_clip],
+                job_dir=tmp_path / "nightingale_pure",
+                quota_guard=object(),
+            )
+        )
+        assert ok_showcase is not None
+        assert ok_showcase.source_reason == "vision_singing_ai_verified"
+
+    # 6. Studio ambience & studio music mute to 0.0 (100% digital silence) during pure bird call window
+    db = DatabaseManager(tmp_path / "mute_check.db")
+    db.initialize()
+    renderer = VideoRenderer(db=db, target_resolution=(360, 640), fps=15, encoder_preference=["libx264"])
+    cmd = build_final_ffmpeg_cmd(
+        encoder=renderer.encoder,
+        concat_list_path=tmp_path / "c.txt",
+        master_wav_path=tmp_path / "m.wav",
+        ambience_path=tmp_path / "a.wav",
+        music_path=tmp_path / "bgm.wav",
+        local_ass_name="sub.ass",
+        duration_sec=20.0,
+        fps=15,
+        mp4_path=tmp_path / "out.mp4",
+        vocal_start_sec=10.0,
+        vocal_duration_sec=4.4,
+    )
+    cmd_str = " ".join(cmd)
+    assert "if(between(t,10.000,14.400),0.0," in cmd_str
+    assert ",0.10,1.0)" not in cmd_str
+    assert ",0.03,1.0)" not in cmd_str
+
+
+
 

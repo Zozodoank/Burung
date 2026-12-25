@@ -153,8 +153,8 @@
             >
               📱 ANDROID LAN
             </button>
-            <span id="localTtsBannerBadge" class="hidden items-center gap-1.5 px-2.5 py-0.5 rounded bg-[#FFB800]/18 border border-[#FFB800] text-[#FFB800] font-bold glow-amber">
-              ● LOCAL TTS FALLBACK ACTIVE
+            <span id="localTtsBannerBadge" class="hidden items-center gap-1.5 px-2.5 py-0.5 rounded bg-[#39FF14]/15 border border-[#39FF14] text-[#39FF14] font-bold">
+              ● KOKORO LOCAL TTS ACTIVE
             </span>
           </div>
         </div>
@@ -170,9 +170,9 @@
             type="button"
             onclick="toggleTtsMode()"
             class="btn-neon font-mono text-xs font-semibold px-2.5 py-1 rounded border transition-colors"
-            title="Switch between Auto Local Fallback (Kokoro-82M/Edge-TTS) and Strict Gemini TTS Only"
+            title="Cycle TTS Mode: Kokoro Local Only → Gemini + Local Fallback → Strict Gemini"
           >
-            GEMINI 1-CALL → LOCAL FALLBACK (KOKORO/EDGE)
+            KOKORO LOCAL ONLY (AF_SKY)
           </button>
         </div>
 
@@ -247,7 +247,7 @@
         </div>
       </div>
 
-      <!-- 5 KPI Cards (Production + Per-Job API Cost) -->
+      <!-- 5 KPI Cards (Production + Commercial Billing) -->
       <div class="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <div class="neon-card rounded-xl p-4">
           <div class="text-xs font-mono uppercase tracking-wider text-[#8B9BB4]">Completed Today</div>
@@ -273,12 +273,12 @@
           <div class="mt-1 text-[11px] text-[#8B9BB4]">Round-robin across 10 bird categories</div>
         </div>
         <div class="neon-card rounded-xl p-4 col-span-2 lg:col-span-1">
-          <div class="text-xs font-mono uppercase tracking-wider text-[#8B9BB4]">API Cost (Today / Avg)</div>
+          <div class="text-xs font-mono uppercase tracking-wider text-[#8B9BB4]">Tagihan Job (Rp 1.500/job)</div>
           <div class="mt-1.5 flex items-baseline gap-2">
-            <span id="kpiCostToday" class="font-mono text-2xl font-bold text-[#39FF14]">$0.0000</span>
-            <span id="kpiCostTodayIdr" class="font-mono text-xs text-[#FFB800]">≈ Rp 0</span>
+            <span id="kpiBillingToday" class="font-mono text-2xl font-bold text-[#39FF14]">Rp 0</span>
+            <span class="font-mono text-xs text-[#FFB800]">Hari Ini</span>
           </div>
-          <div id="kpiCostAvg" class="mt-1 text-[11px] font-mono text-[#8B9BB4]">Avg/job: $0.0000 · Total: $0.0000</div>
+          <div id="kpiBillingTotal" class="mt-1 text-[11px] font-mono text-[#8B9BB4]">Tarif: Rp 1.500/job selesai · Total: Rp 0</div>
         </div>
       </div>
     </section>
@@ -297,11 +297,18 @@
           <div class="flex items-center justify-between border-b border-[#00F5D4]/15 pb-2">
             <div>
               <h3 class="font-mono text-sm font-bold text-[#F1F5F9]">VISION POOL</h3>
-              <p class="text-[11px] text-[#8B9BB4]">9:16 Grid Inspector (3.5 / 3.1-flash-lite)</p>
+              <p class="text-[11px] text-[#8B9BB4]">All Gemini Free Tier → Aivene Hybrid (qwen3.7 + gemma-4-31b)</p>
             </div>
             <span id="visionPoolBadge" class="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-[#39FF14]/15 text-[#39FF14] border border-[#39FF14]/40">READY</span>
           </div>
           <div id="visionPoolList" class="space-y-2"></div>
+          <div id="aiveneVisionCard" class="rounded-lg p-2.5 bg-[#06080D] border border-[#00F5D4]/20 flex items-center justify-between gap-2">
+            <div>
+              <div class="font-mono text-[11px] font-bold text-[#F1F5F9]">AIVENE HYBRID FALLBACK</div>
+              <div id="aiveneVisionSub" class="font-mono text-[10px] text-[#8B9BB4]">Bulk: qwen3.7-flash · Framing/Gate: gemma-4-31b-it</div>
+            </div>
+            <span id="aiveneVisionChip" class="font-mono text-[10px] font-bold px-2 py-0.5 rounded bg-[#8B9BB4]/15 border border-[#8B9BB4]/35 text-[#8B9BB4]">NO KEY</span>
+          </div>
         </div>
 
         <!-- Script Pool -->
@@ -309,11 +316,18 @@
           <div class="flex items-center justify-between border-b border-[#00F5D4]/15 pb-2">
             <div>
               <h3 class="font-mono text-sm font-bold text-[#F1F5F9]">SCRIPT POOL</h3>
-              <p class="text-[11px] text-[#8B9BB4]">6-Act BBC Narrator (3.8 / 3.6-flash → lite)</p>
+              <p class="text-[11px] text-[#8B9BB4]">All Gemini Free Tier → Aivene (qwen3.7-flash)</p>
             </div>
             <span id="scriptPoolBadge" class="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-[#39FF14]/15 text-[#39FF14] border border-[#39FF14]/40">READY</span>
           </div>
           <div id="scriptPoolList" class="space-y-2"></div>
+          <div id="aiveneScriptCard" class="rounded-lg p-2.5 bg-[#06080D] border border-[#00F5D4]/20 flex items-center justify-between gap-2">
+            <div>
+              <div class="font-mono text-[11px] font-bold text-[#F1F5F9]">AIVENE SCRIPT FALLBACK</div>
+              <div id="aiveneScriptSub" class="font-mono text-[10px] text-[#8B9BB4]">Fallback: qwen3.7-flash</div>
+            </div>
+            <span id="aiveneScriptChip" class="font-mono text-[10px] font-bold px-2 py-0.5 rounded bg-[#8B9BB4]/15 border border-[#8B9BB4]/35 text-[#8B9BB4]">NO KEY</span>
+          </div>
         </div>
 
         <!-- TTS Pool + Local Fallback Indicator -->
@@ -329,8 +343,8 @@
           <!-- Local Fallback Status Card -->
           <div id="localTtsCard" class="rounded-lg p-3 bg-[#06080D] border border-[#00F5D4]/20 flex items-center justify-between gap-2">
             <div>
-              <div class="font-mono text-xs font-bold text-[#F1F5F9]">LOCAL OFFLINE FALLBACK</div>
-              <div class="font-mono text-[11px] text-[#8B9BB4]">Tier 2: Kokoro-82M ONNX → Tier 3: Edge-TTS</div>
+              <div class="font-mono text-xs font-bold text-[#F1F5F9]">LOCAL OFFLINE TTS ENGINE</div>
+              <div id="localTtsVoiceSub" class="font-mono text-[11px] text-[#8B9BB4]">Primary: Kokoro-82M ONNX (af_sky) → Edge-TTS</div>
             </div>
             <span id="localTtsStatusChip" class="font-mono text-[11px] font-bold px-2.5 py-1 rounded bg-[#00F5D4]/12 border border-[#00F5D4]/40 text-[#00F5D4]">
               STANDBY
@@ -484,7 +498,6 @@
               <option value="TTS">[TTS]</option>
               <option value="WHISPER">[WHISPER]</option>
               <option value="RENDER">[RENDER]</option>
-              <option value="COST">[COST]</option>
               <option value="SPECIES">[SPECIES]</option>
               <option value="SYSTEM">[SYSTEM]</option>
             </select>
@@ -546,7 +559,6 @@
       TTS: '#F59E0B',
       WHISPER: '#60A5FA',
       RENDER: '#39FF14',
-      COST: '#FACC15',
       SPECIES: '#2DD4BF',
       SYSTEM: '#94A3B8',
     };
@@ -707,12 +719,6 @@
       }
     }
 
-    function formatUsd(val) {
-      const n = Number(val ?? 0);
-      if (n === 0) return '$0.0000';
-      return n < 0.01 ? `$${n.toFixed(5)}` : `$${n.toFixed(4)}`;
-    }
-
     function formatIdr(val) {
       return `Rp ${Math.round(Number(val ?? 0)).toLocaleString('id-ID')}`;
     }
@@ -724,12 +730,14 @@
       document.getElementById('kpiSkipped').textContent = kpis.skipped_low_footage ?? 0;
       document.getElementById('kpiPending').textContent = kpis.pending_species ?? 0;
       document.getElementById('kpiTotalSpecies').textContent = `/ ${kpis.total_species ?? 0} total`;
-      const elToday = document.getElementById('kpiCostToday');
-      if (elToday) {
-        elToday.textContent = formatUsd(kpis.api_cost_today_usd);
-        document.getElementById('kpiCostTodayIdr').textContent = `≈ ${formatIdr(kpis.api_cost_today_idr)}`;
-        document.getElementById('kpiCostAvg').textContent =
-          `Avg/job: ${formatUsd(kpis.avg_cost_per_job_usd)} · Total: ${formatUsd(kpis.api_cost_total_usd)}`;
+      const tariff = Number(kpis.tariff_per_job_idr ?? 1500);
+      const billingToday = Number(kpis.billing_today_idr ?? ((kpis.completed_today ?? 0) * tariff));
+      const billingTotal = Number(kpis.billing_total_idr ?? ((kpis.total_completed ?? 0) * tariff));
+      const elBillToday = document.getElementById('kpiBillingToday');
+      if (elBillToday) {
+        elBillToday.textContent = formatIdr(billingToday);
+        document.getElementById('kpiBillingTotal').textContent =
+          `Tarif: ${formatIdr(tariff)}/job selesai · Total: ${formatIdr(billingTotal)}`;
       }
     }
 
@@ -809,8 +817,41 @@
       document.getElementById('scriptPoolList').innerHTML = scriptModels.map(renderModelRow).join('');
       document.getElementById('ttsPoolList').innerHTML = ttsModels.map(renderModelRow).join('');
 
-      setPoolBadge('visionPoolBadge', visionModels);
-      setPoolBadge('scriptPoolBadge', scriptModels);
+      const aiv = quota.aivene_fallback || {};
+      const aivConfigured = Boolean(aiv.configured);
+      const aivPools = aiv.active_pools || {};
+      const aivVisActive = aivConfigured && Boolean(aivPools.vision);
+      const aivScrActive = aivConfigured && Boolean(aivPools.script);
+
+      setPoolBadge('visionPoolBadge', visionModels, aivVisActive ? 'AIVENE HYBRID' : null, aivVisActive ? '#FFB800' : null);
+      setPoolBadge('scriptPoolBadge', scriptModels, aivScrActive ? 'AIVENE ACTIVE' : null, aivScrActive ? '#FFB800' : null);
+
+      const paintAivCard = (cardId, chipId, isActive) => {
+        const card = document.getElementById(cardId);
+        const chip = document.getElementById(chipId);
+        if (!card || !chip) return;
+        if (isActive) {
+          card.style.borderColor = '#FFB800';
+          chip.textContent = 'AIVENE ACTIVE';
+          chip.style.color = '#06080D';
+          chip.style.backgroundColor = '#FFB800';
+          chip.style.borderColor = '#FFB800';
+        } else if (aivConfigured) {
+          card.style.borderColor = 'rgba(0,245,212,0.35)';
+          chip.textContent = 'STANDBY';
+          chip.style.color = '#00F5D4';
+          chip.style.backgroundColor = 'rgba(0,245,212,0.12)';
+          chip.style.borderColor = 'rgba(0,245,212,0.4)';
+        } else {
+          card.style.borderColor = 'rgba(255,255,255,0.10)';
+          chip.textContent = 'NO KEY (.env)';
+          chip.style.color = '#8B9BB4';
+          chip.style.backgroundColor = 'rgba(139,155,180,0.10)';
+          chip.style.borderColor = 'rgba(139,155,180,0.35)';
+        }
+      };
+      paintAivCard('aiveneVisionCard', 'aiveneVisionChip', aivVisActive);
+      paintAivCard('aiveneScriptCard', 'aiveneScriptChip', aivScrActive);
 
       // Update TTS mode toggle button appearance
       const toggleBtn = document.getElementById('btnTtsModeToggle');
@@ -818,7 +859,18 @@
       const localChip = document.getElementById('localTtsStatusChip');
       const topLocalBadge = document.getElementById('localTtsBannerBadge');
 
-      if (state.ttsFallbackMode === 'auto_local') {
+      const kokoroVoice = (quota.kokoro_voice || 'af_sky').toUpperCase();
+      const voiceSub = document.getElementById('localTtsVoiceSub');
+      if (voiceSub) {
+        voiceSub.textContent = `Primary: Kokoro-82M ONNX (${quota.kokoro_voice || 'af_sky'}) → Edge-TTS`;
+      }
+
+      if (state.ttsFallbackMode === 'local_only') {
+        toggleBtn.textContent = `KOKORO LOCAL ONLY (${kokoroVoice})`;
+        toggleBtn.style.borderColor = '#39FF14';
+        toggleBtn.style.color = '#39FF14';
+        toggleBtn.style.backgroundColor = 'rgba(57, 255, 20, 0.14)';
+      } else if (state.ttsFallbackMode === 'auto_local') {
         toggleBtn.textContent = 'GEMINI 1-CALL → LOCAL FALLBACK (KOKORO/EDGE)';
         toggleBtn.style.borderColor = '#00F5D4';
         toggleBtn.style.color = '#00F5D4';
@@ -830,13 +882,24 @@
         toggleBtn.style.backgroundColor = 'rgba(255, 42, 133, 0.14)';
       }
 
-      if (quota.local_tts_fallback_active && state.ttsFallbackMode === 'auto_local') {
+      if (state.ttsFallbackMode === 'local_only') {
+        setPoolBadge('ttsPoolBadge', ttsModels, `KOKORO ${kokoroVoice}`, '#39FF14');
+        localCard.style.borderColor = '#39FF14';
+        localChip.textContent = `PRIMARY (${kokoroVoice})`;
+        localChip.style.color = '#06080D';
+        localChip.style.backgroundColor = '#39FF14';
+        localChip.style.borderColor = '#39FF14';
+        topLocalBadge.textContent = `● KOKORO LOCAL (${kokoroVoice})`;
+        topLocalBadge.classList.remove('hidden');
+        topLocalBadge.classList.add('inline-flex');
+      } else if (quota.local_tts_fallback_active && state.ttsFallbackMode === 'auto_local') {
         setPoolBadge('ttsPoolBadge', ttsModels, 'LOCAL FALLBACK', '#FFB800');
         localCard.style.borderColor = '#FFB800';
         localChip.textContent = 'LOCAL ACTIVE';
         localChip.style.color = '#06080D';
         localChip.style.backgroundColor = '#FFB800';
         localChip.style.borderColor = '#FFB800';
+        topLocalBadge.textContent = '● LOCAL TTS FALLBACK ACTIVE';
         topLocalBadge.classList.remove('hidden');
         topLocalBadge.classList.add('inline-flex');
       } else if (state.ttsFallbackMode === 'strict_gemini') {
@@ -1079,18 +1142,10 @@
           : `<div class="w-16 h-28 rounded-lg bg-[#06080D] border border-white/10 flex items-center justify-center font-mono text-[10px] text-[#8B9BB4] shrink-0">9:16</div>`;
 
         const displayTitle = o.title || o.common_name || 'Wild Bird Short';
-        const costUsd = Number(o.api_cost_usd || 0);
-        const costIdr = Number(o.api_cost_idr || 0);
-        const byStage = (o.api_cost_breakdown && o.api_cost_breakdown.by_stage) ? o.api_cost_breakdown.by_stage : {};
-        const stageParts = ['vision', 'script', 'tts']
-          .filter(k => byStage[k])
-          .map(k => `${k.toUpperCase()}: ${formatUsd(byStage[k].cost_usd)} (${byStage[k].calls}x)`);
-        const costBadge = `<span class="px-1.5 py-0.5 rounded bg-[#FACC15]/15 text-[#FACC15] border border-[#FACC15]/45" title="${escapeHtml(stageParts.join(' · ') || 'API cost per job')}">💰 ${formatUsd(costUsd)} · ${formatIdr(costIdr)}</span>`;
+        const jobTariff = Number(o.job_tariff_idr ?? 1500);
+        const tariffBadge = `<span class="px-1.5 py-0.5 rounded bg-[#39FF14]/15 text-[#39FF14] border border-[#39FF14]/45" title="Tarif per job selesai">✓ ${formatIdr(jobTariff)}</span>`;
         const hookLine = o.thumbnail_hook
           ? `<div class="text-[11px] text-[#FFB800] font-mono">Hook: "${escapeHtml(o.thumbnail_hook)}"${o.hook_style ? ` <span class="text-[#8B9BB4]">(${escapeHtml(o.hook_style)})</span>` : ''}</div>`
-          : '';
-        const costDetails = stageParts.length
-          ? `<div class="text-[10px] font-mono text-[#8B9BB4] mt-1">${escapeHtml(stageParts.join(' · '))} · Tokens: ${Number(o.api_tokens_in || 0).toLocaleString()} in / ${Number(o.api_tokens_out || 0).toLocaleString()} out</div>`
           : '';
         const captionPreview = o.description
           ? `<details class="mt-1.5 rounded bg-[#0D121F] border border-white/10 px-2.5 py-1.5 text-[11px] text-[#CBD5E1]">
@@ -1115,9 +1170,8 @@
                   <span class="px-1.5 py-0.5 rounded bg-[#A78BFA]/15 text-[#A78BFA] border border-[#A78BFA]/35">Script: ${escapeHtml(o.script_model_used || '-')}</span>
                   <span class="px-1.5 py-0.5 rounded border" style="color:${ttsColor};border-color:${ttsColor};background:${ttsColor}18">TTS: ${escapeHtml(o.tts_engine_used || '-')}</span>
                   <span class="px-1.5 py-0.5 rounded bg-white/5 text-[#8B9BB4] border border-white/10">${escapeHtml(o.encoder_used || 'h264')}</span>
-                  ${costBadge}
+                  ${tariffBadge}
                 </div>
-                ${costDetails}
                 ${captionPreview}
               </div>
             </div>
@@ -1183,6 +1237,7 @@
 
     function appendLog(entry) {
       if (!entry) return;
+      if (String(entry.module || '').toUpperCase() === 'COST') return;
       state.logs.push(entry);
       if (state.logs.length > state.maxLogs) {
         state.logs.shift();
@@ -1193,9 +1248,10 @@
     function renderLogs() {
       const consoleEl = document.getElementById('terminalConsole');
       const filter = document.getElementById('logModuleFilter').value;
+      const visibleLogs = state.logs.filter(l => String(l.module || '').toUpperCase() !== 'COST');
       const filtered = filter === 'ALL'
-        ? state.logs
-        : state.logs.filter(l => String(l.module || '').toUpperCase() === filter);
+        ? visibleLogs
+        : visibleLogs.filter(l => String(l.module || '').toUpperCase() === filter);
 
       consoleEl.innerHTML = filtered.map(l => {
         const mod = String(l.module || 'SYSTEM').toUpperCase();
@@ -1258,7 +1314,8 @@
     }
 
     async function toggleTtsMode() {
-      const nextMode = state.ttsFallbackMode === 'auto_local' ? 'strict_gemini' : 'auto_local';
+      const cycle = { local_only: 'auto_local', auto_local: 'strict_gemini', strict_gemini: 'local_only' };
+      const nextMode = cycle[state.ttsFallbackMode] || 'local_only';
       try {
         const res = await apiPost('/api/tts/mode', { mode: nextMode });
         if (res.quota) renderQuotaMatrix(res.quota);

@@ -3,17 +3,128 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 
 from app import resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
+
+
+# Only authentic singing/melodious/vocal wild bird categories are eligible for the
+# end-of-video natural bird-call showcase. Waterfowl (ducks, geese, swans, loons, grebes),
+# waders (storks/bangau, herons, egrets, cranes, flamingos, avocets, oystercatchers),
+# seabirds (pelicans, puffins, cormorants, razorbills, penguins, gulls), and raptors
+# (eagles, hawks, falcons, voiceless vultures/condors) are strictly excluded.
+VOCAL_SHOWCASE_ELIGIBLE_CATEGORIES: frozenset[str] = frozenset({"songbird", "parrot", "exotic"})
+VOCAL_SHOWCASE_EXCLUDED_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "waterfowl",
+        "wader",
+        "seabird",
+        "raptor",
+        "owl",
+        "owls",
+        "strigiformes",
+        "poultry",
+        "galliform",
+        "gamebird",
+        "ratite",
+        "flightless_land",
+    }
+)
+
+_NON_SINGING_BIRD_NAME_RE = re.compile(
+    r"\b(?:"
+    # Waterfowl / unggas air (bebek, angsa, itik, loon, grebe)
+    r"ducks?|drakes?|mallards?|teals?|pintails?|eiders?|mergansers?|smews?|shelducks?|"
+    r"geese|goose|swans?|loons?|divers?|grebes?|coots?|moorhens?|waterfowl|bebek|angsa|itik|"
+    # Waders / bangau / burung rawa
+    r"storks?|shoebills?|marabous?|jabirus?|herons?|egrets?|bitterns?|sunbitterns?|"
+    r"cranes?|flamingos?|ibis(?:es)?|spoonbills?|avocets?|stilts?|oystercatchers?|"
+    r"jacanas?|plovers?|sandpipers?|curlews?|lapwings?|godwits?|turnstones?|rails?|bangau|kuntul|cangak|"
+    # Seabirds / burung laut
+    r"pelicans?|cormorants?|shags?|anhingas?|puffins?|albatross(?:es)?|boob(?:y|ies)|"
+    r"gannets?|frigatebirds?|terns?|skimmers?|tropicbirds?|murres?|guillemots?|"
+    r"razorbills?|penguins?|kittiwakes?|gulls?|seagulls?|petrels?|shearwaters?|skuas?|auks?|"
+    # Raptors & voiceless New World vultures / condors
+    r"eagles?|hawks?|falcons?|kites?|ospreys?|vultures?|condors?|harriers?|buzzards?|"
+    r"kestrels?|hobb(?:y|ies)|sparrowhawks?|goshawks?|caracaras?|secretarybirds?|elang|rajawali|"
+    # Non-singing / harsh-croak / silent exceptions even inside songbird/exotic
+    r"ravens?|crows?|rooks?|hoatzins?|crowned\s+pigeons?|hummingbirds?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NON_SINGING_BIRD_GENUS_RE = re.compile(
+    r"\b(?:"
+    # Waterfowl genera
+    r"anas|aix|cygnus|anser|branta|mergus|mergellus|somateria|gavia|podiceps|tadorna|"
+    r"aythya|clangula|histrionicus|lophodytes|merganetta|sibirionetta|fulica|"
+    # Wader / stork / heron / flamingo / crane genera
+    r"ciconia|balaeniceps|leptoptilos|ephippiorhynchus|jabiru|ardea|egretta|nycticorax|"
+    r"grus|balearica|antigone|phoenicopterus|platalea|eudocimus|recurvirostra|himantopus|"
+    r"haematopus|actophilornis|eurypyga|charadrius|vanellus|numenius|"
+    # Seabird genera
+    r"fratercula|diomedea|thalassarche|sula|morus|fregata|pelecanus|sterna|larosterna|"
+    r"rynchops|phaethon|phalacrocorax|uria|alca|aptenodytes|pygoscelis|eudyptes|rissa|larus|"
+    # Raptor / vulture / condor genera
+    r"harpia|aquila|haliaeetus|falco|buteo|accipiter|milvus|pandion|gypaetus|vultur|"
+    r"sagittarius|stephanoaetus|spilornis|polemaetus|terathopius|parabuteo|gyps|cathartes|"
+    # Silent / non-song exotic/corvid genera
+    r"corvus|opisthocomus|goura|ensifera|archilochus"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_vocal_showcase_eligible_species(species: Optional[dict[str, Any]]) -> bool:
+    """Return True ONLY for wild bird species that genuinely sing/call (excludes ducks, storks, seabirds, raptors, etc.)."""
+    if not isinstance(species, dict):
+        return False
+    cat = str(species.get("category") or "").strip().lower().replace(" ", "_")
+    if cat in VOCAL_SHOWCASE_EXCLUDED_CATEGORIES:
+        return False
+    common = str(species.get("common_name") or "").strip()
+    sci = str(species.get("scientific_name") or "").strip()
+    if common and _NON_SINGING_BIRD_NAME_RE.search(common):
+        return False
+    if sci and _NON_SINGING_BIRD_GENUS_RE.search(sci):
+        return False
+    if cat:
+        return cat in VOCAL_SHOWCASE_ELIGIBLE_CATEGORIES
+    return True
+
+
+def species_requires_visible_singing(species: Optional[dict[str, Any]]) -> bool:
+    """True for parrot/exotic (must be visibly calling on screen); False only for true songbirds (Passeriformes)."""
+    if not isinstance(species, dict):
+        return True
+    cat = str(species.get("category") or "").strip().lower().replace(" ", "_")
+    return cat != "songbird"
+
+
+@dataclass(frozen=True)
+class VocalizationAIAuditResult:
+    """Multimodal AI bioacoustic purity audit verdict (rejects music, speech, shutter clicks, surf, wrong bird)."""
+
+    accepted: bool
+    pure_bird_vocalization: bool
+    has_music: bool
+    has_human_speech: bool
+    has_non_bird_noise: bool
+    matches_target_species: bool
+    confidence: float
+    what_you_hear: str
+    model_used: str = ""
+    reject_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -116,15 +227,18 @@ def analyze_bird_vocalization_audio(
 
     mask_total = (freqs >= 40.0) & (freqs <= min(7800.0, sr * 0.49))
     mask_bass = (freqs >= 40.0) & (freqs < 280.0)
+    mask_low_mid = (freqs >= 220.0) & (freqs < 950.0)
     mask_bird = (freqs >= 420.0) & (freqs <= min(7800.0, sr * 0.49))
     mask_high = (freqs >= 1400.0) & (freqs <= min(7800.0, sr * 0.49))
 
     e_total = float(spec_power[:, mask_total].sum()) + 1e-12
     e_bass = float(spec_power[:, mask_bass].sum())
+    e_low_mid = float(spec_power[:, mask_low_mid].sum())
     e_bird = float(spec_power[:, mask_bird].sum())
     e_high = float(spec_power[:, mask_high].sum())
 
     low_bass_ratio = e_bass / e_total
+    low_mid_ratio = e_low_mid / e_total
     bird_band_ratio = e_bird / e_total
     bird_high_ratio = e_high / e_total
 
@@ -138,24 +252,31 @@ def analyze_bird_vocalization_audio(
     p15_rms = float(np.percentile(frame_rms, 15))
     modulation_ratio = p90_rms / max(1e-5, p15_rms)
 
-    # Wiener spectral flatness inside the avian vocalization band (low = crisp tonal chirps/hoots, high = flat noise)
+    # Wiener spectral flatness inside the avian vocalization band (low = crisp tonal chirps/calls, high = flat noise)
     bird_bins = spec_power[active_mask][:, mask_bird] if active_count >= 4 else spec_power[:, mask_bird]
     geo_mean = np.exp(np.mean(np.log(bird_bins + 1e-12), axis=1))
     arith_mean = np.mean(bird_bins, axis=1) + 1e-12
     flatness_per_frame = geo_mean / arith_mean
     p25_flatness = float(np.percentile(flatness_per_frame, 25))
+    broadband_active_frac = float(np.mean(flatness_per_frame > 0.35))
 
     reason = ""
-    if low_bass_ratio > 0.34:
+    if low_bass_ratio > 0.22:
         reason = "heavy_bass_or_music"
-    elif bird_band_ratio < 0.50:
+    elif bird_band_ratio < 0.62:
         reason = "low_bird_band_energy"
     elif active_count < 6 or active_ratio < 0.06:
         reason = "insufficient_vocalization_activity"
-    elif p25_flatness > 0.24:
+    elif active_ratio > 0.88:
+        reason = "continuous_ambient_or_music"
+    elif p25_flatness > 0.22:
         reason = "broadband_noise_not_bird_call"
-    elif modulation_ratio < 1.50:
+    elif broadband_active_frac > 0.55:
+        reason = "impulsive_clicks_or_water_noise"
+    elif modulation_ratio < 1.90:
         reason = "flat_continuous_sound_or_music"
+    elif low_mid_ratio > 0.62 and bird_high_ratio < 0.15 and active_ratio > 0.60:
+        reason = "low_mid_music_or_pad"
 
     if reason:
         return VocalizationAcousticReport(
@@ -173,10 +294,10 @@ def analyze_bird_vocalization_audio(
         )
 
     # Score 0..10 favoring clean high-band avian tonality, crisp dynamic phrasing, and minimal bass bleed
-    tonality = max(0.0, min(1.0, (0.24 - p25_flatness) / 0.22))
-    mod_score = max(0.0, min(1.0, math.log1p(max(0.0, modulation_ratio - 1.5)) / 2.2))
-    bass_clean = max(0.0, min(1.0, (0.34 - low_bass_ratio) / 0.34))
-    act_balance = 1.0 - abs(min(0.85, max(0.15, active_ratio)) - 0.48) / 0.45
+    tonality = max(0.0, min(1.0, (0.22 - p25_flatness) / 0.20))
+    mod_score = max(0.0, min(1.0, math.log1p(max(0.0, modulation_ratio - 1.9)) / 2.2))
+    bass_clean = max(0.0, min(1.0, (0.22 - low_bass_ratio) / 0.22))
+    act_balance = 1.0 - abs(min(0.82, max(0.15, active_ratio)) - 0.45) / 0.45
     score = round(
         10.0
         * (
@@ -204,17 +325,19 @@ def analyze_bird_vocalization_audio(
     )
 
 
-def find_best_vocalization_window_in_signal(
+def find_top_vocalization_windows_in_signal(
     mono: np.ndarray,
     *,
     sr: int = 16000,
     window_sec: float = 4.2,
     step_sec: float = 1.0,
-) -> Optional[tuple[float, float, VocalizationAcousticReport]]:
-    """Slide a window across a clip's mono track to locate the cleanest natural bird-call segment."""
+    max_windows: int = 2,
+    min_score: float = 5.8,
+) -> list[tuple[float, float, VocalizationAcousticReport]]:
+    """Return up to max_windows non-overlapping top-scoring candidate bird-call windows in a mono track."""
     total_sec = mono.size / float(max(1, sr))
     if total_sec < 3.4:
-        return None
+        return []
 
     win_dur = min(float(window_sec), total_sec)
     win_samples = int(round(win_dur * sr))
@@ -225,17 +348,44 @@ def find_best_vocalization_window_in_signal(
     if tail_start not in starts:
         starts.append(tail_start)
 
-    best: Optional[tuple[float, float, VocalizationAcousticReport]] = None
+    scored: list[tuple[float, float, VocalizationAcousticReport]] = []
     for s_idx in starts:
         chunk = mono[s_idx : s_idx + win_samples]
         rep = analyze_bird_vocalization_audio(chunk, sr=sr)
-        if not rep.accepted:
+        if not rep.accepted or rep.score < float(min_score):
             continue
-        if best is None or rep.score > best[2].score:
-            st_sec = round(s_idx / float(sr), 3)
-            en_sec = round(min(total_sec, st_sec + win_dur), 3)
-            best = (st_sec, en_sec, rep)
-    return best
+        st_sec = round(s_idx / float(sr), 3)
+        en_sec = round(min(total_sec, st_sec + win_dur), 3)
+        scored.append((st_sec, en_sec, rep))
+
+    scored.sort(key=lambda item: -item[2].score)
+    picked: list[tuple[float, float, VocalizationAcousticReport]] = []
+    for cand in scored:
+        if any(abs(cand[0] - p[0]) < max(2.0, win_dur * 0.6) for p in picked):
+            continue
+        picked.append(cand)
+        if len(picked) >= max(1, int(max_windows)):
+            break
+    return picked
+
+
+def find_best_vocalization_window_in_signal(
+    mono: np.ndarray,
+    *,
+    sr: int = 16000,
+    window_sec: float = 4.2,
+    step_sec: float = 1.0,
+) -> Optional[tuple[float, float, VocalizationAcousticReport]]:
+    """Slide a window across a clip's mono track to locate the cleanest natural bird-call segment."""
+    wins = find_top_vocalization_windows_in_signal(
+        mono,
+        sr=sr,
+        window_sec=window_sec,
+        step_sec=step_sec,
+        max_windows=1,
+        min_score=4.5,
+    )
+    return wins[0] if wins else None
 
 
 _NON_SPEECH_ANNOTATION_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
@@ -251,15 +401,17 @@ def detect_human_speech_in_wav(
     try:
         model, _ = subtitle_engine._load_whisper_model()
         audio_input = subtitle_engine._load_whisper_audio_input(wav_path)
-        segments_iter, _ = model.transcribe(
-            audio_input,
-            language="en",
-            word_timestamps=False,
-            vad_filter=False,
-            beam_size=1,
-            best_of=1,
-            condition_on_previous_text=False,
-        )
+        model_name = str(getattr(subtitle_engine, "model_name", "base.en") or "").lower()
+        transcribe_kwargs: dict[str, Any] = {
+            "word_timestamps": False,
+            "vad_filter": False,
+            "beam_size": 1,
+            "best_of": 1,
+            "condition_on_previous_text": False,
+        }
+        if model_name.endswith(".en"):
+            transcribe_kwargs["language"] = "en"
+        segments_iter, _ = model.transcribe(audio_input, **transcribe_kwargs)
         spoken_chunks: list[str] = []
         for seg in segments_iter:
             no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
@@ -279,6 +431,236 @@ def detect_human_speech_in_wav(
     return False, ""
 
 
+def _build_audio_purity_prompt(species: dict[str, Any]) -> str:
+    common = str(species.get("common_name") or "Wild Bird").strip()
+    sci = str(species.get("scientific_name") or "").strip()
+    cat = str(species.get("category") or "songbird").strip()
+    species_desc = f"{common} ({sci}, category: {cat})" if sci else f"{common} (category: {cat})"
+    return (
+        f"You are an ULTRA-STRICT BBC Earth wildlife bioacoustics purity auditor.\n"
+        f"Target wild bird on screen: {species_desc}.\n"
+        f"Listen carefully to this ~4-second audio clip. ACCEPT (pure_bird_vocalization = true) ONLY if EVERY SINGLE rule holds:\n"
+        f"1. Clear, prominent, authentic wild bird singing, chirping, warbling, whistling, or calling is clearly audible.\n"
+        f"2. ZERO background music or musical instruments of ANY kind — NO piano, violin, strings, acoustic guitar, harp, flute, "
+        f"synthesizer, ambient pad, drums, beat, chimes, or documentary soundtrack, EVEN FAINTLY in the background!\n"
+        f"3. ZERO human voices in ANY language — NO narrator, talking, whispering, chatter, coughing, footsteps, laughter, or applause.\n"
+        f"4. ZERO distracting non-bird noise — NO camera shutter clicks, handling thumps, roaring wind/mic buffeting, loud water splashes, "
+        f"ocean waves/surf, traffic, engines, sirens, cicadas/insects drowning out the bird, or chaotic seabird/waterfowl noise.\n"
+        f"5. The vocalization plausibly matches the target species ({common}) rather than a silent bird with unrelated background noise.\n"
+        f"When in doubt, ALWAYS REJECT (pure_bird_vocalization = false).\n"
+        f"Return STRICT JSON ONLY with exact keys:\n"
+        f'{{"pure_bird_vocalization": bool, "has_music": bool, "has_human_speech": bool, '
+        f'"has_non_bird_noise": bool, "matches_target_species_plausibly": bool, '
+        f'"confidence": 0.0, "what_you_hear": "short factual description"}}'
+    )
+
+
+def _evaluate_ai_audio_verdict(raw_data: Any, *, model_used: str) -> VocalizationAIAuditResult:
+    """Parse AI audio purity JSON strictly fail-closed."""
+    if not isinstance(raw_data, dict):
+        return VocalizationAIAuditResult(
+            accepted=False,
+            pure_bird_vocalization=False,
+            has_music=True,
+            has_human_speech=False,
+            has_non_bird_noise=True,
+            matches_target_species=False,
+            confidence=0.0,
+            what_you_hear="malformed_ai_audio_payload",
+            model_used=model_used,
+            reject_reason="malformed_ai_audio_payload",
+        )
+    pure = bool(raw_data.get("pure_bird_vocalization", False))
+    has_music = bool(raw_data.get("has_music", True))
+    has_speech = bool(raw_data.get("has_human_speech", True))
+    has_noise = bool(raw_data.get("has_non_bird_noise", True))
+    matches_sp = bool(raw_data.get("matches_target_species_plausibly", False))
+    try:
+        conf = float(raw_data.get("confidence", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        conf = 0.0
+    heard = str(raw_data.get("what_you_hear") or "").strip()[:140]
+
+    reasons: list[str] = []
+    if has_music:
+        reasons.append("music_or_backsound")
+    if has_speech:
+        reasons.append("human_speech")
+    if has_noise:
+        reasons.append("non_bird_noise")
+    if not matches_sp:
+        reasons.append("species_mismatch")
+    if not pure:
+        reasons.append("not_pure_bird_song")
+    if conf < 0.85:
+        reasons.append(f"low_confidence({conf:.2f})")
+
+    accepted = not reasons
+    return VocalizationAIAuditResult(
+        accepted=accepted,
+        pure_bird_vocalization=pure,
+        has_music=has_music,
+        has_human_speech=has_speech,
+        has_non_bird_noise=has_noise,
+        matches_target_species=matches_sp,
+        confidence=round(conf, 3),
+        what_you_hear=heard,
+        model_used=model_used,
+        reject_reason=", ".join(reasons),
+    )
+
+
+async def audit_vocalization_audio_with_ai(
+    *,
+    wav_path: Path,
+    species: dict[str, Any],
+    quota_guard: Any,
+    cost_tracker: Any = None,
+    cancel_event: Optional[asyncio.Event] = None,
+    on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
+) -> VocalizationAIAuditResult:
+    """Verify 4s WAV is 100% pure bird song (0 music/speech/noise) via Gemini Free Tier -> Aivene gemini-3.1-flash-lite."""
+    from google import genai
+    from google.genai import types
+
+    from app.aivene_client import (
+        AiveneAuthOrBillingError,
+        call_aivene_json_sync,
+        extract_json_payload,
+        is_aivene_configured,
+    )
+    from app.quota_guard import AiveneFallbackRequired, GlobalAutoStopError
+
+    if not wav_path.exists() or wav_path.stat().st_size < 8000:
+        return VocalizationAIAuditResult(
+            accepted=False,
+            pure_bird_vocalization=False,
+            has_music=False,
+            has_human_speech=False,
+            has_non_bird_noise=True,
+            matches_target_species=False,
+            confidence=0.0,
+            what_you_hear="missing_or_empty_wav",
+            reject_reason="missing_or_empty_wav",
+        )
+
+    wav_bytes = wav_path.read_bytes()
+    prompt = _build_audio_purity_prompt(species)
+
+    # 1. Primary: Try ALL active Google Gemini Free Tier models via QuotaGuard first ($0)
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    has_gemini = bool(api_key) and api_key != "your_gemini_api_key_here"
+    if has_gemini:
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=35_000),
+        )
+
+        def _gemini_audio_call(model_id: str) -> tuple[Any, Any]:
+            audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
+            cfg = types.GenerateContentConfig(
+                temperature=0.0,
+                response_mime_type="application/json",
+                max_output_tokens=256,
+            )
+            try:
+                resp = client.models.generate_content(
+                    model=model_id,
+                    contents=[audio_part, prompt],
+                    config=cfg,
+                )
+            except Exception as exc:
+                if "400" in str(exc):
+                    resp = client.models.generate_content(
+                        model=model_id,
+                        contents=[audio_part, prompt],
+                        config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=256),
+                    )
+                else:
+                    raise
+            raw_txt = (getattr(resp, "text", None) or "").strip()
+            return extract_json_payload(raw_txt), resp
+
+        try:
+            (parsed, raw_resp), model_used = await quota_guard.execute_with_routing(
+                "vision",
+                _gemini_audio_call,
+                cancel_event=cancel_event,
+                on_cooldown_wait=on_cooldown_wait,
+                call_timeout_sec=35.0,
+            )
+            if cost_tracker is not None:
+                cost_tracker.record_response(
+                    stage="vision",
+                    model_id=model_used,
+                    response=raw_resp,
+                    note="vocalization_audio_audit",
+                )
+            return _evaluate_ai_audio_verdict(parsed, model_used=model_used)
+        except asyncio.CancelledError:
+            raise
+        except (AiveneFallbackRequired, GlobalAutoStopError):
+            pass
+        except Exception:
+            pass
+
+    # 2. Fallback: Aivene audio-capable model (gemini-3.1-flash-lite — verified on piano/shutter/surf/bird!)
+    aivene_cfg = (
+        getattr(quota_guard, "aivene_config", None)
+        or (quota_guard.settings.get("aivene_config") if hasattr(quota_guard, "settings") else None)
+        or {}
+    )
+    if bool(aivene_cfg.get("enabled", True)) and is_aivene_configured():
+        audio_model = str(aivene_cfg.get("audio_audit_model") or "gemini-3.1-flash-lite").strip()
+        base_url = str(aivene_cfg.get("base_url") or "").strip() or None
+        try:
+            parsed, aiv_resp, used_mod = await asyncio.wait_for(
+                asyncio.to_thread(
+                    call_aivene_json_sync,
+                    model_id=audio_model,
+                    prompt=prompt,
+                    audio_bytes=wav_bytes,
+                    audio_format="wav",
+                    temperature=0.0,
+                    max_output_tokens=256,
+                    base_url=base_url,
+                    timeout_sec=35.0,
+                    disable_reasoning=True,
+                ),
+                timeout=40.0,
+            )
+            if hasattr(quota_guard, "record_aivene_call"):
+                quota_guard.record_aivene_call("vision", used_mod)
+            tagged_model = f"aivene/{used_mod}"
+            if cost_tracker is not None:
+                cost_tracker.record_response(
+                    stage="vision",
+                    model_id=tagged_model,
+                    response=aiv_resp,
+                    note="vocalization_audio_audit",
+                )
+            return _evaluate_ai_audio_verdict(parsed, model_used=tagged_model)
+        except AiveneAuthOrBillingError:
+            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    # Fail-closed: never ship unverified original audio if AI purity gate could not run
+    return VocalizationAIAuditResult(
+        accepted=False,
+        pure_bird_vocalization=False,
+        has_music=True,
+        has_human_speech=False,
+        has_non_bird_noise=True,
+        matches_target_species=False,
+        confidence=0.0,
+        what_you_hear="ai_audio_audit_unavailable",
+        reject_reason="ai_audio_audit_unavailable",
+    )
+
+
 async def extract_and_verify_bird_vocalization(
     *,
     species: dict[str, Any],
@@ -288,8 +670,25 @@ async def extract_and_verify_bird_vocalization(
     db: Any = None,
     target_duration_sec: float = 4.4,
     cancel_event: Optional[asyncio.Event] = None,
+    quota_guard: Any = None,
+    cost_tracker: Any = None,
+    on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
 ) -> Optional[VocalizationShowcase]:
-    """Scan Stage-2 verified clips with original audio tracks to pick ONE pure, speech-free bird vocalization showcase."""
+    """Scan Stage-2 clips to pick ONE 100% pure bird song showcase (species-gated + bioacoustic + Whisper + AI audio)."""
+    species_name = str(species.get("common_name") or "Wild Bird").strip()
+    species_cat = str(species.get("category") or "").strip().lower()
+
+    # Layer 1: Ornithological species eligibility gate (blocks ducks, geese, swans, storks, herons, seabirds, raptors!)
+    if not is_vocal_showcase_eligible_species(species):
+        if db is not None:
+            db.add_log(
+                "INFO",
+                "VOCAL",
+                f"Skipped natural vocalization showcase for [{species_name}] ({species_cat or 'non-songbird'}): "
+                f"non-singing bird family (prevents false vocalization on waterfowl/waders/seabirds/raptors).",
+            )
+        return None
+
     audio_clips = [
         c
         for c in cleaned_clips
@@ -300,11 +699,40 @@ async def extract_and_verify_bird_vocalization(
     if not audio_clips:
         return None
 
-    # Prioritize Vision-tagged visibly singing clips first, then courtship/closing/hook clips with highest quality
+    def _is_visibly_singing(clip: Any) -> bool:
+        return bool(getattr(clip, "has_bird_vocalization", False)) or (
+            "singing_calling" in (getattr(clip, "behavior_highlights", ()) or ())
+        )
+
+    # Layer 1B: Parrots & exotic birds MUST be visibly calling on screen; true songbirds prioritize visibly singing clips
+    # and only check at most 1 non-tagged fallback clip if Vision missed open beak between sampled frames.
+    if species_requires_visible_singing(species):
+        audio_clips = [c for c in audio_clips if _is_visibly_singing(c)]
+        if not audio_clips:
+            if db is not None:
+                db.add_log(
+                    "INFO",
+                    "VOCAL",
+                    f"Skipped natural vocalization for [{species_name}]: no clip shows bird visibly calling/singing.",
+                )
+            return None
+    else:
+        vis_clips = [c for c in audio_clips if _is_visibly_singing(c)]
+        if vis_clips:
+            audio_clips = vis_clips
+        else:
+            audio_clips.sort(
+                key=lambda c: (
+                    0 if c.action_tag in ("social_courtship", "closing_shot", "hook_behavior") else 1,
+                    -float(c.visual_quality_score),
+                    -float(c.duration),
+                )
+            )
+            audio_clips = audio_clips[:1]
+
     audio_clips.sort(
         key=lambda c: (
-            0 if bool(getattr(c, "has_bird_vocalization", False)) else 1,
-            0 if "singing_calling" in (getattr(c, "behavior_highlights", ()) or ()) else 1,
+            0 if _is_visibly_singing(c) else 1,
             0 if c.action_tag in ("social_courtship", "closing_shot", "hook_behavior") else 1,
             -float(c.visual_quality_score),
             -float(c.duration),
@@ -314,11 +742,10 @@ async def extract_and_verify_bird_vocalization(
     vocal_dir = job_dir / "vocalization_probe"
     vocal_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg_bin = resolve_binary_or_name("ffmpeg")
-    species_name = str(species.get("common_name") or "Wild Bird").strip()
 
     best_showcase: Optional[VocalizationShowcase] = None
 
-    for idx, clip in enumerate(audio_clips[:4]):
+    for idx, clip in enumerate(audio_clips[:3]):
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Vocalization scan cancelled")
 
@@ -352,138 +779,171 @@ async def extract_and_verify_bird_vocalization(
         if rc != 0 or not probe_wav.exists() or probe_wav.stat().st_size < 16_000:
             continue
 
-        def _analyze_file(path: Path) -> Optional[tuple[float, float, VocalizationAcousticReport]]:
+        def _analyze_file(path: Path) -> list[tuple[float, float, VocalizationAcousticReport]]:
             data, sr = sf.read(str(path), dtype="float32", always_2d=False)
             if data.ndim > 1:
                 data = data.mean(axis=1)
-            return find_best_vocalization_window_in_signal(
+            return find_top_vocalization_windows_in_signal(
                 data,
                 sr=int(sr),
                 window_sec=min(float(target_duration_sec), max(3.6, float(clip.duration))),
                 step_sec=1.0,
+                max_windows=2,
+                min_score=5.8,
             )
 
-        found = await asyncio.to_thread(_analyze_file, probe_wav)
-        if found is None:
+        windows = await asyncio.to_thread(_analyze_file, probe_wav)
+        if not windows:
             continue
 
-        rel_start, rel_end, report = found
-        win_dur = round(rel_end - rel_start, 3)
-        abs_local_start = round(float(clip.local_start_sec) + rel_start, 3)
-        if abs_local_start + win_dur > float(clip.local_end_sec) + 0.05:
-            win_dur = round(max(0.0, float(clip.local_end_sec) - abs_local_start), 3)
-        if win_dur < 3.4:
-            continue
+        for w_idx, (rel_start, rel_end, report) in enumerate(windows):
+            win_dur = round(rel_end - rel_start, 3)
+            abs_local_start = round(float(clip.local_start_sec) + rel_start, 3)
+            if abs_local_start + win_dur > float(clip.local_end_sec) + 0.05:
+                win_dur = round(max(0.0, float(clip.local_end_sec) - abs_local_start), 3)
+            if win_dur < 3.4:
+                continue
 
-        # Slice exact candidate window to verify ZERO human speech via local faster-whisper
-        win_check_wav = vocal_dir / f"cand_{idx:02d}_win_16k.wav"
-        rc_w, _, _ = await run_tracked_subprocess(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{abs_local_start:.3f}",
-                "-t",
-                f"{win_dur:.3f}",
-                "-i",
-                str(clip.file_path),
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                str(win_check_wav),
-            ],
-            timeout=20.0,
-            cancel_event=cancel_event,
-        )
-        if rc_w != 0 or not win_check_wav.exists():
-            continue
+            # Slice exact candidate window to verify ZERO human speech & ZERO music/noise
+            win_check_wav = vocal_dir / f"cand_{idx:02d}_w{w_idx}_16k.wav"
+            rc_w, _, _ = await run_tracked_subprocess(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{abs_local_start:.3f}",
+                    "-t",
+                    f"{win_dur:.3f}",
+                    "-i",
+                    str(clip.file_path),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(win_check_wav),
+                ],
+                timeout=20.0,
+                cancel_event=cancel_event,
+            )
+            if rc_w != 0 or not win_check_wav.exists():
+                continue
 
-        has_speech, speech_reason = await asyncio.to_thread(
-            detect_human_speech_in_wav,
-            win_check_wav,
-            subtitle_engine,
-        )
-        if has_speech:
+            # Layer 3: Local faster-whisper human speech gate
+            has_speech, speech_reason = await asyncio.to_thread(
+                detect_human_speech_in_wav,
+                win_check_wav,
+                subtitle_engine,
+            )
+            if has_speech:
+                if db is not None:
+                    db.add_log(
+                        "INFO",
+                        "VOCAL",
+                        f"Skipped original audio [{clip.video_id} @ {abs_local_start:.1f}s]: {speech_reason}.",
+                    )
+                continue
+
+            # Layer 4: Multimodal AI Audio Purity Gate (catches piano/strings/flute BGM, shutter clicks, surf, chatter!)
+            ai_verdict_note = ""
+            if quota_guard is not None:
+                ai_audit = await audit_vocalization_audio_with_ai(
+                    wav_path=win_check_wav,
+                    species=species,
+                    quota_guard=quota_guard,
+                    cost_tracker=cost_tracker,
+                    cancel_event=cancel_event,
+                    on_cooldown_wait=on_cooldown_wait,
+                )
+                if not ai_audit.accepted:
+                    if db is not None:
+                        db.add_log(
+                            "INFO",
+                            "VOCAL",
+                            f"AI audio gate rejected [{clip.video_id} @ {abs_local_start:.1f}s] "
+                            f"({ai_audit.reject_reason}; heard: '{ai_audit.what_you_hear}')",
+                        )
+                    continue
+                ai_verdict_note = f", ai_audio=PURE ({ai_audit.model_used}, conf={ai_audit.confidence:.2f})"
+
+            # Layer 5: Polish pure bird vocalization to crisp broadcast stereo 48kHz WAV (highpass 300Hz, -16 LUFS)
+            polished_wav = job_dir / "bird_vocalization_showcase.wav"
+            fade_out_st = max(0.3, win_dur - 0.35)
+            af_chain = (
+                f"highpass=f=300,"
+                f"loudnorm=I=-16:TP=-1.5:LRA=11,"
+                f"afade=t=in:st=0:d=0.25,"
+                f"afade=t=out:st={fade_out_st:.3f}:d=0.35"
+            )
+            rc_p, _, _ = await run_tracked_subprocess(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{abs_local_start:.3f}",
+                    "-t",
+                    f"{win_dur:.3f}",
+                    "-i",
+                    str(clip.file_path),
+                    "-vn",
+                    "-af",
+                    af_chain,
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(polished_wav),
+                ],
+                timeout=30.0,
+                cancel_event=cancel_event,
+            )
+            if rc_p != 0 or not polished_wav.exists() or polished_wav.stat().st_size < 20_000:
+                continue
+
+            best_showcase = VocalizationShowcase(
+                clip=clip,
+                trim_start=abs_local_start,
+                duration=win_dur,
+                audio_wav_path=polished_wav,
+                species_name=species_name,
+                score=report.score,
+                bird_band_ratio=report.bird_band_ratio,
+                low_bass_ratio=report.low_bass_ratio,
+                source_reason=(
+                    "vision_singing_ai_verified"
+                    if _is_visibly_singing(clip) and quota_guard is not None
+                    else (
+                        "vision_singing_verified"
+                        if _is_visibly_singing(clip)
+                        else ("bioacoustic_ai_verified" if quota_guard is not None else "bioacoustic_verified")
+                    )
+                ),
+            )
             if db is not None:
                 db.add_log(
                     "INFO",
                     "VOCAL",
-                    f"Skipped original audio [{clip.video_id} @ {abs_local_start:.1f}s]: {speech_reason}.",
+                    f"Verified pure natural bird vocalization [{clip.video_id} @ {abs_local_start:.1f}s, {win_dur:.1f}s] "
+                    f"(score={report.score:.1f}/10, bird_band={report.bird_band_ratio * 100:.0f}%, "
+                    f"bass={report.low_bass_ratio * 100:.0f}%, speech=0{ai_verdict_note}) -> "
+                    f"placing before closing CTA (0% voice-over & 0% BGM overlap).",
                 )
-            continue
+            break
 
-        # Polish pure bird vocalization to crisp broadcast stereo 48kHz WAV (-16 LUFS, rumble highpass, smooth fades)
-        polished_wav = job_dir / "bird_vocalization_showcase.wav"
-        fade_out_st = max(0.3, win_dur - 0.35)
-        af_chain = (
-            f"highpass=f=220,"
-            f"loudnorm=I=-16:TP=-1.5:LRA=11,"
-            f"afade=t=in:st=0:d=0.25,"
-            f"afade=t=out:st={fade_out_st:.3f}:d=0.35"
-        )
-        rc_p, _, _ = await run_tracked_subprocess(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{abs_local_start:.3f}",
-                "-t",
-                f"{win_dur:.3f}",
-                "-i",
-                str(clip.file_path),
-                "-vn",
-                "-af",
-                af_chain,
-                "-ac",
-                "2",
-                "-ar",
-                "48000",
-                "-c:a",
-                "pcm_s16le",
-                str(polished_wav),
-            ],
-            timeout=30.0,
-            cancel_event=cancel_event,
-        )
-        if rc_p != 0 or not polished_wav.exists() or polished_wav.stat().st_size < 20_000:
-            continue
-
-        best_showcase = VocalizationShowcase(
-            clip=clip,
-            trim_start=abs_local_start,
-            duration=win_dur,
-            audio_wav_path=polished_wav,
-            species_name=species_name,
-            score=report.score,
-            bird_band_ratio=report.bird_band_ratio,
-            low_bass_ratio=report.low_bass_ratio,
-            source_reason=(
-                "vision_singing_verified"
-                if bool(getattr(clip, "has_bird_vocalization", False))
-                else "bioacoustic_verified"
-            ),
-        )
-        if db is not None:
-            db.add_log(
-                "INFO",
-                "VOCAL",
-                f"Verified pure natural bird vocalization [{clip.video_id} @ {abs_local_start:.1f}s, {win_dur:.1f}s] "
-                f"(score={report.score:.1f}/10, bird_band={report.bird_band_ratio * 100:.0f}%, "
-                f"bass={report.low_bass_ratio * 100:.0f}%, speech=0) -> placing before closing CTA (0% voice-over overlap).",
-            )
-        break
+        if best_showcase is not None:
+            break
 
     safe_cleanup(vocal_dir)
     return best_showcase

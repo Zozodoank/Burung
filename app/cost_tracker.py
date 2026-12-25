@@ -12,13 +12,18 @@ DEFAULT_USD_TO_IDR: float = 16500.0
 # Can be overridden cleanly via config/settings.json -> "api_pricing".
 DEFAULT_MODEL_PRICING_PER_1M_USD: dict[str, dict[str, float]] = {
     "gemini-3.5-flash-lite": {"input": 0.30, "output": 2.50, "cached_input": 0.03},
-    "gemini-3.1-flash-lite": {"input": 0.25, "output": 2.50, "cached_input": 0.025},
+    "gemini-3.1-flash-lite": {"input": 0.25, "output": 1.50, "cached_input": 0.025},
     "gemini-3.8-flash": {"input": 0.75, "output": 3.75, "cached_input": 0.075},
     "gemini-3.6-flash": {"input": 0.75, "output": 3.75, "cached_input": 0.075},
     "gemini-3.7-flash": {"input": 0.75, "output": 3.75, "cached_input": 0.075},
     "gemini-3.5-flash": {"input": 0.75, "output": 3.75, "cached_input": 0.075},
     "gemini-2.5-flash": {"input": 0.30, "output": 2.50, "cached_input": 0.03},
     "gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40, "cached_input": 0.01},
+    "qwen3.7-flash": {"input": 0.03, "output": 0.13, "cached_input": 0.006},
+    "qwen/qwen3.7-flash": {"input": 0.03, "output": 0.13, "cached_input": 0.006},
+    "gemma-4-31b-it": {"input": 0.20, "output": 0.40, "cached_input": 0.04},
+    "gemma-4-26b-a4b-it": {"input": 0.13, "output": 0.40, "cached_input": 0.026},
+    "nvidia/nemotron-3.5-super-vl": {"input": 0.15, "output": 0.50, "cached_input": 0.02},
     "gemini-3.8-flash-tts": {"input": 0.50, "output": 9.00, "audio_output": 9.00, "cached_input": 0.05},
     "gemini-3.8-flash-lite-tts": {"input": 0.50, "output": 6.00, "audio_output": 6.00, "cached_input": 0.05},
     "gemini-3.1-flash-tts-preview": {"input": 0.50, "output": 10.00, "audio_output": 10.00, "cached_input": 0.05},
@@ -86,8 +91,10 @@ def resolve_model_rates(
                     rk: float(rv) for rk, rv in v.items() if rv is not None
                 }
 
-    key = (model_id or "").strip().lower().removeprefix("models/")
+    key = (model_id or "").strip().lower().removeprefix("models/").removeprefix("aivene/")
     raw = merged.get(key)
+    if raw is None and "/" in key:
+        raw = merged.get(key.split("/")[-1])
     if raw is None:
         # Match by longest known prefix (e.g. versioned snapshot suffix)
         for known_key in sorted(merged.keys(), key=len, reverse=True):

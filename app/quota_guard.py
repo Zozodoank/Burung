@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
 from app import CONFIG_PATH, local_today_str
+from app.aivene_client import DEFAULT_AIVENE_BASE_URL, is_aivene_configured
 from app.db import DatabaseManager
 
 T = TypeVar("T")
@@ -22,7 +23,9 @@ STATUS_COOLDOWN = "COOLDOWN"
 STATUS_EXHAUSTED = "EXHAUSTED"
 
 FALLBACK_AUTO_LOCAL = "auto_local"
+FALLBACK_LOCAL_ONLY = "local_only"
 FALLBACK_STRICT_GEMINI = "strict_gemini"
+VALID_TTS_MODES = (FALLBACK_LOCAL_ONLY, FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI)
 
 DAILY_QUOTA_PATTERNS = (
     "per day",
@@ -50,6 +53,10 @@ class GlobalAutoStopError(RuntimeError):
 
 class TTSLocalFallbackRequired(RuntimeError):
     """Raised when Gemini TTS pool is exhausted while fallback_mode == 'auto_local'."""
+
+
+class AiveneFallbackRequired(RuntimeError):
+    """Raised when Gemini Free Tier Vision/Script pool is exhausted and Aivene fallback is configured."""
 
 
 @dataclass
@@ -90,6 +97,8 @@ class QuotaGuard:
         self.pools: dict[str, list[PoolModelConfig]] = {}
         self.model_states: dict[str, SharedModelState] = {}
         self.local_tts_fallback_active: bool = False
+        self.aivene_fallback_pools: dict[str, bool] = {"vision": False, "script": False}
+        self.aivene_calls_today: dict[str, int] = {}
         self.auto_stop_reason: Optional[str] = None
 
         self.reload_settings()
@@ -136,11 +145,13 @@ class QuotaGuard:
             env_mode = os.getenv("TTS_FALLBACK_MODE", "").strip().lower()
             if (
                 not tts_cfg.get("user_locked")
-                and env_mode in (FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI)
+                and env_mode in VALID_TTS_MODES
             ):
                 tts_cfg["fallback_mode"] = env_mode
-            elif tts_cfg.get("fallback_mode") not in (FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI):
-                tts_cfg["fallback_mode"] = FALLBACK_AUTO_LOCAL
+            elif tts_cfg.get("fallback_mode") not in VALID_TTS_MODES:
+                tts_cfg["fallback_mode"] = FALLBACK_LOCAL_ONLY
+            if tts_cfg.get("fallback_mode") == FALLBACK_LOCAL_ONLY:
+                self.local_tts_fallback_active = True
 
     @property
     def cooldown_seconds(self) -> float:
@@ -149,18 +160,42 @@ class QuotaGuard:
     @property
     def tts_fallback_mode(self) -> str:
         mode = str(
-            self.settings.get("tts_config", {}).get("fallback_mode", FALLBACK_AUTO_LOCAL)
+            self.settings.get("tts_config", {}).get("fallback_mode", FALLBACK_LOCAL_ONLY)
         ).strip().lower()
-        return mode if mode in (FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI) else FALLBACK_AUTO_LOCAL
+        return mode if mode in VALID_TTS_MODES else FALLBACK_LOCAL_ONLY
 
     @property
     def tts_config(self) -> dict[str, Any]:
         return dict(self.settings.get("tts_config", {}))
 
+    @property
+    def aivene_config(self) -> dict[str, Any]:
+        raw = self.settings.get("aivene_config")
+        cfg = dict(raw) if isinstance(raw, dict) else {}
+        cfg.setdefault("enabled", True)
+        cfg.setdefault("base_url", DEFAULT_AIVENE_BASE_URL)
+        cfg.setdefault("vision_bulk_model", "qwen3.7-flash")
+        cfg.setdefault("vision_precision_model", "gemma-4-31b-it")
+        cfg.setdefault("script_model", "qwen3.7-flash")
+        cfg.setdefault("species_model", "qwen3.7-flash")
+        return cfg
+
+    def is_aivene_fallback_available(self) -> bool:
+        """True when Aivene fallback is enabled in settings and AIVENE_API_KEY is configured in .env."""
+        return bool(self.aivene_config.get("enabled", True)) and is_aivene_configured()
+
+    def record_aivene_call(self, pool_name: str, model_id: str) -> None:
+        with self._lock:
+            self._check_day_rollover_locked()
+            self.aivene_fallback_pools[pool_name] = True
+            key = f"aivene/{model_id}"
+            self.aivene_calls_today[key] = self.aivene_calls_today.get(key, 0) + 1
+        self._notify()
+
     def set_tts_fallback_mode(self, mode: str) -> str:
-        """Toggle between 'auto_local' and 'strict_gemini' and persist to config/settings.json."""
+        """Toggle between 'local_only', 'auto_local', and 'strict_gemini' and persist to config/settings.json."""
         normalized = mode.strip().lower()
-        if normalized not in (FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI):
+        if normalized not in VALID_TTS_MODES:
             raise ValueError(f"Unsupported TTS fallback mode: {mode}")
 
         with self._lock:
@@ -169,6 +204,8 @@ class QuotaGuard:
             tts_cfg["user_locked"] = True
             if normalized == FALLBACK_STRICT_GEMINI:
                 self.local_tts_fallback_active = False
+            elif normalized == FALLBACK_LOCAL_ONLY:
+                self.local_tts_fallback_active = True
             self._persist_settings_locked()
             self._refresh_auto_stop_locked()
 
@@ -194,7 +231,9 @@ class QuotaGuard:
                 state.calls_today = 0
                 state.last_error = ""
                 state.exhausted_reason = ""
-            self.local_tts_fallback_active = False
+            self.local_tts_fallback_active = self.tts_fallback_mode == FALLBACK_LOCAL_ONLY
+            self.aivene_fallback_pools = {"vision": False, "script": False}
+            self.aivene_calls_today = {}
             self.auto_stop_reason = None
         self.db.add_log("INFO", "QUOTA", f"Quota states reset ({reason}).")
         self._notify()
@@ -210,7 +249,9 @@ class QuotaGuard:
                 state.calls_today = 0
                 state.last_error = ""
                 state.exhausted_reason = ""
-            self.local_tts_fallback_active = False
+            self.local_tts_fallback_active = self.tts_fallback_mode == FALLBACK_LOCAL_ONLY
+            self.aivene_fallback_pools = {"vision": False, "script": False}
+            self.aivene_calls_today = {}
             self.auto_stop_reason = None
             self.db.add_log("INFO", "QUOTA", f"New calendar day ({today}): daily RPD counters reset.")
 
@@ -231,9 +272,18 @@ class QuotaGuard:
         )
 
     def _refresh_auto_stop_locked(self) -> Optional[str]:
-        if self._is_pool_exhausted_locked("vision"):
+        aivene_ok = self.is_aivene_fallback_available()
+        vision_exhausted = self._is_pool_exhausted_locked("vision")
+        script_exhausted = self._is_pool_exhausted_locked("script")
+
+        if vision_exhausted and aivene_ok:
+            self.aivene_fallback_pools["vision"] = True
+        if script_exhausted and aivene_ok:
+            self.aivene_fallback_pools["script"] = True
+
+        if vision_exhausted and not aivene_ok:
             self.auto_stop_reason = "AUTO-STOPPED: VISION POOL QUOTA EXHAUSTED"
-        elif self._is_pool_exhausted_locked("script"):
+        elif script_exhausted and not aivene_ok:
             self.auto_stop_reason = "AUTO-STOPPED: SCRIPT POOL QUOTA EXHAUSTED"
         elif (
             self.tts_fallback_mode == FALLBACK_STRICT_GEMINI
@@ -243,7 +293,9 @@ class QuotaGuard:
         else:
             self.auto_stop_reason = None
 
-        if (
+        if self.tts_fallback_mode == FALLBACK_LOCAL_ONLY:
+            self.local_tts_fallback_active = True
+        elif (
             self.tts_fallback_mode == FALLBACK_AUTO_LOCAL
             and self._is_pool_exhausted_locked("tts")
         ):
@@ -329,6 +381,10 @@ class QuotaGuard:
             or code in (500, 502, 503, 504)
             or "unavailable" in msg_lower
             or "overloaded" in msg_lower
+            or "server disconnected" in msg_lower
+            or "remoteprotocolerror" in msg_lower
+            or "connection closed" in msg_lower
+            or "readerror" in msg_lower
         )
         mentions_minute = any(pat in msg_lower for pat in MINUTE_QUOTA_PATTERNS)
         mentions_daily = any(pat in msg_lower for pat in DAILY_QUOTA_PATTERNS)
@@ -448,7 +504,7 @@ class QuotaGuard:
 
             if entry is None:
                 if wait_sec < 0:
-                    # 100% of models in this pool are EXHAUSTED
+                    # 100% of models in this Gemini pool are EXHAUSTED
                     if pool_name == "tts" and self.tts_fallback_mode == FALLBACK_AUTO_LOCAL:
                         self.mark_local_tts_fallback_active(True)
                         self.db.add_log(
@@ -458,6 +514,21 @@ class QuotaGuard:
                         )
                         raise TTSLocalFallbackRequired(
                             "Gemini TTS pool exhausted; auto_local fallback enabled."
+                        )
+                    if pool_name in ("vision", "script") and self.is_aivene_fallback_available():
+                        with self._lock:
+                            already_logged = self.aivene_fallback_pools.get(pool_name, False)
+                            self.aivene_fallback_pools[pool_name] = True
+                        if not already_logged:
+                            self.db.add_log(
+                                "WARNING",
+                                "QUOTA",
+                                f"Gemini Free Tier {pool_name.upper()} pool EXHAUSTED -> "
+                                f"AIVENE HYBRID FALLBACK ACTIVE ({self.aivene_config.get('vision_bulk_model')} / {self.aivene_config.get('vision_precision_model')}).",
+                            )
+                        self._notify()
+                        raise AiveneFallbackRequired(
+                            f"Gemini Free Tier {pool_name} pool exhausted; routing task to Aivene fallback."
                         )
                     reason = (
                         f"AUTO-STOPPED: GEMINI TTS QUOTA EXHAUSTED"
@@ -612,6 +683,15 @@ class QuotaGuard:
                 "tts_fallback_mode": self.tts_fallback_mode,
                 "local_tts_fallback_active": self.local_tts_fallback_active,
                 "local_tts_priority": self.tts_config.get("local_priority", ["kokoro", "edge_tts"]),
+                "kokoro_voice": self.tts_config.get("kokoro_voice", "af_sky"),
+                "aivene_fallback": {
+                    "configured": self.is_aivene_fallback_available(),
+                    "active_pools": dict(self.aivene_fallback_pools),
+                    "vision_bulk_model": self.aivene_config.get("vision_bulk_model", "qwen3.7-flash"),
+                    "vision_precision_model": self.aivene_config.get("vision_precision_model", "gemma-4-31b-it"),
+                    "script_model": self.aivene_config.get("script_model", "qwen3.7-flash"),
+                    "calls_today": dict(self.aivene_calls_today),
+                },
                 "auto_stop_reason": self.auto_stop_reason,
                 "cooldown_seconds": self.cooldown_seconds,
             }

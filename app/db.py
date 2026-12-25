@@ -12,6 +12,7 @@ from app import DB_PATH, OUTPUT_DIR, TEMP_DIR, local_today_str, safe_cleanup, ut
 from data.seed_species import (
     SEED_SPECIES,
     insert_species_rows,
+    is_excluded_owl,
     is_terrestrial_ground_fowl,
     seed_species_if_empty,
 )
@@ -159,8 +160,9 @@ class DatabaseManager:
                 conn.close()
 
     def sync_true_bird_species_pool(self) -> dict[str, int]:
-        """Exclude pending terrestrial ground fowl (unggas darat), migrate marine penguins to seabird, and add missing wild birds."""
+        """Exclude terrestrial ground fowl & owls (burung hantu), migrate marine penguins to seabird, and add missing wild birds."""
         excluded_count = 0
+        excluded_owl_count = 0
         migrated_count = 0
         added_count = 0
         with self._lock:
@@ -188,6 +190,18 @@ class DatabaseManager:
                                 (sid,),
                             )
                             excluded_count += 1
+                    elif is_excluded_owl(common, sci, cat):
+                        if st in ("pending", "failed", "skipped_low_footage"):
+                            conn.execute(
+                                """
+                                UPDATE species
+                                SET status = 'skipped_excluded_owl',
+                                    error_note = 'Excluded: owl / burung hantu (minim adegan & rawan konten AI)'
+                                WHERE id = ?
+                                """,
+                                (sid,),
+                            )
+                            excluded_owl_count += 1
                     elif cat == "flightless":
                         conn.execute(
                             "UPDATE species SET category = 'seabird' WHERE id = ?",
@@ -206,6 +220,7 @@ class DatabaseManager:
                 conn.close()
         return {
             "excluded_fowl": excluded_count,
+            "excluded_owls": excluded_owl_count,
             "migrated_marine": migrated_count,
             "added_wild_birds": added_count,
         }

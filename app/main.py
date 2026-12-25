@@ -34,7 +34,7 @@ from app import (
 )
 from app.db import DatabaseManager
 from app.fonts import select_subtitle_font
-from app.quota_guard import FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI, QuotaGuard
+from app.quota_guard import FALLBACK_AUTO_LOCAL, FALLBACK_LOCAL_ONLY, FALLBACK_STRICT_GEMINI, VALID_TTS_MODES, QuotaGuard
 from app.script_tts_engine import ScriptTTSEngine
 from app.species_manager import SpeciesManager
 from app.subtitle_engine import SubtitleEngine
@@ -198,14 +198,81 @@ class StudioContainer:
         self._ticker_task: Optional[asyncio.Task[None]] = None
         self._system_info_cache: Optional[dict[str, Any]] = None
 
+    def _tariff_per_job_idr(self) -> int:
+        if self.quota_guard is not None:
+            return int(self.quota_guard.settings.get("commercial_tariff_idr_per_job", 1500))
+        return 1500
+
+    def sanitize_kpis_for_client(self, raw_kpis: dict[str, Any]) -> dict[str, Any]:
+        """Strip internal API production costs and expose commercial per-job tariff (Rp 1.500/job)."""
+        tariff = self._tariff_per_job_idr()
+        cleaned = {
+            k: v
+            for k, v in raw_kpis.items()
+            if not k.startswith("api_cost_") and not k.startswith("avg_cost_")
+        }
+        cleaned["tariff_per_job_idr"] = tariff
+        cleaned["billing_today_idr"] = int(cleaned.get("completed_today") or 0) * tariff
+        cleaned["billing_total_idr"] = int(cleaned.get("total_completed") or 0) * tariff
+        return cleaned
+
+    def sanitize_output_for_client(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Strip internal API production costs/tokens from finished output items for commercial UI."""
+        tariff = self._tariff_per_job_idr()
+        hidden = {
+            "api_cost_usd",
+            "api_cost_idr",
+            "api_cost_breakdown",
+            "api_cost_breakdown_json",
+            "api_tokens_in",
+            "api_tokens_out",
+        }
+        cleaned = {k: v for k, v in row.items() if k not in hidden}
+        cleaned["job_tariff_idr"] = tariff
+        return cleaned
+
+    @staticmethod
+    def sanitize_worker_for_client(worker_snap: dict[str, Any]) -> dict[str, Any]:
+        """Strip internal active_job_cost breakdown from worker snapshots sent to clients."""
+        return {k: v for k, v in worker_snap.items() if k != "active_job_cost"}
+
+    @staticmethod
+    def sanitize_log_for_client(entry: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Hide internal production COST logs and strip legacy '$cost' snippets from live console."""
+        if str(entry.get("module") or "").upper() == "COST":
+            return None
+        msg = str(entry.get("message") or "")
+        if "| Cost: $" in msg or "$0 API cost" in msg or "($0)" in msg or "$0)" in msg:
+            msg = re.sub(r"\s*\|\s*Cost:\s*\$[0-9.,]+", "", msg)
+            msg = re.sub(r"\s*\(\$0\)", "", msg)
+            msg = re.sub(r",?\s*\$0(?:\s+API\s+cost)?", "", msg)
+            cleaned = dict(entry)
+            cleaned["message"] = msg
+            return cleaned
+        return entry
+
+    def _broadcast_sanitized_event(self, event_type: str, data: Any) -> None:
+        if event_type == "kpi_update" and isinstance(data, dict):
+            data = self.sanitize_kpis_for_client(data)
+        elif event_type == "worker_state" and isinstance(data, dict):
+            data = self.sanitize_worker_for_client(data)
+        elif event_type == "outputs_update" and isinstance(data, dict):
+            raw_outs = data.get("outputs") or []
+            data = {"outputs": [self.sanitize_output_for_client(o) for o in raw_outs]}
+        self.ws_manager.broadcast_threadsafe(event_type, data)
+
     def startup(self, loop: asyncio.AbstractEventLoop) -> None:
         ensure_project_dirs()
         self.ws_manager.bind_loop(loop)
 
         self.db.initialize()
-        self.db.set_log_hook(
-            lambda log_entry: self.ws_manager.broadcast_threadsafe("log", log_entry)
-        )
+
+        def _on_log(log_entry: dict[str, Any]) -> None:
+            pub = self.sanitize_log_for_client(log_entry)
+            if pub is not None:
+                self.ws_manager.broadcast_threadsafe("log", pub)
+
+        self.db.set_log_hook(_on_log)
         self.db.recover_from_crash(TEMP_DIR)
 
         self.quota_guard = QuotaGuard(
@@ -248,7 +315,7 @@ class StudioContainer:
             script_tts_engine=self.script_tts_engine,
             subtitle_engine=self.subtitle_engine,
             video_renderer=self.video_renderer,
-            on_event=self.ws_manager.broadcast_threadsafe,
+            on_event=self._broadcast_sanitized_event,
         )
         self._system_info_cache = get_ubuntu_system_info()
         self.db.add_log(
@@ -307,15 +374,25 @@ class StudioContainer:
     def build_full_snapshot(self) -> dict[str, Any]:
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         api_key_ready = bool(api_key and api_key != "your_gemini_api_key_here")
+        raw_logs = self.db.get_recent_logs(200)
+        pub_logs = [
+            cleaned
+            for entry in raw_logs
+            if (cleaned := self.sanitize_log_for_client(entry)) is not None
+        ][-120:]
         return {
             "api_key_configured": api_key_ready,
             "network_urls": get_lan_urls(),
             "system": self.build_system_health(),
-            "worker": self.worker.get_worker_snapshot() if self.worker else {},
-            "kpis": self.db.get_kpis(),
+            "worker": (
+                self.sanitize_worker_for_client(self.worker.get_worker_snapshot())
+                if self.worker
+                else {}
+            ),
+            "kpis": self.sanitize_kpis_for_client(self.db.get_kpis()),
             "quota": self.quota_guard.get_snapshot() if self.quota_guard else {},
-            "outputs": self.db.get_recent_outputs(20),
-            "logs": self.db.get_recent_logs(120),
+            "outputs": [self.sanitize_output_for_client(o) for o in self.db.get_recent_outputs(20)],
+            "logs": pub_logs,
         }
 
 
@@ -377,7 +454,10 @@ async def stop_after_current() -> dict[str, Any]:
     if studio.worker is None:
         raise HTTPException(status_code=503, detail="Worker not initialized")
     result = await studio.worker.stop_after_current()
-    await studio.ws_manager.broadcast("worker_state", studio.worker.get_worker_snapshot())
+    await studio.ws_manager.broadcast(
+        "worker_state",
+        studio.sanitize_worker_for_client(studio.worker.get_worker_snapshot()),
+    )
     return result
 
 
@@ -395,10 +475,10 @@ async def update_tts_mode(req: TTSModeRequest) -> dict[str, Any]:
     if studio.quota_guard is None:
         raise HTTPException(status_code=503, detail="QuotaGuard not initialized")
     mode = req.mode.strip().lower()
-    if mode not in (FALLBACK_AUTO_LOCAL, FALLBACK_STRICT_GEMINI):
+    if mode not in VALID_TTS_MODES:
         raise HTTPException(
             status_code=400,
-            detail="mode must be 'auto_local' or 'strict_gemini'",
+            detail="mode must be 'local_only', 'auto_local', or 'strict_gemini'",
         )
     applied = studio.quota_guard.set_tts_fallback_mode(mode)
     return {
@@ -417,8 +497,9 @@ async def expand_species(
     count = req.count if req is not None else 200
     try:
         result = await studio.species_manager.expand_species_pool(batch_size=count)
-        await studio.ws_manager.broadcast("kpi_update", studio.db.get_kpis())
-        return {"ok": True, **result, "kpis": studio.db.get_kpis()}
+        pub_kpis = studio.sanitize_kpis_for_client(studio.db.get_kpis())
+        await studio.ws_manager.broadcast("kpi_update", pub_kpis)
+        return {"ok": True, **result, "kpis": pub_kpis}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -437,7 +518,7 @@ async def reset_quota() -> dict[str, Any]:
 @app.get("/api/outputs")
 async def get_outputs(limit: int = 20) -> dict[str, Any]:
     safe_limit = max(1, min(100, limit))
-    return {"outputs": studio.db.get_recent_outputs(safe_limit)}
+    return {"outputs": [studio.sanitize_output_for_client(o) for o in studio.db.get_recent_outputs(safe_limit)]}
 
 
 def _resolve_safe_output_file(target: Path) -> Path:
@@ -580,8 +661,8 @@ async def delete_output(render_id: int) -> dict[str, Any]:
         f"Deleted completed job [{label}] (id={render_id}, cleaned: {folder_note}).",
     )
 
-    outputs = studio.db.get_recent_outputs(20)
-    kpis = studio.db.get_kpis()
+    outputs = [studio.sanitize_output_for_client(o) for o in studio.db.get_recent_outputs(20)]
+    kpis = studio.sanitize_kpis_for_client(studio.db.get_kpis())
     await studio.ws_manager.broadcast("outputs_update", {"outputs": outputs})
     await studio.ws_manager.broadcast("kpi_update", kpis)
     return {
@@ -626,8 +707,8 @@ async def delete_all_outputs() -> dict[str, Any]:
         "SYSTEM",
         f"Cleared all completed outputs ({deleted_records} record(s), {removed_folders} folder(s) removed).",
     )
-    outputs = studio.db.get_recent_outputs(20)
-    kpis = studio.db.get_kpis()
+    outputs = [studio.sanitize_output_for_client(o) for o in studio.db.get_recent_outputs(20)]
+    kpis = studio.sanitize_kpis_for_client(studio.db.get_kpis())
     await studio.ws_manager.broadcast("outputs_update", {"outputs": outputs})
     await studio.ws_manager.broadcast("kpi_update", kpis)
     return {

@@ -10,8 +10,9 @@ from typing import Any, Optional
 from google import genai
 from google.genai import types
 
+from app.aivene_client import call_aivene_json_sync
 from app.db import DatabaseManager
-from app.quota_guard import QuotaGuard
+from app.quota_guard import AiveneFallbackRequired, QuotaGuard
 from data.seed_species import (
     VALID_CATEGORIES,
     build_expansion_prompt,
@@ -27,16 +28,21 @@ class SpeciesManager:
         self.quota_guard = quota_guard
 
     def ensure_seeded(self) -> int:
-        """Seed initial 160 authentic wild bird species (excluding terrestrial ground fowl) and sync existing queue."""
+        """Seed initial 160 authentic wild diurnal bird species (excluding ground fowl & owls) and sync existing queue."""
         added = self.db.seed_initial_species()
         sync_stats = self.db.sync_true_bird_species_pool()
         total_added = added + sync_stats.get("added_wild_birds", 0)
-        if total_added > 0 or sync_stats.get("excluded_fowl", 0) > 0:
+        if (
+            total_added > 0
+            or sync_stats.get("excluded_fowl", 0) > 0
+            or sync_stats.get("excluded_owls", 0) > 0
+        ):
             self.db.add_log(
                 "INFO",
                 "SPECIES",
                 f"Wild bird pool ready across {len(VALID_CATEGORIES)} categories "
-                f"(+{total_added} wild birds, excluded {sync_stats.get('excluded_fowl', 0)} terrestrial ground fowl, "
+                f"(+{total_added} wild birds, excluded {sync_stats.get('excluded_fowl', 0)} ground fowl, "
+                f"excluded {sync_stats.get('excluded_owls', 0)} owls, "
                 f"migrated {sync_stats.get('migrated_marine', 0)} marine birds).",
             )
         return total_added
@@ -70,9 +76,11 @@ class SpeciesManager:
         batch_size: int = 200,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> dict[str, Any]:
-        """Use the Vision pool (gemini-3.5-flash-lite) to expand SQLite species up to 1,000+."""
+        """Use Gemini Free Tier Vision pool first, falling back to Aivene qwen3.7-flash when exhausted."""
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key or api_key == "your_gemini_api_key_here":
+        has_gemini = bool(api_key) and api_key != "your_gemini_api_key_here"
+        has_aivene = self.quota_guard.is_aivene_fallback_available()
+        if not has_gemini and not has_aivene:
             raise RuntimeError("GEMINI_API_KEY is not configured in .env")
 
         existing = self.db.get_all_species_names()
@@ -83,30 +91,57 @@ class SpeciesManager:
             f"Requesting +{batch_size} new authentic wild bird species via Vision pool...",
         )
 
-        client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=60_000),
-        )
-
-        def _call(model_id: str) -> dict[str, Any]:
-            response = client.models.generate_content(
-                model=model_id,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.85,
-                ),
+        payload: Any = None
+        model_used = ""
+        if has_gemini:
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(timeout=60_000),
             )
-            raw_text = (response.text or "").strip()
-            if not raw_text:
-                raise ValueError("Empty JSON response from Gemini species expander")
-            return json.loads(raw_text)
 
-        payload, model_used = await self.quota_guard.execute_with_routing(
-            "vision",
-            _call,
-            cancel_event=cancel_event,
-        )
+            def _call(model_id: str) -> dict[str, Any]:
+                response = client.models.generate_content(
+                    model=model_id,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.85,
+                    ),
+                )
+                raw_text = (response.text or "").strip()
+                if not raw_text:
+                    raise ValueError("Empty JSON response from Gemini species expander")
+                return json.loads(raw_text)
+
+            try:
+                payload, model_used = await self.quota_guard.execute_with_routing(
+                    "vision",
+                    _call,
+                    cancel_event=cancel_event,
+                )
+            except AiveneFallbackRequired:
+                payload = None
+
+        if payload is None:
+            cfg = self.quota_guard.aivene_config
+            sp_m = str(cfg.get("species_model") or "qwen3.7-flash").strip()
+            backup_m = str(cfg.get("vision_precision_model") or "gemma-4-31b-it").strip()
+            payload, _, used_m = await asyncio.wait_for(
+                asyncio.to_thread(
+                    call_aivene_json_sync,
+                    model_id=sp_m,
+                    prompt=prompt,
+                    temperature=0.85,
+                    max_output_tokens=4096,
+                    base_url=str(cfg.get("base_url") or ""),
+                    timeout_sec=65.0,
+                    disable_reasoning=True,
+                    fallback_models=(backup_m,),
+                ),
+                timeout=75.0,
+            )
+            self.quota_guard.record_aivene_call("vision", used_m)
+            model_used = f"aivene/{used_m}"
 
         raw_list = payload.get("species", payload) if isinstance(payload, dict) else payload
         if not isinstance(raw_list, list):

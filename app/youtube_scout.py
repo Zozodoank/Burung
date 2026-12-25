@@ -9,6 +9,7 @@ import random
 import re
 import sys
 import time
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -21,6 +22,7 @@ from app.db import DatabaseManager
 from app.vision_judge import (
     AccumulationResult,
     EvaluatedCandidate,
+    PreTriageVerdict,
     UsableClip,
     VisionJudge,
     build_contact_sheet_9x16,
@@ -29,6 +31,7 @@ from app.vision_judge import (
     detect_stage1_static_slideshow,
     is_perceptual_duplicate,
 )
+from data.seed_species import detect_owl_multilingual_signal, is_excluded_owl
 
 FORBIDDEN_TITLE_KEYWORDS: tuple[str, ...] = (
     "compilation",
@@ -526,8 +529,11 @@ def select_clips_for_download(
     else:
         remaining_expanded = list(expanded)
 
-    # Round-robin across action_tags (prioritizing rich dynamic behaviors & highest quality first) until max_total_sec
-    buckets: dict[str, list[UsableClip]] = {}
+    # Professional-clipper selection: round-robin across BEHAVIOR buckets (singing, hunting, flight, nest, feeding,
+    # colony, courtship, chase, bathing...) so every distinct behavior is downloaded before any behavior repeats.
+    # Idle/perching/habitat clips only fill whatever budget the active behaviors leave unused.
+    active_buckets: dict[str, list[UsableClip]] = {}
+    idle_buckets: dict[str, list[UsableClip]] = {}
     for clip in sorted(
         remaining_expanded,
         key=lambda c: (
@@ -536,39 +542,50 @@ def select_clips_for_download(
             c.start_sec,
         ),
     ):
-        buckets.setdefault(clip.action_tag, []).append(clip)
+        if clip.behavior_highlights:
+            # Put the clip into the least-populated of its behavior buckets so multi-tag clips spread coverage
+            keys = list(clip.behavior_highlights)
+            key = min(keys, key=lambda k: len(active_buckets.get(k, ())))
+            active_buckets.setdefault(key, []).append(clip)
+        else:
+            idle_buckets.setdefault(clip.action_tag, []).append(clip)
 
-    tag_keys = list(buckets.keys())
-    while tag_keys and accum < max_total_sec:
-        next_keys: list[str] = []
-        for tag in tag_keys:
-            if accum >= max_total_sec:
-                break
-            q = buckets[tag]
-            if not q:
-                continue
-            cand = q.pop(0)
-            rem = max_total_sec - accum
-            if cand.duration <= rem + 6.0:
-                selected.append(cand)
-                accum += cand.duration
-            elif rem >= 6.0:
-                trimmed = UsableClip(
-                    video_id=cand.video_id,
-                    video_url=cand.video_url,
-                    video_duration=cand.video_duration,
-                    start_sec=cand.start_sec,
-                    end_sec=round(cand.start_sec + rem, 2),
-                    action_tag=cand.action_tag,
-                    visual_quality_score=cand.visual_quality_score,
-                    behavior_highlights=cand.behavior_highlights,
-                    has_bird_vocalization=cand.has_bird_vocalization,
-                )
-                selected.append(trimmed)
-                accum += trimmed.duration
-            if q:
-                next_keys.append(tag)
-        tag_keys = next_keys
+    def _drain(buckets: dict[str, list[UsableClip]]) -> None:
+        nonlocal accum
+        tag_keys = list(buckets.keys())
+        while tag_keys and accum < max_total_sec:
+            next_keys: list[str] = []
+            for tag in tag_keys:
+                if accum >= max_total_sec:
+                    break
+                q = buckets[tag]
+                if not q:
+                    continue
+                cand = q.pop(0)
+                rem = max_total_sec - accum
+                if cand.duration <= rem + 6.0:
+                    selected.append(cand)
+                    accum += cand.duration
+                elif rem >= 6.0:
+                    trimmed = UsableClip(
+                        video_id=cand.video_id,
+                        video_url=cand.video_url,
+                        video_duration=cand.video_duration,
+                        start_sec=cand.start_sec,
+                        end_sec=round(cand.start_sec + rem, 2),
+                        action_tag=cand.action_tag,
+                        visual_quality_score=cand.visual_quality_score,
+                        behavior_highlights=cand.behavior_highlights,
+                        has_bird_vocalization=cand.has_bird_vocalization,
+                    )
+                    selected.append(trimmed)
+                    accum += trimmed.duration
+                if q:
+                    next_keys.append(tag)
+            tag_keys = next_keys
+
+    _drain(active_buckets)
+    _drain(idle_buckets)
 
     selected.sort(key=lambda c: (c.video_id, c.start_sec))
     return selected
@@ -722,7 +739,172 @@ class YouTubeScout:
             return False
         if detect_ai_title_reason(title):
             return False
+        if detect_owl_multilingual_signal(title):
+            return False
         return True
+
+    @staticmethod
+    def is_title_species_relevant(title: str, species: dict[str, Any]) -> bool:
+        """Fast $0 relevance gate so off-topic YouTube recommendations (spiders, cockatiels, wrong species) never get downloaded."""
+        raw_title = (title or "").strip()
+        if not raw_title:
+            return False
+        norm_title = re.sub(r"[^a-z0-9]+", " ", raw_title.lower()).strip()
+        if not norm_title:
+            return True  # Non-Latin title — let Gemini pre-triage judge visually
+
+        common = str(species.get("common_name") or "").strip()
+        sci = str(species.get("scientific_name") or "").strip()
+        norm_common = re.sub(r"[^a-z0-9]+", " ", common.lower()).strip()
+        norm_sci = re.sub(r"[^a-z0-9]+", " ", sci.lower()).strip()
+        if not norm_common:
+            return True
+
+        # Reject obvious non-bird animals / captive pets unless part of target name (e.g. Victoria Crowned Pigeon)
+        unrelated_animals = (
+            "spider",
+            "cockatiel",
+            "budgie",
+            "lovebird",
+            "peacock",
+            "pigeon",
+            "puppy",
+            "kitten",
+            "alligator",
+            "crocodile",
+            "shark",
+            "lion",
+            "tiger",
+            "wolf",
+            "snake",
+            "cuckoo",
+        )
+        for animal in unrelated_animals:
+            if animal not in norm_common and re.search(rf"\b{animal}s?\b", norm_title):
+                return False
+
+        # Exact full common name or scientific name match -> definitely relevant
+        if norm_common in norm_title or (norm_sci and norm_sci in norm_title):
+            return True
+
+        # Check genus or specific epithet (length >= 5)
+        sci_parts = [p for p in norm_sci.split() if len(p) >= 5]
+        if any(re.search(rf"\b{re.escape(p)}\b", norm_title) for p in sci_parts):
+            return True
+
+        # Extract core bird head phrase (handle compounds like 'bee eater', 'bird of paradise', 'cock of the rock', 'sea eagle', 'night heron')
+        common_tokens = norm_common.split()
+        compound_tails = (
+            "bird of paradise",
+            "cock of the rock",
+            "bee eater",
+            "sea eagle",
+            "night heron",
+            "crowned pigeon",
+            "crowned crane",
+            "hanging parrot",
+            "crested grebe",
+            "crested cockatoo",
+            "black cockatoo",
+        )
+        head_phrase = common_tokens[-1]
+        for tail in compound_tails:
+            if norm_common.endswith(tail):
+                head_phrase = tail
+                break
+
+        # Build compact/plural forms for head matching (e.g. 'bee eater' / 'beeeater' / 'bee eaters', 'secretarybird' / 'secretary bird')
+        head_variants = {head_phrase, head_phrase.replace(" ", "")}
+        if head_phrase.endswith("y") and len(head_phrase) > 3:
+            head_variants.add(head_phrase[:-1] + "ies")
+        else:
+            head_variants.add(head_phrase + "s")
+        if head_phrase == "secretarybird":
+            head_variants.add("secretary bird")
+        elif head_phrase == "kingfisher":
+            head_variants.add("king fisher")
+        elif head_phrase == "goose":
+            head_variants.add("geese")
+
+        has_head = any(re.search(rf"\b{re.escape(v)}\b", norm_title) for v in head_variants)
+        # Also allow rare distinctive single-word species names (e.g. 'quetzal', 'hoatzin', 'toucan', 'puffin', 'hoopoe', 'flamingo', 'avocet', 'smew', 'kea')
+        generic_mods = {
+            "common", "great", "greater", "lesser", "little", "northern", "southern", "western", "eastern",
+            "american", "european", "african", "asian", "indian", "australian", "black", "white", "red",
+            "blue", "green", "golden", "yellow", "royal", "king", "emperor", "giant", "tiny", "long",
+            "short", "billed", "tailed", "crested", "crowned", "throated", "bellied", "winged", "backed",
+            "headed", "necked", "footed", "eyed", "faced", "capped", "breasted", "spotted", "barred",
+            "striped", "pied", "bald", "wandering", "magnificent", "superb", "resplendent", "three",
+            "wattled", "sword", "keel", "rose", "ringed", "ruby", "lilac", "scarlet", "hyacinth", "palm",
+            "sun", "painted", "bohemian", "satin", "flame", "vogelkop", "snowy", "arctic", "inca", "brown",
+            "grey", "gray", "ruddy", "tufted", "hooded", "harlequin", "mandarin", "wood", "mute", "whooper",
+            "baikal", "torrent", "hawaiian", "bar", "goliath", "snow", "sandhill", "carmine", "belted",
+            "crimson", "sulphur", "major", "mitchell", "rainbow", "eclectus", "pesquet", "galah", "victoria",
+            "wedge", "steller", "philippine", "martial", "harpy", "peregrine", "bearded", "andean", "bateleur",
+            "serpent", "harris", "s", "of", "the", "and",
+        }
+        distinctive_tokens = [t for t in common_tokens if len(t) >= 4 and t not in generic_mods]
+        has_distinctive = any(
+            re.search(rf"\b{re.escape(t)}(?:s|es)?\b", norm_title) for t in distinctive_tokens
+        )
+        if not (has_head or has_distinctive):
+            return False
+
+        # Reject explicit wrong sibling-species prefix right before the head noun (e.g., "Red Kite" for "Black Kite",
+        # "Collared Kingfisher" for "Common Kingfisher", "Black Palm Cockatoo" for "Red-tailed Black Cockatoo")
+        qualifier_tokens = [
+            t for t in common_tokens if t not in head_phrase.split() and t not in ("of", "the", "and", "s")
+        ]
+        target_qual_present = any(
+            re.search(rf"\b{re.escape(q)}\b", norm_title) for q in qualifier_tokens if len(q) >= 3
+        )
+        if qualifier_tokens and not target_qual_present:
+            sibling_prefixes = (
+                "red", "white", "yellow", "blue", "green", "black", "brown", "grey", "gray", "golden",
+                "palm", "glossy", "collared", "belted", "pied", "swallow tailed", "brahminy", "mississippi",
+                "white throated", "white breasted", "blue cheeked", "little", "lesser", "bald", "harpy",
+                "martial", "crowned", "philippine", "wedge tailed", "steller", "emperor", "king", "adelie",
+                "gentoo", "chinstrap", "rockhopper", "galapagos", "magellanic", "humboldt", "macaroni",
+                "sulphur crested", "galah", "scarlet", "hyacinth", "green winged", "blue and yellow",
+                "red tailed", "red shouldered", "cooper", "sharp shinned", "wood", "mandarin", "mallard",
+                "american", "european", "african", "asian", "indian", "australian",
+            )
+            last_word = common_tokens[-1]
+            check_heads = set(head_variants) | {
+                last_word,
+                last_word[:-1] + "ies" if last_word.endswith("y") and len(last_word) > 3 else last_word + "s",
+            }
+            head_pat = "|".join(re.escape(v) for v in sorted(check_heads, key=len, reverse=True))
+            for pref in sibling_prefixes:
+                if pref in norm_common:
+                    continue
+                if re.search(rf"\b{re.escape(pref)}\s+(?:black\s+)?(?:{head_pat})\b", norm_title):
+                    return False
+
+        return True
+
+    @staticmethod
+    def _fetch_preview_thumbnails_sync(video_id: str, out_dir: Path) -> list[Path]:
+        """Download YouTube's tiny instant static thumbnails (cover + 25/50/75% video frames, ~40KB total, zero video download)."""
+        out_dir.mkdir(parents=True, exist_ok=True)
+        saved: list[Path] = []
+        # Order: Column 1 = cover (catches AI thumbnails), Columns 2-4 = real in-video frames (1.jpg, 2.jpg, 3.jpg)
+        for name in ("hqdefault.jpg", "1.jpg", "2.jpg", "3.jpg"):
+            url = f"https://i.ytimg.com/vi/{video_id}/{name}"
+            dst = out_dir / f"{video_id}_{name}"
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+                )
+                with urllib.request.urlopen(req, timeout=6.0) as resp:
+                    data = resp.read(250_000)
+                if len(data) > 1500:
+                    dst.write_bytes(data)
+                    saved.append(dst)
+            except Exception:
+                continue
+        return saved
 
     @staticmethod
     def is_source_duration_allowed(
@@ -743,7 +925,7 @@ class YouTubeScout:
         common = str(species["common_name"]).strip()
         scientific = str(species["scientific_name"]).strip()
         cat = str(species.get("category") or "").strip().lower()
-        if cat in ("raptor", "owl"):
+        if cat == "raptor":
             behavior_q = f"{common} catching prey flight nesting chicks wild"
         elif cat in ("seabird", "wader", "waterfowl"):
             behavior_q = f"{common} colony nesting feeding chicks flying wild"
@@ -757,10 +939,17 @@ class YouTubeScout:
             f"{scientific} in the wild",
         ]
         if include_extended:
+            from app.vocalization_engine import is_vocal_showcase_eligible_species
+
+            ext_beh = (
+                f"{common} singing calling mating dance nesting 4k"
+                if is_vocal_showcase_eligible_species(species)
+                else f"{common} flying foraging mating dance nesting 4k"
+            )
             base.extend(
                 [
                     f"{common} BBC Earth National Geographic wild",
-                    f"{common} singing calling mating dance nesting 4k",
+                    ext_beh,
                 ]
             )
         return base
@@ -867,6 +1056,32 @@ class YouTubeScout:
 
         duration = float(info.get("duration") or 0.0)
         title = str(info.get("title") or "").strip()
+        # Multilingual owl / burung hantu check across title, description, tags, and channel BEFORE any download
+        owl_blob = " ".join(
+            [
+                title,
+                str(info.get("channel") or ""),
+                str(info.get("description") or "")[:400],
+                " ".join(str(t) for t in (info.get("tags") or [])[:25]),
+            ]
+        )
+        owl_hit = detect_owl_multilingual_signal(owl_blob)
+        if owl_hit:
+            self.db.add_log(
+                "WARNING",
+                "SCOUT",
+                f"Blocked owl/burung-hantu video [{video_id}] (term='{owl_hit}'): {title[:80]}",
+            )
+            self.db.record_processed_video(
+                video_id=video_id,
+                species_id=None,
+                title=title,
+                clean_ratio=0.0,
+                usable_seconds=0.0,
+                verdict="owl_rejected",
+            )
+            return None
+
         ai_signal = detect_ai_metadata_signal(info)
         if ai_signal:
             self.db.add_log(
@@ -1171,6 +1386,7 @@ class YouTubeScout:
         exclude_video_ids: Optional[set[str]] = None,
         prior_hash_sets: Optional[list[list[imagehash.ImageHash]]] = None,
         prior_queries: Optional[set[str]] = None,
+        priority_queries: Optional[Sequence[str]] = None,
         target_clean_sec_override: Optional[float] = None,
         include_extended_queries: bool = False,
         max_candidates_override: Optional[int] = None,
@@ -1188,6 +1404,11 @@ class YouTubeScout:
                 if eq and eq not in all_queries:
                     all_queries.append(eq)
 
+        # Behavior-targeted queries (e.g. "<bird> building nest wild") go FIRST so top-up rounds hunt for missing behaviors
+        for pq in reversed([str(q).strip() for q in (priority_queries or ()) if str(q).strip()]):
+            if pq in all_queries:
+                all_queries.remove(pq)
+            all_queries.insert(0, pq)
         if prior_queries is not None:
             untried = [q for q in all_queries if q not in prior_queries]
             queries = untried if untried else all_queries
@@ -1237,10 +1458,12 @@ class YouTubeScout:
                     continue
                 if not self.is_title_allowed(title):
                     continue
+                if not self.is_title_species_relevant(title, species):
+                    continue
                 lead_chan = " ".join(
                     str(item.get(k) or "") for k in ("channel", "uploader", "uploader_id")
                 ).strip()
-                if lead_chan and AI_CHANNEL_REGEX.search(lead_chan):
+                if lead_chan and (AI_CHANNEL_REGEX.search(lead_chan) or detect_owl_multilingual_signal(lead_chan)):
                     continue
                 if duration is not None:
                     if not self.is_source_duration_allowed(
@@ -1252,6 +1475,73 @@ class YouTubeScout:
 
                 query_leads.append(item)
                 raw_candidates.append(item)
+
+            # Stage 0.5: Gemini Early Pre-Download AI & Relevance Triage on instant YouTube preview thumbnails
+            # Runs BEFORE _inspect_video_streams & BEFORE 25-frame sampling / ANY video download!
+            if query_leads and hasattr(vision_judge, "triage_thumbnails_for_ai_and_relevance"):
+                triage_dir = job_dir / f"pretriage_q{q_idx}"
+                to_screen = query_leads[:6]
+                thumb_tasks = [
+                    asyncio.to_thread(
+                        self._fetch_preview_thumbnails_sync,
+                        str(ld["id"]),
+                        triage_dir,
+                    )
+                    for ld in to_screen
+                ]
+                fetched_lists = await asyncio.gather(*thumb_tasks, return_exceptions=True)
+                triage_inputs: list[tuple[str, str, list[Path]]] = []
+                for ld, f_res in zip(to_screen, fetched_lists):
+                    if isinstance(f_res, list) and f_res:
+                        triage_inputs.append((str(ld["id"]), str(ld.get("title") or ""), f_res))
+                if triage_inputs:
+                    verdicts = await vision_judge.triage_thumbnails_for_ai_and_relevance(
+                        species=species,
+                        candidates=triage_inputs,
+                        work_dir=triage_dir,
+                        cancel_event=cancel_event,
+                        on_cooldown_wait=on_cooldown_wait,
+                        cost_tracker=cost_tracker,
+                    )
+                    filtered_leads: list[dict[str, Any]] = []
+                    for ld in query_leads:
+                        l_vid = str(ld["id"])
+                        l_title = str(ld.get("title") or "")
+                        v = verdicts.get(l_vid)
+                        if v is not None and not v.passed:
+                            if v.is_ai_or_cgi:
+                                self.db.add_log(
+                                    "WARNING",
+                                    "VISION",
+                                    f"PRE-DOWNLOAD AI BLOCK [{l_vid}] (before stream probe/download): {l_title[:75]} ({v.reason or 'AI/CGI detected'})",
+                                )
+                                self.db.record_processed_video(
+                                    video_id=l_vid,
+                                    species_id=species.get("id"),
+                                    title=l_title,
+                                    clean_ratio=0.0,
+                                    usable_seconds=0.0,
+                                    verdict="ai_rejected",
+                                )
+                            else:
+                                tag = "owl_rejected" if v.is_wrong_species_or_owl and detect_owl_multilingual_signal(v.reason) else "rejected"
+                                self.db.add_log(
+                                    "INFO",
+                                    "VISION",
+                                    f"Pre-download triage skipped [{l_vid}] before stream probe: {l_title[:70]} ({v.reason or 'unsuitable'})",
+                                )
+                                self.db.record_processed_video(
+                                    video_id=l_vid,
+                                    species_id=species.get("id"),
+                                    title=l_title,
+                                    clean_ratio=0.0,
+                                    usable_seconds=0.0,
+                                    verdict=tag,
+                                )
+                            continue
+                        filtered_leads.append(ld)
+                    query_leads = filtered_leads
+                safe_cleanup(triage_dir)
 
             for lead_idx, lead in enumerate(query_leads):
                 if len(hd_candidates) >= target_hd_pool:
@@ -1612,6 +1902,7 @@ class YouTubeScout:
         *,
         max_total_sec: float = 180.0,
         max_height: int = 1080,
+        species: Optional[dict[str, Any]] = None,
     ) -> list[DownloadedClipSegment]:
         """Stage 2: Resolve HD stream URL ONCE per video_id -> fast concurrent FFmpeg cuts (yt-dlp fallback)."""
         dl_dir = job_dir / "hd_clips"
@@ -1624,7 +1915,7 @@ class YouTubeScout:
                 "SCOUT",
                 f"Balanced Stage 2 selection: {len(selected_clips)} diverse clip section(s) "
                 f"({sum(c.duration for c in selected_clips):.1f}s from {sum(c.duration for c in clips):.1f}s approved) "
-                f"for maximum scene variety & lean Vision scrub cost.",
+                f"for maximum scene variety & fast Vision scrub.",
             )
 
         # Ensure every unique video_id has a cached direct 1080p/<=1440p stream URL (1 resolve per video, not per clip!)
@@ -1654,21 +1945,36 @@ class YouTubeScout:
         )
 
         # Decide which selected clips should keep synced original YouTube audio for end-of-video natural bird-call showcase:
-        # 1. Every clip flagged by Vision as visibly singing/calling (has_bird_vocalization=True), PLUS
-        # 2. Up to 2 top-scoring showcase candidates (preferring social_courtship / closing_shot / hook_behavior) if none flagged.
-        audio_keep_indices: set[int] = {
-            i for i, c in enumerate(selected_clips) if getattr(c, "has_bird_vocalization", False)
-        }
-        if len(audio_keep_indices) < 2:
-            ranked_extra = sorted(
-                [i for i in range(len(selected_clips)) if i not in audio_keep_indices],
-                key=lambda i: (
-                    0 if selected_clips[i].action_tag in ("social_courtship", "closing_shot", "hook_behavior") else 1,
-                    -selected_clips[i].visual_quality_score,
-                ),
+        # 0. STRICTLY ZERO audio downloads for non-singing birds (ducks, geese, swans, storks, herons, seabirds, raptors).
+        # 1. For eligible singing/vocal species: keep clips visibly tagged as singing/calling by Vision.
+        # 2. ONLY for true songbirds (category == "songbird"), allow at most 1 top fallback clip if Vision missed an open beak.
+        from app.vocalization_engine import (
+            is_vocal_showcase_eligible_species,
+            species_requires_visible_singing,
+        )
+
+        vocal_eligible = True if species is None else is_vocal_showcase_eligible_species(species)
+        audio_keep_indices: set[int] = set()
+        if vocal_eligible:
+            audio_keep_indices = {
+                i
+                for i, c in enumerate(selected_clips)
+                if getattr(c, "has_bird_vocalization", False)
+                or ("singing_calling" in (getattr(c, "behavior_highlights", ()) or ()))
+            }
+            allow_untagged_fallback = (
+                species is not None and not species_requires_visible_singing(species)
             )
-            for idx_extra in ranked_extra[: max(0, 2 - len(audio_keep_indices))]:
-                audio_keep_indices.add(idx_extra)
+            if allow_untagged_fallback and not audio_keep_indices:
+                ranked_extra = sorted(
+                    range(len(selected_clips)),
+                    key=lambda i: (
+                        0 if selected_clips[i].action_tag in ("social_courtship", "closing_shot", "hook_behavior") else 1,
+                        -selected_clips[i].visual_quality_score,
+                    ),
+                )
+                for idx_extra in ranked_extra[:1]:
+                    audio_keep_indices.add(idx_extra)
 
         refresh_lock = asyncio.Lock()
         sem = asyncio.Semaphore(2)

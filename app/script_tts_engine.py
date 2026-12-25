@@ -9,10 +9,11 @@ import os
 import random
 import re
 import threading
+import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Sequence, Any, Callable, Optional
 
 import httpx
 import numpy as np
@@ -21,10 +22,13 @@ from google import genai
 from google.genai import types
 
 from app import MODELS_DIR, resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
+from app.aivene_client import call_aivene_json_sync
 from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.quota_guard import (
+    AiveneFallbackRequired,
     FALLBACK_AUTO_LOCAL,
+    FALLBACK_LOCAL_ONLY,
     GlobalAutoStopError,
     QuotaGuard,
     TTSLocalFallbackRequired,
@@ -32,7 +36,7 @@ from app.quota_guard import (
 from app.vision_judge import ACTION_TAGS
 
 DEFAULT_KOKORO_MODEL_URL = (
-    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx"
 )
 DEFAULT_KOKORO_VOICES_URL = (
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
@@ -273,6 +277,7 @@ class ScriptTTSEngine:
         cta_angle: tuple[str, str],
         target_duration_sec: float = 80.0,
         has_vocalization_showcase: bool = False,
+        available_behaviors: Sequence[str] = (),
     ) -> str:
         acts_spec = "\n".join(
             f"  {i + 1}. {tag}" for i, tag in enumerate(ACTION_TAGS)
@@ -291,6 +296,30 @@ class ScriptTTSEngine:
             if has_vocalization_showcase
             else ""
         )
+        behavior_plain = {
+            "singing_calling": "singing / calling",
+            "hunting_foraging": "hunting / foraging for food",
+            "flight_soaring": "flying / soaring",
+            "nest_building": "building a nest",
+            "nest_eggs": "incubating eggs at the nest",
+            "feeding_chicks": "feeding chicks or a mate",
+            "colony_flocking": "gathering in a colony / flock",
+            "courtship_dance": "courtship dance / display",
+            "territorial_chase": "chasing / driving away rivals or intruders",
+            "bathing_preening": "bathing / preening",
+            "unique_behavior": "a unique remarkable behavior",
+        }
+        shown = [behavior_plain[b] for b in available_behaviors if b in behavior_plain]
+        footage_match_note = (
+            f"FOOTAGE-MATCHED STORYTELLING (our editor cuts the picture to follow your words):\n"
+            f"- The verified footage we actually have shows this bird: {'; '.join(shown)}.\n"
+            f"- Narrate these real behaviors in DIFFERENT segments, one main behavior per segment (hook_behavior should use the most dramatic one), "
+            f"using plain clear verbs (e.g. sings, hunts, flies, builds its nest, feeds its chicks, gathers in colonies, dances, chases rivals) "
+            f"so each spoken line matches what viewers see on screen at that moment.\n"
+            f"- Do NOT claim the viewer is watching behaviors that are not in that list.\n\n"
+            if shown
+            else ""
+        )
         return (
             f"You are a master wildlife documentary writer crafting an intimate, captivating, warm "
             f"BBC Earth / David Attenborough style English narration for a 9:16 vertical mini-documentary.\n"
@@ -303,6 +332,7 @@ class ScriptTTSEngine:
             f"- Highlight this wild bird's most extraordinary real behaviors across the 6 segments: gathering in colonies/flocks, "
             f"crafty nest building & guarding eggs, feeding and raising chicks, precision hunting/foraging, breathtaking flight mastery, "
             f"courtship dances & displays before mates, distinctive wild singing/calling, and unique survival wonders.\n\n"
+            f"{footage_match_note}"
             f"DYNAMIC LIKE & SUBSCRIBE CTA DIRECTION (style: {cta_name}):\n"
             f"- {cta_guide}\n"
             f"- Make the final sentence of segment 6 ('closing_shot') a clean, self-contained, warm Like & Subscribe CTA sentence "
@@ -345,13 +375,16 @@ class ScriptTTSEngine:
         *,
         target_duration_sec: float = 80.0,
         has_vocalization_showcase: bool = False,
+        available_behaviors: Sequence[str] = (),
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
     ) -> DocumentaryScript:
-        """Generate a biologically accurate 6-segment script with dynamic hook & CTA via Script Pool."""
+        """Generate a biologically accurate 6-segment script with dynamic hook & CTA (Gemini Free Tier -> Aivene qwen3.7-flash)."""
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key or api_key == "your_gemini_api_key_here":
+        has_gemini = bool(api_key) and api_key != "your_gemini_api_key_here"
+        has_aivene = self.quota_guard.is_aivene_fallback_available()
+        if not has_gemini and not has_aivene:
             raise RuntimeError("GEMINI_API_KEY is not configured in .env")
 
         hook_archetype, cta_angle = self._pick_dynamic_styles()
@@ -361,67 +394,92 @@ class ScriptTTSEngine:
             cta_angle=cta_angle,
             target_duration_sec=target_duration_sec,
             has_vocalization_showcase=has_vocalization_showcase,
-        )
-        client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=55_000),
+            available_behaviors=available_behaviors,
         )
 
-        def _call(model_id: str) -> tuple[dict[str, Any], Any]:
-            cfg_kwargs: dict[str, Any] = {
-                "response_mime_type": "application/json",
-                "temperature": 0.80,
-                "max_output_tokens": SCRIPT_MAX_OUTPUT_TOKENS,
-                "thinking_config": types.ThinkingConfig(thinking_budget=SCRIPT_THINKING_BUDGET),
-            }
-            try:
-                response = client.models.generate_content(
-                    model=model_id,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(**cfg_kwargs),
-                )
-            except Exception as exc:
-                err_low = str(exc).lower()
-                err_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-                if (
-                    err_code == 400
-                    or "400" in err_low
-                    or "invalid_argument" in err_low
-                    or "invalid argument" in err_low
-                    or "thinking" in err_low
-                ):
-                    cfg_kwargs.pop("thinking_config", None)
+        payload: Any = None
+        raw_response: Any = None
+        model_used = ""
+
+        if has_gemini:
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(timeout=55_000),
+            )
+
+            def _call(model_id: str) -> tuple[dict[str, Any], Any]:
+                cfg_kwargs: dict[str, Any] = {
+                    "response_mime_type": "application/json",
+                    "temperature": 0.80,
+                    "max_output_tokens": SCRIPT_MAX_OUTPUT_TOKENS,
+                    "thinking_config": types.ThinkingConfig(thinking_budget=SCRIPT_THINKING_BUDGET),
+                }
+                try:
                     response = client.models.generate_content(
                         model=model_id,
                         contents=prompt,
                         config=types.GenerateContentConfig(**cfg_kwargs),
                     )
-                else:
-                    raise
-            raw_text = (response.text or "").strip()
-            if not raw_text:
-                raise ValueError("Empty JSON response from Gemini Scriptwriter")
-            return json.loads(raw_text), response
+                except Exception as exc:
+                    err_low = str(exc).lower()
+                    err_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                    if (
+                        err_code == 400
+                        or "400" in err_low
+                        or "invalid_argument" in err_low
+                        or "invalid argument" in err_low
+                        or "thinking" in err_low
+                    ):
+                        cfg_kwargs.pop("thinking_config", None)
+                        response = client.models.generate_content(
+                            model=model_id,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(**cfg_kwargs),
+                        )
+                    else:
+                        raise
+                raw_text = (response.text or "").strip()
+                if not raw_text:
+                    raise ValueError("Empty JSON response from Gemini Scriptwriter")
+                return json.loads(raw_text), response
 
-        (payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
-            "script",
-            _call,
-            cancel_event=cancel_event,
-            on_cooldown_wait=on_cooldown_wait,
-        )
+            try:
+                (payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
+                    "script",
+                    _call,
+                    cancel_event=cancel_event,
+                    on_cooldown_wait=on_cooldown_wait,
+                )
+            except AiveneFallbackRequired:
+                payload = None
+
+        if payload is None:
+            cfg = self.quota_guard.aivene_config
+            script_m = str(cfg.get("script_model") or "qwen3.7-flash").strip()
+            backup_m = str(cfg.get("vision_precision_model") or "gemma-4-31b-it").strip()
+            payload, raw_response, used_m = await asyncio.wait_for(
+                asyncio.to_thread(
+                    call_aivene_json_sync,
+                    model_id=script_m,
+                    prompt=prompt,
+                    temperature=0.80,
+                    max_output_tokens=SCRIPT_MAX_OUTPUT_TOKENS,
+                    base_url=str(cfg.get("base_url") or ""),
+                    timeout_sec=60.0,
+                    disable_reasoning=True,
+                    fallback_models=(backup_m,),
+                ),
+                timeout=70.0,
+            )
+            self.quota_guard.record_aivene_call("script", used_m)
+            model_used = f"aivene/{used_m}"
 
         if cost_tracker is not None:
-            call_cost = cost_tracker.record_response(
+            cost_tracker.record_response(
                 stage="script",
                 model_id=model_used,
                 response=raw_response,
                 note=f"hook={hook_archetype[0]}, cta={cta_angle[0]}",
-            )
-            self.db.add_log(
-                "INFO",
-                "COST",
-                f"Script API [{model_used}]: ${call_cost.total_cost_usd:.5f} (~Rp {int(round(call_cost.total_cost_idr)):,}) "
-                f"[{call_cost.input_tokens:,} in / {call_cost.text_output_tokens + call_cost.thoughts_tokens:,} out].",
             )
 
         title = str(payload.get("title") or f"The Secret Life of the {species['common_name']}").strip()
@@ -525,43 +583,53 @@ class ScriptTTSEngine:
         tts_engine_used: Optional[str] = None
         gemini_tts_response: Any = None
 
-        # Tier 1: Gemini 1-Call TTS (all 6 paragraphs in a single request)
-        should_try_gemini = not (
-            self.quota_guard.tts_fallback_mode == FALLBACK_AUTO_LOCAL
-            and self.quota_guard.is_tts_pool_exhausted()
-        )
-        if should_try_gemini:
-            try:
-                tts_engine_used, gemini_tts_response = await self._synthesize_gemini_1call(
-                    script=script,
-                    output_wav=raw_wav,
-                    cancel_event=cancel_event,
-                    on_cooldown_wait=on_cooldown_wait,
-                )
-            except GlobalAutoStopError:
-                raise
-            except TTSLocalFallbackRequired as fb_exc:
-                self.db.add_log("WARNING", "TTS", str(fb_exc))
-            except Exception as exc:
-                if self.quota_guard.tts_fallback_mode != FALLBACK_AUTO_LOCAL:
-                    raise
-                self.db.add_log(
-                    "WARNING",
-                    "TTS",
-                    f"Gemini 1-Call TTS failed ({str(exc)[:140]}); activating local TTS fallback.",
-                )
-                self.quota_guard.mark_local_tts_fallback_active(True)
-        else:
+        # Tier 1: Gemini 1-Call TTS (skipped completely in 'local_only' mode -> 100% Kokoro local!)
+        tts_mode = self.quota_guard.tts_fallback_mode
+        if tts_mode == FALLBACK_LOCAL_ONLY:
             self.quota_guard.mark_local_tts_fallback_active(True)
+            kokoro_v = str(self.quota_guard.tts_config.get("kokoro_voice", "af_sky"))
             self.db.add_log(
                 "INFO",
                 "TTS",
-                "Gemini TTS pool already EXHAUSTED -> routing directly to local TTS fallback.",
+                f"TTS mode 'local_only' -> synthesizing directly via local Kokoro-82M (voice={kokoro_v}).",
             )
+        else:
+            should_try_gemini = not (
+                tts_mode == FALLBACK_AUTO_LOCAL
+                and self.quota_guard.is_tts_pool_exhausted()
+            )
+            if should_try_gemini:
+                try:
+                    tts_engine_used, gemini_tts_response = await self._synthesize_gemini_1call(
+                        script=script,
+                        output_wav=raw_wav,
+                        cancel_event=cancel_event,
+                        on_cooldown_wait=on_cooldown_wait,
+                    )
+                except GlobalAutoStopError:
+                    raise
+                except TTSLocalFallbackRequired as fb_exc:
+                    self.db.add_log("WARNING", "TTS", str(fb_exc))
+                except Exception as exc:
+                    if tts_mode != FALLBACK_AUTO_LOCAL:
+                        raise
+                    self.db.add_log(
+                        "WARNING",
+                        "TTS",
+                        f"Gemini 1-Call TTS failed ({str(exc)[:140]}); activating local TTS fallback.",
+                    )
+                    self.quota_guard.mark_local_tts_fallback_active(True)
+            else:
+                self.quota_guard.mark_local_tts_fallback_active(True)
+                self.db.add_log(
+                    "INFO",
+                    "TTS",
+                    "Gemini TTS pool already EXHAUSTED -> routing directly to local TTS fallback.",
+                )
 
-        # Tier 2 & Tier 3: Local Offline/Fallback TTS (Kokoro-82M ONNX -> Edge-TTS)
+        # Tier 2 & Tier 3: Local Offline TTS (Kokoro-82M ONNX -> Edge-TTS)
         if tts_engine_used is None:
-            if self.quota_guard.tts_fallback_mode != FALLBACK_AUTO_LOCAL:
+            if tts_mode not in (FALLBACK_AUTO_LOCAL, FALLBACK_LOCAL_ONLY):
                 raise GlobalAutoStopError("AUTO-STOPPED: GEMINI TTS QUOTA EXHAUSTED")
 
             self.quota_guard.mark_local_tts_fallback_active(True)
@@ -607,23 +675,15 @@ class ScriptTTSEngine:
 
         if cost_tracker is not None:
             if gemini_tts_response is not None:
-                tts_cost = cost_tracker.record_response(
+                cost_tracker.record_response(
                     stage="tts",
                     model_id=tts_engine_used,
                     response=gemini_tts_response,
                     audio_duration_sec=duration_sec,
                     note=f"audio={duration_sec:.1f}s",
                 )
-                est_tag = " (est)" if tts_cost.estimated else ""
-                self.db.add_log(
-                    "INFO",
-                    "COST",
-                    f"TTS API [{tts_engine_used}]: ${tts_cost.total_cost_usd:.5f} (~Rp {int(round(tts_cost.total_cost_idr)):,}){est_tag} "
-                    f"[{tts_cost.input_tokens:,} in / {tts_cost.audio_output_tokens:,} audio out].",
-                )
             else:
                 cost_tracker.record_local_free(stage="tts", engine=tts_engine_used)
-                self.db.add_log("INFO", "COST", f"TTS [{tts_engine_used}]: $0.00000 (local engine).")
 
         self.db.add_log(
             "INFO",
@@ -754,35 +814,57 @@ class ScriptTTSEngine:
         dest: Path,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> None:
-        """Download a model file atomically via .part file into assets/models/ using httpx/certifi TLS."""
+        """Download a model file atomically via resumable .part file into assets/models/."""
         dest.parent.mkdir(parents=True, exist_ok=True)
         part_path = dest.with_suffix(dest.suffix + ".part")
         timeout = httpx.Timeout(connect=30.0, read=120.0, write=60.0, pool=30.0)
-        headers = {"User-Agent": "AvianAutoStudio/2.2 (Ubuntu Linux)"}
-        try:
-            with httpx.stream("GET", url, headers=headers, follow_redirects=True, timeout=timeout) as resp:
-                resp.raise_for_status()
-                with part_path.open("wb") as out_fh:
-                    for chunk in resp.iter_bytes(chunk_size=262144):
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise RuntimeError("Model download cancelled")
-                        if chunk:
-                            out_fh.write(chunk)
-            os.replace(part_path, dest)
-        except Exception:
-            safe_cleanup(part_path)
-            raise
+        for attempt in range(1, 5):
+            existing_size = part_path.stat().st_size if part_path.exists() else 0
+            headers = {"User-Agent": "AvianAutoStudio/2.2 (Ubuntu Linux)"}
+            if existing_size > 0:
+                headers["Range"] = f"bytes={existing_size}-"
+            try:
+                with httpx.stream("GET", url, headers=headers, follow_redirects=True, timeout=timeout) as resp:
+                    if resp.status_code == 416 and existing_size > 0:
+                        os.replace(part_path, dest)
+                        return
+                    resp.raise_for_status()
+                    mode = "ab" if (existing_size > 0 and resp.status_code == 206) else "wb"
+                    with part_path.open(mode) as out_fh:
+                        for chunk in resp.iter_bytes(chunk_size=262144):
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise RuntimeError("Model download cancelled")
+                            if chunk:
+                                out_fh.write(chunk)
+                os.replace(part_path, dest)
+                return
+            except Exception:
+                if cancel_event is not None and cancel_event.is_set():
+                    safe_cleanup(part_path)
+                    raise
+                if attempt >= 4:
+                    raise
+                time.sleep(2.0 * attempt)
 
     def _ensure_kokoro_models(self, cancel_event: Optional[asyncio.Event] = None) -> tuple[Path, Path]:
-        """Ensure kokoro-v1.0.onnx and voices-v1.0.bin are cached in assets/models/."""
-        model_path = MODELS_DIR / "kokoro-v1.0.onnx"
-        voices_path = MODELS_DIR / "voices-v1.0.bin"
+        """Ensure Kokoro ONNX model (int8/fp32) and voices-v1.0.bin are cached in assets/models/."""
         tts_cfg = self.quota_guard.tts_config
+        model_url = str(tts_cfg.get("kokoro_model_url") or DEFAULT_KOKORO_MODEL_URL)
+        model_name = Path(model_url.split("?")[0]).name or "kokoro-v1.0.int8.onnx"
+        model_path = MODELS_DIR / model_name
+        # Reuse existing full fp32 or int8 model if already cached on disk
+        if not model_path.exists() or model_path.stat().st_size < 1_000_000:
+            for alt_name in ("kokoro-v1.0.int8.onnx", "kokoro-v1.0.onnx"):
+                alt_path = MODELS_DIR / alt_name
+                if alt_path.exists() and alt_path.stat().st_size >= 1_000_000:
+                    model_path = alt_path
+                    break
+
+        voices_path = MODELS_DIR / "voices-v1.0.bin"
 
         if not model_path.exists() or model_path.stat().st_size < 1_000_000:
-            url = str(tts_cfg.get("kokoro_model_url") or DEFAULT_KOKORO_MODEL_URL)
             self.db.add_log("INFO", "TTS", f"Downloading Kokoro-82M ONNX model to {model_path}...")
-            self._download_file_atomic(url, model_path, cancel_event=cancel_event)
+            self._download_file_atomic(model_url, model_path, cancel_event=cancel_event)
 
         if not voices_path.exists() or voices_path.stat().st_size < 100_000:
             url = str(tts_cfg.get("kokoro_voices_url") or DEFAULT_KOKORO_VOICES_URL)
@@ -810,26 +892,47 @@ class ScriptTTSEngine:
     ) -> str:
         """Tier 2: Offline Kokoro-82M ONNX synthesis with 0.50s inter-segment & 0.80s tail silence."""
         tts_cfg = self.quota_guard.tts_config
-        voice = str(tts_cfg.get("kokoro_voice", "bm_george"))
-        fallback_voice = str(tts_cfg.get("kokoro_fallback_voice", "am_michael"))
-        speed = float(tts_cfg.get("kokoro_speed", 0.86))
+        voice = str(tts_cfg.get("kokoro_voice", "af_sky")).strip() or "af_sky"
+        fallback_voice = str(tts_cfg.get("kokoro_fallback_voice", "af_heart")).strip() or "af_heart"
+        speed = float(tts_cfg.get("kokoro_speed", 0.92))
 
         def _voice_lang(v: str) -> str:
             return "en-gb" if v.lower().startswith(("bm_", "bf_")) else "en-us"
 
+        def _resolve_kokoro_voice(requested: str, available: list[str]) -> str:
+            req = requested.strip().lower()
+            if not available:
+                return f"af_{req}" if "_" not in req else req
+            by_low = {v.lower(): v for v in available}
+            if req in by_low:
+                return by_low[req]
+            # Support short aliases like "sky" -> "af_sky"
+            for pref in ("af_", "am_", "bf_", "bm_"):
+                if f"{pref}{req}" in by_low:
+                    return by_low[f"{pref}{req}"]
+            for v in available:
+                if v.lower().endswith(f"_{req}"):
+                    return v
+            fb = fallback_voice.strip().lower()
+            if fb in by_low:
+                return by_low[fb]
+            return available[0]
+
+        chosen_holder = {"voice": voice}
+
         def _run_kokoro() -> None:
             kokoro = self._get_kokoro_engine(cancel_event=cancel_event)
-            chosen_voice = voice
+            voice_names: list[str] = []
             try:
                 if hasattr(kokoro, "get_voices"):
                     voice_names = list(kokoro.get_voices())
                 else:
                     avail = getattr(kokoro, "voices", None)
                     voice_names = list(avail.keys()) if hasattr(avail, "keys") else (list(avail) if avail is not None else [])
-                if voice_names and chosen_voice not in voice_names:
-                    chosen_voice = fallback_voice if fallback_voice in voice_names else voice_names[0]
             except Exception:
-                pass
+                voice_names = []
+            chosen_voice = _resolve_kokoro_voice(voice, voice_names)
+            chosen_holder["voice"] = chosen_voice
             lang = _voice_lang(chosen_voice)
 
             chunks: list[np.ndarray] = []
@@ -866,7 +969,7 @@ class ScriptTTSEngine:
             raise
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Kokoro synthesis cancelled")
-        return "kokoro-82m"
+        return f"kokoro-82m ({chosen_holder['voice']})"
 
     async def _synthesize_edge_tts(
         self,

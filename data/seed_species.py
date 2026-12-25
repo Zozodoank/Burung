@@ -1,4 +1,4 @@
-"""Initial seeder (160 authentic wild bird species — zero terrestrial ground fowl) and expansion utilities."""
+"""Initial seeder (160 authentic wild diurnal bird species — zero ground fowl & zero owls) and expansion utilities."""
 
 from __future__ import annotations
 
@@ -6,14 +6,13 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Optional, Sequence
 
 VALID_CATEGORIES: tuple[str, ...] = (
     "raptor",
     "exotic",
     "waterfowl",
     "songbird",
-    "owl",
     "wader",
     "seabird",
     "parrot",
@@ -26,6 +25,122 @@ EXCLUDED_TERRESTRIAL_FOWL_CATEGORIES: tuple[str, ...] = (
     "ratite",
     "flightless_land",
 )
+
+EXCLUDED_OWL_CATEGORIES: tuple[str, ...] = (
+    "owl",
+    "owls",
+    "strigiformes",
+    "strigidae",
+    "tytonidae",
+    "burung_hantu",
+)
+
+_EXCLUDED_OWL_LATIN_REGEX = re.compile(
+    r"\b(?:"
+    # English & Australasian owl names (word-bounded so bowl/fowl/waterfowl/growl never match)
+    r"owls?|owlets?|boobooks?|moreporks?|ruru|"
+    # Indonesian / Malay
+    r"burung\s+hantu|serak\s+jawa|celepuk|beluk|pungguk|kukuk\s+selop|"
+    # Spanish
+    r"b[uú]hos?|lechuzas?|mochuelos?|tecolotes?|c[aá]rabos?|autillos?|cabur[eé]s?|[nñ]acurut[uú]s?|"
+    # French
+    r"hiboux?|chouettes?|effraies?|chev[eê]ches?|hulottes?|grand[- ]duc|petit[- ]duc|harfang|"
+    # German
+    r"eulen?|uhus?|k[aä]uze?|steinkauz|waldkauz|schleiereulen?|schnee[- ]?eulen?|"
+    # Portuguese
+    r"corujas?|corujinhas?|mochos?|suindaras?|"
+    # Italian
+    r"guf[oi]|civett[ae]|barbagianni|allocc[oi]|assiolo|"
+    # Dutch
+    r"uil(?:en)?|kerkuil(?:en)?|bosuil(?:en)?|oehoe|ransuil(?:en)?|steenuil(?:en)?|sneeuwuil(?:en)?|"
+    # Turkish
+    r"bayku[sş](?:lar)?|puhu|kukumav|"
+    # Polish / Czech / Slovak
+    r"sow[ay]|puchacz|p[oó]jd[zź]ka|puszczyk|p[lł]omyk[oó]wka|sov[ay]|v[yý]r|"
+    # Swedish / Norwegian / Danish
+    r"uggl(?:a|or)|ugl(?:e|er)|berguv|kattuggla|"
+    # Vietnamese
+    r"c[uú]\s+m[eè]o|chim\s+c[uú]|c[uú]\s+l[oợ]n|"
+    # Hindi romanized
+    r"ullu"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EXCLUDED_OWL_NON_LATIN_REGEX = re.compile(
+    r"(?:"
+    # Cyrillic (Russian / Ukrainian)
+    r"(?<!\w)(?:сов[аыеуой]|филин[аы]?|сыч[аи]?|сипух[аи]|неясыт[ьи]|сплюшк[аи])(?!\w)|"
+    # Japanese
+    r"フクロウ|ふくろう|ミミズク|みみずく|梟|木菟|"
+    # Korean
+    r"부엉이|올빼미|소쩍새|"
+    # Chinese (Simplified & Traditional)
+    r"猫头鹰|貓頭鷹|仓鸮|雕鸮|雪鸮|角鸮|鸮|鴞|"
+    # Arabic
+    r"بومة|البومة|طائر\s+البوم|طيور\s+البوم|"
+    # Hindi (Devanagari)
+    r"उल्लू|"
+    # Thai
+    r"นกฮูก|นกเค้าแมว|นกแสก"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXCLUDED_OWL_GENUS_REGEX = re.compile(
+    r"\b(?:"
+    r"strigiformes|strigidae|tytonidae|bubo|strix|asio|athene|otus|tyto|"
+    r"glaucidium|ninox|surnia|aegolius|pulsatrix|megascops|ketupa|scotopelia|"
+    r"ptilopsis|jubula|lophostrix|micrathene|xenoglaux|uroglaux|gymnoglaux|"
+    r"margarobyas|taenioptynx|pseudoscops|nesasio|phodilus|psiloscops|nyctea|"
+    r"speotyto|ciccaba"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def detect_owl_multilingual_signal(text: str) -> Optional[str]:
+    """Return matched owl term if text mentions owls / burung hantu in any major language or scientific genus."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    m_lat = _EXCLUDED_OWL_LATIN_REGEX.search(raw)
+    if m_lat:
+        return m_lat.group(0)
+    m_non = _EXCLUDED_OWL_NON_LATIN_REGEX.search(raw)
+    if m_non:
+        return m_non.group(0)
+    m_gen = _EXCLUDED_OWL_GENUS_REGEX.search(raw)
+    if m_gen:
+        return m_gen.group(0)
+    return None
+
+
+def is_excluded_owl(
+    common_name: str,
+    scientific_name: str = "",
+    category: str = "",
+) -> bool:
+    """Return True for any owl / burung hantu (Strigiformes) across languages, categories, and scientific genera."""
+    cat = (category or "").strip().lower().replace(" ", "_")
+    if cat in EXCLUDED_OWL_CATEGORIES:
+        return True
+    if detect_owl_multilingual_signal(common_name):
+        return True
+    if detect_owl_multilingual_signal(scientific_name):
+        return True
+    return False
+
+
+def is_excluded_species(
+    common_name: str,
+    scientific_name: str = "",
+    category: str = "",
+) -> bool:
+    """Return True if species is excluded from production (terrestrial ground fowl OR owl / burung hantu)."""
+    return is_terrestrial_ground_fowl(common_name, scientific_name, category) or is_excluded_owl(
+        common_name, scientific_name, category
+    )
 
 _TERRESTRIAL_FOWL_NAME_REGEX = re.compile(
     r"\b(?:"
@@ -68,9 +183,9 @@ def is_terrestrial_ground_fowl(
     return False
 
 
-# 160 authentic wild bird species (20 per category across 8 categories; zero poultry / terrestrial ground fowl)
+# 160 authentic wild diurnal bird species across 7 categories (zero poultry/ground fowl, zero owls)
 SEED_SPECIES: list[tuple[str, str, str]] = [
-    # --- RAPTOR (20) ---
+    # --- RAPTOR (23) ---
     ("Harpy Eagle", "Harpia harpyja", "raptor"),
     ("Secretarybird", "Sagittarius serpentarius", "raptor"),
     ("Peregrine Falcon", "Falco peregrinus", "raptor"),
@@ -91,7 +206,10 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("American Kestrel", "Falco sparverius", "raptor"),
     ("Black Kite", "Milvus migrans", "raptor"),
     ("Eurasian Hobby", "Falco subbuteo", "raptor"),
-    # --- EXOTIC (20) ---
+    ("Red-tailed Hawk", "Buteo jamaicensis", "raptor"),
+    ("Harris's Hawk", "Parabuteo unicinctus", "raptor"),
+    ("Eurasian Sparrowhawk", "Accipiter nisus", "raptor"),
+    # --- EXOTIC (23) ---
     ("Greater Bird-of-Paradise", "Paradisaea apoda", "exotic"),
     ("Wilson's Bird-of-Paradise", "Diphyllodes respublica", "exotic"),
     ("Superb Bird-of-Paradise", "Lophorina superba", "exotic"),
@@ -112,7 +230,10 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Eurasian Hoopoe", "Upupa epops", "exotic"),
     ("Ruby-throated Hummingbird", "Archilochus colubris", "exotic"),
     ("Indian Roller", "Coracias benghalensis", "exotic"),
-    # --- WATERFOWL (20) ---
+    ("Belted Kingfisher", "Megaceryle alcyon", "exotic"),
+    ("Pied Kingfisher", "Ceryle rudis", "exotic"),
+    ("Northern Carmine Bee-eater", "Merops nubicus", "exotic"),
+    # --- WATERFOWL (23) ---
     ("Mandarin Duck", "Aix galericulata", "waterfowl"),
     ("Wood Duck", "Aix sponsa", "waterfowl"),
     ("Harlequin Duck", "Histrionicus histrionicus", "waterfowl"),
@@ -133,7 +254,10 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Smew", "Mergellus albellus", "waterfowl"),
     ("Ruddy Shelduck", "Tadorna ferruginea", "waterfowl"),
     ("Snow Goose", "Anser caerulescens", "waterfowl"),
-    # --- SONGBIRD (20) ---
+    ("Great Crested Grebe", "Podiceps cristatus", "waterfowl"),
+    ("Common Loon", "Gavia immer", "waterfowl"),
+    ("Tufted Duck", "Aythya fuligula", "waterfowl"),
+    # --- SONGBIRD (23) ---
     ("Superb Lyrebird", "Menura novaehollandiae", "songbird"),
     ("Satin Bowerbird", "Ptilonorhynchus violaceus", "songbird"),
     ("Vogelkop Bowerbird", "Amblyornis inornata", "songbird"),
@@ -154,28 +278,10 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Common Nightingale", "Luscinia megarhynchos", "songbird"),
     ("Barn Swallow", "Hirundo rustica", "songbird"),
     ("Eurasian Wren", "Troglodytes troglodytes", "songbird"),
-    # --- OWL (20) ---
-    ("Snowy Owl", "Bubo scandiacus", "owl"),
-    ("Great Horned Owl", "Bubo virginianus", "owl"),
-    ("Eurasian Eagle-Owl", "Bubo bubo", "owl"),
-    ("Great Grey Owl", "Strix nebulosa", "owl"),
-    ("Barn Owl", "Tyto alba", "owl"),
-    ("Burrowing Owl", "Athene cunicularia", "owl"),
-    ("Blakiston's Fish Owl", "Bubo blakistoni", "owl"),
-    ("Pel's Fishing Owl", "Scotopelia peli", "owl"),
-    ("Spectacled Owl", "Pulsatrix perspicillata", "owl"),
-    ("Northern Saw-whet Owl", "Aegolius acadicus", "owl"),
-    ("Barred Owl", "Strix varia", "owl"),
-    ("Short-eared Owl", "Asio flammeus", "owl"),
-    ("Long-eared Owl", "Asio otus", "owl"),
-    ("Northern Hawk Owl", "Surnia ulula", "owl"),
-    ("Little Owl", "Athene noctua", "owl"),
-    ("Verreaux's Eagle-Owl", "Bubo lacteus", "owl"),
-    ("Tawny Owl", "Strix aluco", "owl"),
-    ("Spotted Owl", "Strix occidentalis", "owl"),
-    ("Ural Owl", "Strix uralensis", "owl"),
-    ("Elf Owl", "Micrathene whitneyi", "owl"),
-    # --- WADER (20) ---
+    ("Eurasian Blue Tit", "Cyanistes caeruleus", "songbird"),
+    ("Great Tit", "Parus major", "songbird"),
+    ("European Goldfinch", "Carduelis carduelis", "songbird"),
+    # --- WADER (23) ---
     ("Shoebill Stork", "Balaeniceps rex", "wader"),
     ("Marabou Stork", "Leptoptilos crumenifer", "wader"),
     ("Saddle-billed Stork", "Ephippiorhynchus senegalensis", "wader"),
@@ -196,7 +302,10 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Eurasian Oystercatcher", "Haematopus ostralegus", "wader"),
     ("Black-winged Stilt", "Himantopus himantopus", "wader"),
     ("White Stork", "Ciconia ciconia", "wader"),
-    # --- SEABIRD (20) ---
+    ("Great Egret", "Ardea alba", "wader"),
+    ("Black-crowned Night Heron", "Nycticorax nycticorax", "wader"),
+    ("Sandhill Crane", "Antigone canadensis", "wader"),
+    # --- SEABIRD (23) ---
     ("Atlantic Puffin", "Fratercula arctica", "seabird"),
     ("Tufted Puffin", "Fratercula cirrhata", "seabird"),
     ("Wandering Albatross", "Diomedea exulans", "seabird"),
@@ -217,7 +326,10 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("King Penguin", "Aptenodytes patagonicus", "seabird"),
     ("Adelie Penguin", "Pygoscelis adeliae", "seabird"),
     ("Rockhopper Penguin", "Eudyptes chrysocome", "seabird"),
-    # --- PARROT (20) ---
+    ("Common Tern", "Sterna hirundo", "seabird"),
+    ("Black-legged Kittiwake", "Rissa tridactyla", "seabird"),
+    ("Red-footed Booby", "Sula sula", "seabird"),
+    # --- PARROT (22) ---
     ("Hyacinth Macaw", "Anodorhynchus hyacinthinus", "parrot"),
     ("Scarlet Macaw", "Ara macao", "parrot"),
     ("Blue-and-yellow Macaw", "Ara ararauna", "parrot"),
@@ -238,6 +350,8 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Yellow-crowned Amazon", "Amazona ochrocephala", "parrot"),
     ("Budgerigar", "Melopsittacus undulatus", "parrot"),
     ("Blue-crowned Hanging Parrot", "Loriculus galgulus", "parrot"),
+    ("Australian King Parrot", "Alisterus scapularis", "parrot"),
+    ("Crimson Rosella", "Platycercus elegans", "parrot"),
 ]
 
 
@@ -293,8 +407,8 @@ def sanitize_species_batch(
         scientific = " ".join(str(item.get("scientific_name", "")).strip().split())
         raw_cat = str(item.get("category", "exotic")).strip()
 
-        # Strictly exclude poultry, wild galliforms, and flightless terrestrial ground fowl
-        if is_terrestrial_ground_fowl(common, scientific, raw_cat):
+        # Strictly exclude poultry, wild galliforms, flightless ground fowl, AND all owls (Strigiformes)
+        if is_excluded_species(common, scientific, raw_cat):
             continue
 
         category = normalize_category(raw_cat)
@@ -365,6 +479,7 @@ def build_expansion_prompt(existing_names: Sequence[str], batch_size: int = 200)
         f"STRICTLY EXCLUDE domestic pets, farm breeds, poultry, wild galliforms/ground fowl "
         f"(chickens, junglefowl, turkeys, guineafowl, pheasants, peafowl, grouse, quail, partridges, brushturkeys), "
         f"flightless terrestrial land fowl (ostriches, emus, cassowaries, rheas, kiwis, takahe, kakapo), "
+        f"ALL OWLS / Strigiformes (snowy owl, barn owl, eagle-owl, owlets, scops owls, boobooks, etc. — nocturnal owls are blocked), "
         f"fictional birds, or duplicates.\n"
         f"Favor visually expressive wild birds famous for rich behaviors (colony life, intricate nest building, "
         f"feeding chicks, aerial hunting, courtship dancing, melodic singing/calling, or unique survival traits).\n"

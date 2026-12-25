@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import socket
 import uuid
 from pathlib import Path
@@ -11,6 +12,14 @@ from typing import Any, Callable, Optional
 from dotenv import load_dotenv
 
 from app import PROJECT_ROOT, TEMP_DIR, local_compact_date, process_registry, safe_cleanup, slugify
+from app.aivene_client import AiveneAuthOrBillingError
+from app.clipper_director import (
+    build_behavior_queries,
+    count_distinct_behaviors,
+    format_coverage_line,
+    missing_behaviors,
+    summarize_behavior_coverage,
+)
 from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.quota_guard import GlobalAutoStopError, QuotaGuard
@@ -34,6 +43,7 @@ from app.youtube_scout import (
     YouTubeScout,
     is_network_error_text,
 )
+from data.seed_species import is_excluded_owl
 
 STATE_IDLE = "IDLE"
 STATE_RUNNING = "RUNNING"
@@ -365,6 +375,18 @@ class StudioWorker:
                     )
                     await self._wait_for_network_recovery(str(net_exc))
                     continue
+                except AiveneAuthOrBillingError as aiv_exc:
+                    self.db.reset_species_to_pending(
+                        species["id"],
+                        note=f"Deferred due to Aivene API key/balance issue: {aiv_exc}",
+                    )
+                    self._set_status(
+                        state=STATE_ERROR,
+                        stage="AIVENE BILLING/KEY",
+                        banner=str(aiv_exc),
+                    )
+                    self.db.add_log("ERROR", "QUOTA", str(aiv_exc))
+                    break
                 except GlobalAutoStopError as stop_exc:
                     self.db.reset_species_to_pending(
                         species["id"],
@@ -472,14 +494,27 @@ class StudioWorker:
         )
 
         # 1 & 2. Iterative Multi-Video Scout -> Partial HD Download -> Zero-Leak Scrub Loop
-        # Never discard clean clips if video #1 falls short (e.g. 59.5s < 70s): keep verified-clean clips
+        # Guard: never process excluded owls/burung hantu even if legacy DB still had one queued
+        if is_excluded_owl(
+            str(species.get("common_name") or ""),
+            str(species.get("scientific_name") or ""),
+            str(species.get("category") or ""),
+        ):
+            self.db.mark_species_skipped(
+                species["id"],
+                "Excluded: owl / burung hantu (minim adegan & rawan konten AI)",
+            )
+            self.db.add_log("WARNING", "SPECIES", f"Blocked owl species [{name}] before scouting.")
+            return
+
+        # Never discard clean clips if video #1 falls short: keep verified-clean clips
         # and top up with additional videos of the SAME species (up to 3 rounds) until quota/duration is satisfied.
-        min_verified_clean_sec = float(getattr(self.vision_judge, "min_verified_clean_sec", 70.0))
-        min_output_sec = float(getattr(self.vision_judge, "min_output_duration_sec", 55.0))
+        min_verified_clean_sec = float(getattr(self.vision_judge, "min_verified_clean_sec", 60.0))
+        min_output_sec = float(getattr(self.vision_judge, "min_output_duration_sec", 50.0))
         max_output_sec = float(getattr(self.vision_judge, "max_output_duration_sec", 84.0))
         reserve_ratio = float(getattr(self.vision_judge, "unique_footage_reserve_ratio", 0.78))
         min_clip_sec = float(getattr(self.vision_judge, "min_continuous_clip_sec", 3.5))
-        min_packable_required = min_output_sec + 8.0
+        min_packable_required = min_output_sec + 6.0
         max_download_sec = float(getattr(self.vision_judge, "max_download_footage_sec", 180.0))
         max_download_height = int(
             self.quota_guard.settings.get("max_download_height", self.video_renderer.width)
@@ -502,6 +537,7 @@ class StudioWorker:
             max_dl_sec: float,
             include_extended: bool,
             max_cands: Optional[int],
+            priority_queries: Optional[list[str]] = None,
         ) -> tuple[Any, list[Any], list[Any]]:
             self._set_status(
                 state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
@@ -520,6 +556,7 @@ class StudioWorker:
                 exclude_video_ids=tried_video_ids,
                 prior_hash_sets=shared_hash_sets,
                 prior_queries=tried_queries,
+                priority_queries=priority_queries,
                 target_clean_sec_override=target_stage1_sec,
                 include_extended_queries=include_extended,
                 max_candidates_override=max_cands,
@@ -534,13 +571,20 @@ class StudioWorker:
                 round_cands = list(round_acc.accepted_candidates)
                 round_usable = list(round_acc.usable_clips)
             else:
-                # Even if Stage 1 fell short of 110s, keep any genuinely clean candidate (>=50% & >=20s) to combine with next round!
+                # Keep genuinely clean non-AI candidates (either >=50% & >=20s, OR long 4K docs with >=30% & >=35s clean spans!)
+                # Stage 2 zero-tolerance scrub still audits every single downloaded frame at 0% tolerance.
                 round_cands = [
                     c
                     for c in round_acc.all_evaluated
-                    if c.clean_percentage >= self.vision_judge.min_clean_percent
-                    and c.usable_seconds >= self.vision_judge.min_candidate_contribution_sec
-                    and c.usable_clips
+                    if c.usable_clips
+                    and not any("ai_generated" in str(r).lower() for r in (c.reject_reasons or []))
+                    and (
+                        (
+                            c.clean_percentage >= self.vision_judge.min_clean_percent
+                            and c.usable_seconds >= self.vision_judge.min_candidate_contribution_sec
+                        )
+                        or (c.clean_percentage >= 30.0 and c.usable_seconds >= 35.0)
+                    )
                 ]
                 round_usable = [clip for c in round_cands for clip in c.usable_clips]
 
@@ -560,6 +604,7 @@ class StudioWorker:
                 cancel_event=self._cancel_event,
                 max_total_sec=max_dl_sec,
                 max_height=max_download_height,
+                species=species,
             )
             if not round_dl:
                 return round_acc, round_cands, []
@@ -591,14 +636,25 @@ class StudioWorker:
         min_distinct_scenes = int(getattr(self.vision_judge, "min_distinct_scenes", 4))
         target_distinct_scenes = int(getattr(self.vision_judge, "target_distinct_scenes", 6))
         max_single_scene_sec = float(getattr(self.vision_judge, "max_single_scene_sec", 22.0))
+        target_behaviors = int(getattr(self.vision_judge, "target_distinct_behaviors", 5))
+        min_behaviors = int(getattr(self.vision_judge, "min_distinct_behaviors", 2))
+        behavior_coverage: dict[str, float] = {}
+        distinct_behaviors = 0
 
         for round_num in range(1, max_footage_rounds + 1):
             is_topup = round_num > 1
+            missing_now = missing_behaviors(species, behavior_coverage, limit=4) if is_topup else []
+            behavior_priority_queries = (
+                build_behavior_queries(species, missing_now, limit=3)
+                if is_topup and distinct_behaviors < target_behaviors
+                else []
+            )
             deficit_sec = max(
                 min_verified_clean_sec - downloaded_total,
                 min_packable_required - effective_supply,
                 min_packable_required - diverse_supply,
                 max(0, target_distinct_scenes - distinct_scenes) * 14.0 if is_topup else 0.0,
+                max(0, target_behaviors - distinct_behaviors) * 12.0 if is_topup else 0.0,
             )
             target_s1 = (
                 None
@@ -629,6 +685,7 @@ class StudioWorker:
                 max_dl_sec=max_dl_this,
                 include_extended=is_topup,
                 max_cands=3 if is_topup else None,
+                priority_queries=behavior_priority_queries,
             )
             last_stage1_reason = round_acc.summary_reason or last_stage1_reason
 
@@ -648,6 +705,14 @@ class StudioWorker:
                     downloaded_clips,
                     min_clip_sec=min_clip_sec,
                     max_single_scene_sec=max_single_scene_sec,
+                )
+                behavior_coverage = summarize_behavior_coverage(downloaded_clips)
+                distinct_behaviors = count_distinct_behaviors(behavior_coverage)
+                self.db.add_log(
+                    "INFO",
+                    "DIRECTOR",
+                    f"Behavior coverage [{name}] after round {round_num}: {distinct_behaviors}/{target_behaviors} distinct behaviors "
+                    f"({format_coverage_line(behavior_coverage)}).",
                 )
                 if is_topup:
                     self.db.add_log(
@@ -669,6 +734,8 @@ class StudioWorker:
                 and effective_supply >= min_packable_required
                 and diverse_supply >= min_packable_required
                 and distinct_scenes >= effective_target_scenes
+                # Behavior shortfall alone buys exactly ONE targeted top-up round (never an endless search)
+                and (distinct_behaviors >= target_behaviors or is_topup)
             ):
                 break
 
@@ -685,7 +752,11 @@ class StudioWorker:
                 variety_note = (
                     f"only {distinct_scenes}/{effective_target_scenes} distinct scene(s)"
                     if distinct_scenes < effective_target_scenes
-                    else f"+{next_deficit:.1f}s needed"
+                    else (
+                        f"only {distinct_behaviors}/{target_behaviors} distinct behaviors"
+                        if distinct_behaviors < target_behaviors
+                        else f"+{next_deficit:.1f}s needed"
+                    )
                 )
                 self.db.add_log(
                     "INFO",
@@ -718,12 +789,6 @@ class StudioWorker:
             )
             self.db.mark_species_skipped(species["id"], reason)
             self.db.add_log("WARNING", "VISION", f"Skipped [{name}]: {reason}")
-            if cost_tracker.summary()["total_api_calls"] > 0:
-                self.db.add_log(
-                    "INFO",
-                    "COST",
-                    f"Attempt API cost for skipped [{name}]: {cost_tracker.format_summary_line()}",
-                )
             return
 
         # Compute weighted cleanliness across all contributing source videos
@@ -737,7 +802,7 @@ class StudioWorker:
         else:
             weighted_clean_avg = 100.0
 
-        # Detect & verify optional pure natural bird vocalization clip (bioacoustic + zero-human-speech check)
+        # Detect & verify optional pure natural bird vocalization clip (species-gated + bioacoustic + Whisper + AI purity)
         # so the script can naturally invite viewers to hear the wild bird's real voice right before the CTA.
         vocal_showcase = await extract_and_verify_bird_vocalization(
             species=species,
@@ -747,6 +812,9 @@ class StudioWorker:
             db=self.db,
             target_duration_sec=4.4,
             cancel_event=self._cancel_event,
+            quota_guard=self.quota_guard,
+            cost_tracker=cost_tracker,
+            on_cooldown_wait=self._handle_cooldown_wait,
         )
         vocal_dur_reserve = vocal_showcase.duration if vocal_showcase is not None else 0.0
 
@@ -775,14 +843,29 @@ class StudioWorker:
             stage="SCRIPTWRITER",
             banner=f"Crafting {target_duration_sec:.0f}s 6-segment BBC-style script for {name}...",
         )
-        script = await self.script_tts_engine.generate_script(
-            species,
+        available_behaviors = [
+            beh for beh, sec in sorted(behavior_coverage.items(), key=lambda kv: -kv[1]) if sec >= 3.5
+        ]
+        if distinct_behaviors < min_behaviors:
+            self.db.add_log(
+                "WARNING",
+                "DIRECTOR",
+                f"[{name}] only {distinct_behaviors} distinct behavior(s) found (target {target_behaviors}); "
+                f"director will maximize variety with scene/angle alternation.",
+            )
+        script_kwargs: dict[str, Any] = dict(
             target_duration_sec=target_duration_sec,
             has_vocalization_showcase=(vocal_showcase is not None),
             cancel_event=self._cancel_event,
             on_cooldown_wait=self._handle_cooldown_wait,
             cost_tracker=cost_tracker,
         )
+        gen_params = inspect.signature(self.script_tts_engine.generate_script).parameters
+        if "available_behaviors" in gen_params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in gen_params.values()
+        ):
+            script_kwargs["available_behaviors"] = available_behaviors
+        script = await self.script_tts_engine.generate_script(species, **script_kwargs)
 
         # 4. Audio-First Step B: 1-Call Gemini TTS -> Local Kokoro-82M / Edge-TTS Fallback -> -14 LUFS
         self._set_status(
@@ -933,7 +1016,7 @@ class StudioWorker:
                     )
                     _, rescue_cands, rescue_clean = await _acquire_and_scrub_round(
                         round_tag="round_render_rescue",
-                        stage_banner=f"Scouting fresh backup {name} video to rescue render (no extra Script/TTS cost)...",
+                        stage_banner=f"Scouting fresh backup {name} video to rescue render (reusing existing Script/TTS)...",
                         target_stage1_sec=round(max(45.0, min(110.0, effective_audio_dur * 0.9)), 1),
                         max_dl_sec=round(max(90.0, min(max_download_sec, effective_audio_dur * 1.4)), 1),
                         include_extended=True,
@@ -958,12 +1041,6 @@ class StudioWorker:
 
                 self.db.mark_species_skipped(species["id"], str(dirty_exc))
                 self.db.add_log("WARNING", "VISION", f"Aborted render for [{name}]: {dirty_exc}")
-                if cost_tracker.summary()["total_api_calls"] > 0:
-                    self.db.add_log(
-                        "INFO",
-                        "COST",
-                        f"Attempt API cost for aborted [{name}]: {cost_tracker.format_summary_line()}",
-                    )
                 return
 
         if render_out is None:
@@ -990,15 +1067,11 @@ class StudioWorker:
             api_cost_summary=api_cost_summary,
         )
         self.db.mark_species_completed(species["id"], render_out.output_dir)
-        self.db.add_log(
-            "INFO",
-            "COST",
-            f"Total API cost [{name}]: {cost_tracker.format_summary_line()}",
-        )
+        tariff_idr = int(self.quota_guard.settings.get("commercial_tariff_idr_per_job", 1500))
         self.db.add_log(
             "INFO",
             "SYSTEM",
             f"DELIVERED [{name}] -> {render_out.mp4_path.name} "
             f"(Vision: {vision_models_str} | Script: {script.script_model_used} | TTS: {narration.tts_engine_used} | "
-            f"Cost: ${api_cost_summary['total_cost_usd']:.5f}).",
+            f"Tarif: Rp {tariff_idr:,}).",
         )

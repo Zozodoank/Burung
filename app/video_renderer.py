@@ -31,6 +31,7 @@ from app import (
     slugify,
     utc_now_iso,
 )
+from app.clipper_director import director_report, infer_behaviors_from_text
 from app.db import DatabaseManager
 from app.fonts import load_pil_font
 from app.script_tts_engine import DocumentaryScript
@@ -596,6 +597,10 @@ def plan_visual_shots_with_reserve(
     prev_clip_idx: Optional[int] = None
     prev_video_id: Optional[str] = None
     prev_scene_key: Optional[tuple[str, int]] = None
+    # Clipper-director state: behaviors the current narration line talks about + running behavior usage
+    desired_behaviors: tuple[str, ...] = ()
+    behavior_usage_sec: dict[str, float] = {}
+    prev_behavior: Optional[str] = None
 
     def _scene_key(idx: int) -> tuple[str, int]:
         cl = unique_clips[idx]
@@ -625,11 +630,27 @@ def plan_visual_shots_with_reserve(
             same_vid = 1 if (prev_video_id is not None and clip.video_id == prev_video_id) else 0
             scene_fatigue = int(scene_usage_sec.get(skey, 0.0) // 7.5)
             tag_miss = 0 if clip.action_tag == action_tag else 1
+            clip_behs = tuple(getattr(clip, "behavior_highlights", ()) or ())
+            beh = clip_behs[0] if clip_behs else ""
+            # Never show the same behavior twice in a row (and avoid back-to-back idle perching)
+            beh_back_to_back = 1 if (prev_behavior is not None and beh == prev_behavior) else 0
+            # Footage follows the voice-over: prefer clips whose behavior matches what the narration is saying
+            beh_want_miss = (
+                0
+                if (not desired_behaviors or any(b in desired_behaviors for b in clip_behs))
+                else 1
+            )
+            beh_fatigue = int(behavior_usage_sec.get(beh or "_idle", 0.0) // 8.0)
+            idle_clip = 0 if beh else 1
             return (
                 same_scene,
                 same_as_prev,
+                beh_want_miss,
+                beh_back_to_back,
+                beh_fatigue,
                 scene_fatigue,
                 tag_miss,
+                idle_clip,
                 same_vid,
                 clip_use_counts[i],
                 frag_penalty,
@@ -640,7 +661,7 @@ def plan_visual_shots_with_reserve(
         return min(eligible, key=_rank)
 
     def _consume_clip(idx: int, dur: float) -> float:
-        nonlocal prev_clip_idx, prev_video_id, prev_scene_key
+        nonlocal prev_clip_idx, prev_video_id, prev_scene_key, prev_behavior
         clip = unique_clips[idx]
         skey = _scene_key(idx)
         trim_start = round(clip_cursors[idx], 3)
@@ -653,6 +674,9 @@ def plan_visual_shots_with_reserve(
         prev_clip_idx = idx
         prev_video_id = clip.video_id
         prev_scene_key = skey
+        clip_behs_used = tuple(getattr(clip, "behavior_highlights", ()) or ())
+        prev_behavior = clip_behs_used[0] if clip_behs_used else ""
+        behavior_usage_sec[prev_behavior or "_idle"] = behavior_usage_sec.get(prev_behavior or "_idle", 0.0) + float(dur)
         return trim_start
 
     def _snap_shot_to_natural_cut(
@@ -733,7 +757,14 @@ def plan_visual_shots_with_reserve(
     total_required = sum(max(0.5, float(seg.seg_duration)) for seg in aligned_segments)
     planned: list[PlannedShot] = []
 
+    tag_default_behaviors: dict[str, tuple[str, ...]] = {
+        "foraging_ecology": ("hunting_foraging",),
+        "social_courtship": ("courtship_dance", "feeding_chicks", "colony_flocking", "territorial_chase"),
+    }
     for seg_idx, seg in enumerate(aligned_segments):
+        desired_behaviors = infer_behaviors_from_text(getattr(seg, "text", "") or "") or tag_default_behaviors.get(
+            seg.action_tag, ()
+        )
         is_foraging_climax = seg.action_tag == "foraging_ecology"
         is_action_seg = seg.action_tag in ACTION_CLIMAX_TAGS
         # Hold foraging/hunting takes unbroken up to 9.0s so eagles finish lifting fish from water;
@@ -1424,13 +1455,22 @@ def build_final_ffmpeg_cmd(
         str(ambience_path.resolve()),
     ]
 
+    ramp_s = 0.25
+    v_fade_in_start = max(0.0, v_start - ramp_s)
+    v_fade_out_end = v_end + ramp_s
+    # Mute studio ambience & studio music 100% (0.0) during pure natural bird vocalization with smooth 0.25s ramps
+    _vocal_mute_expr = (
+        f"if(between(t,{v_start:.3f},{v_end:.3f}),0.0,"
+        f"if(between(t,{v_fade_in_start:.3f},{v_start:.3f}),({v_start:.3f}-t)/{ramp_s:.2f},"
+        f"if(between(t,{v_end:.3f},{v_fade_out_end:.3f}),(t-{v_end:.3f})/{ramp_s:.2f},1.0)))"
+    )
     amb_vocal_duck = (
-        f",volume=eval=frame:volume='if(between(t,{v_start:.3f},{v_end:.3f}),0.10,1.0)'"
+        f",volume=eval=frame:volume='{_vocal_mute_expr}'"
         if has_vocal_duck
         else ""
     )
     mus_vocal_duck = (
-        f",volume=eval=frame:volume='if(between(t,{v_start:.3f},{v_end:.3f}),0.03,1.0)'"
+        f",volume=eval=frame:volume='{_vocal_mute_expr}'"
         if has_vocal_duck
         else ""
     )
@@ -2542,6 +2582,14 @@ class VideoRenderer:
             )
         )
 
+        director_cut_report = director_report(planned_shots)
+        self.db.add_log(
+            "INFO",
+            "DIRECTOR",
+            f"Final cut: {director_cut_report['distinct_active_behaviors']} distinct behaviors "
+            f"({', '.join(director_cut_report['behaviors_shown']) or 'none'}), "
+            f"{director_cut_report['active_behavior_share'] * 100:.0f}% of runtime is active behavior.",
+        )
         metadata_payload = {
             "title": script.title,
             "description": caption_copy_block,
@@ -2605,6 +2653,7 @@ class VideoRenderer:
                     "source_reason": active_vocal.source_reason if active_vocal is not None else None,
                 },
             },
+            "director_cut": director_cut_report,
             "segments": [
                 {
                     "action_tag": seg.action_tag,
