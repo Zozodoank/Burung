@@ -501,6 +501,7 @@ def pop_fresh_reserve_span(
     avoid_video_ids: Sequence[str] = (),
     avoid_file_paths: Sequence[str] = (),
     avoid_scene_keys: Sequence[tuple[str, int]] = (),
+    prefer_active_behavior: bool = True,
     gap_sec: float = INTER_SHOT_GAP_SEC,
 ) -> Optional[tuple[DownloadedClipSegment, float]]:
     """Pop a strictly unused, never-repeated span of exact target_dur from reserve_clips (mutates pool)."""
@@ -524,10 +525,12 @@ def pop_fresh_reserve_span(
         # Avoid creating awkward 1.2..3.7s stranded stubs when cleaner fits exist
         frag_penalty = 0 if (rem >= 3.8 or rem <= 1.2) else 1
         scene_key = (clip.video_id, int(getattr(clip, "scene_cluster_id", -1)))
+        is_idle = 0 if (not prefer_active_behavior or bool(getattr(clip, "behavior_highlights", ()))) else 1
         return (
-            0 if str(clip.file_path) not in avoid_file_set else 1,
             0 if scene_key not in avoid_scene_set else 1,
+            0 if str(clip.file_path) not in avoid_file_set else 1,
             0 if clip.video_id not in avoid_set else 1,
+            is_idle,
             0 if (preferred_action_tag and clip.action_tag == preferred_action_tag) else 1,
             frag_penalty,
             -clip.visual_quality_score,
@@ -628,30 +631,36 @@ def plan_visual_shots_with_reserve(
             same_as_prev = 1 if (prev_clip_idx is not None and i == prev_clip_idx) else 0
             same_scene = 1 if (prev_scene_key is not None and skey == prev_scene_key) else 0
             same_vid = 1 if (prev_video_id is not None and clip.video_id == prev_video_id) else 0
-            scene_fatigue = int(scene_usage_sec.get(skey, 0.0) // 7.5)
+            # Hard soft-cap: once a single visual camera angle has appeared for >= 8.5s (~2 shots), strongly rotate away!
+            used_scene_s = scene_usage_sec.get(skey, 0.0)
+            scene_over_cap = 1 if used_scene_s >= 8.5 else 0
+            scene_fatigue = int(used_scene_s // 4.5)
             tag_miss = 0 if clip.action_tag == action_tag else 1
             clip_behs = tuple(getattr(clip, "behavior_highlights", ()) or ())
             beh = clip_behs[0] if clip_behs else ""
-            # Never show the same behavior twice in a row (and avoid back-to-back idle perching)
+            # Never show the same behavior twice in a row, and strongly avoid back-to-back idle perching!
             beh_back_to_back = 1 if (prev_behavior is not None and beh == prev_behavior) else 0
+            idle_clip = 0 if beh else 1
+            idle_back_to_back = 1 if (idle_clip == 1 and prev_behavior == "") else 0
             # Footage follows the voice-over: prefer clips whose behavior matches what the narration is saying
             beh_want_miss = (
                 0
                 if (not desired_behaviors or any(b in desired_behaviors for b in clip_behs))
                 else 1
             )
-            beh_fatigue = int(behavior_usage_sec.get(beh or "_idle", 0.0) // 8.0)
-            idle_clip = 0 if beh else 1
+            beh_fatigue = int(behavior_usage_sec.get(beh or "_idle", 0.0) // 6.5)
             return (
                 same_scene,
                 same_as_prev,
+                scene_over_cap,
+                idle_back_to_back,
+                same_vid,
                 beh_want_miss,
                 beh_back_to_back,
+                idle_clip,
                 beh_fatigue,
                 scene_fatigue,
                 tag_miss,
-                idle_clip,
-                same_vid,
                 clip_use_counts[i],
                 frag_penalty,
                 -clip.visual_quality_score,
@@ -759,16 +768,24 @@ def plan_visual_shots_with_reserve(
 
     tag_default_behaviors: dict[str, tuple[str, ...]] = {
         "foraging_ecology": ("hunting_foraging",),
-        "social_courtship": ("courtship_dance", "feeding_chicks", "colony_flocking", "territorial_chase"),
+        "social_courtship": ("feeding_chicks", "colony_flocking", "territorial_chase", "courtship_dance"),
+    }
+    pool_behaviors = {
+        b for cl in unique_clips for b in (getattr(cl, "behavior_highlights", ()) or ()) if b
     }
     for seg_idx, seg in enumerate(aligned_segments):
-        desired_behaviors = infer_behaviors_from_text(getattr(seg, "text", "") or "") or tag_default_behaviors.get(
-            seg.action_tag, ()
-        )
+        inferred_behs = infer_behaviors_from_text(getattr(seg, "text", "") or "")
+        if inferred_behs:
+            desired_behaviors = inferred_behs
+        else:
+            fallback_behs = tuple(
+                b for b in tag_default_behaviors.get(seg.action_tag, ()) if b in pool_behaviors
+            )
+            desired_behaviors = fallback_behs
         is_foraging_climax = seg.action_tag == "foraging_ecology"
         is_action_seg = seg.action_tag in ACTION_CLIMAX_TAGS
-        # Hold foraging/hunting takes unbroken up to 9.0s so eagles finish lifting fish from water;
-        # cut all other segments at brisk 3.3-4.7s documentary pacing so every video showcases many distinct scenes!
+        # Hold foraging/hunting takes unbroken up to 9.2s so eagles/kingfishers finish lifting prey from water;
+        # cut all other segments at dynamic 2.8-4.2s documentary pacing so every Short showcases 12-16 varied scenes!
         if scene_cuts_by_file is not None and is_foraging_climax:
             shot_durs = split_segment_into_shot_durations(
                 seg.seg_duration,
@@ -779,9 +796,9 @@ def plan_visual_shots_with_reserve(
         elif scene_cuts_by_file is not None:
             shot_durs = split_segment_into_shot_durations(
                 seg.seg_duration,
-                min_shot=3.3,
-                max_shot=4.7,
-                hard_max=5.3,
+                min_shot=2.8,
+                max_shot=4.2,
+                hard_max=4.8,
             )
         else:
             shot_durs = split_segment_into_shot_durations(seg.seg_duration)
@@ -1773,12 +1790,31 @@ class VideoRenderer:
             for bad_idx in missing_face_indices:
                 orig = planned_shots[bad_idx]
                 swapped = False
+                # Avoid already over-used scenes & adjacent shots so swaps increase variety rather than repeating 1 tripod!
+                scene_counts_now: dict[tuple[str, int], int] = {}
+                for si_k, sh_k in enumerate(planned_shots):
+                    if si_k == bad_idx:
+                        continue
+                    sk_k = (sh_k.clip.video_id, int(getattr(sh_k.clip, "scene_cluster_id", -1)))
+                    scene_counts_now[sk_k] = scene_counts_now.get(sk_k, 0) + 1
+                avoid_scenes_swap: list[tuple[str, int]] = [
+                    sk for sk, cnt in scene_counts_now.items() if cnt >= 2
+                ]
+                avoid_vids_swap: list[str] = [orig.clip.video_id]
+                for adj in (bad_idx - 1, bad_idx + 1):
+                    if 0 <= adj < len(planned_shots):
+                        adj_sh = planned_shots[adj]
+                        avoid_scenes_swap.append(
+                            (adj_sh.clip.video_id, int(getattr(adj_sh.clip, "scene_cluster_id", -1)))
+                        )
+                        avoid_vids_swap.append(adj_sh.clip.video_id)
                 for attempt in range(1, 5):
                     popped = pop_fresh_reserve_span(
                         reserve_clips,
                         orig.duration,
                         preferred_action_tag=orig.action_tag,
-                        avoid_video_ids=(orig.clip.video_id,),
+                        avoid_video_ids=avoid_vids_swap,
+                        avoid_scene_keys=avoid_scenes_swap,
                     )
                     if popped is None:
                         break
@@ -1955,6 +1991,30 @@ class VideoRenderer:
             # Detect visually duplicate scenes among Vision-clean shots (e.g., B-roll replayed inside source doc)
             clean_phashes = {i: shot_phashes[i] for i in vision_clean_indices if i in shot_phashes}
             dup_map = find_duplicate_shot_indices(clean_phashes)
+
+            # Also cap repetitive same-tripod scenes (3rd+ shot from identical (video_id, scene_cluster_id))
+            # whenever reserve footage from a genuinely different visual scene is available!
+            if reserve_clips:
+                seen_scene_shots: dict[tuple[str, int], list[int]] = {}
+                for s_i in vision_clean_indices:
+                    if s_i in dup_map or (vocal_shot_idx is not None and s_i == vocal_shot_idx):
+                        continue
+                    sh_i = planned_shots[s_i]
+                    cid_i = int(getattr(sh_i.clip, "scene_cluster_id", -1))
+                    if cid_i < 0:
+                        continue
+                    sk_i = (sh_i.clip.video_id, cid_i)
+                    prev_list = seen_scene_shots.setdefault(sk_i, [])
+                    has_alt_reserve = any(
+                        (rc.video_id, int(getattr(rc, "scene_cluster_id", -1))) != sk_i
+                        and rc.duration >= shot_durations[s_i] - 0.02
+                        for rc in reserve_clips
+                    )
+                    if len(prev_list) >= 2 and has_alt_reserve:
+                        dup_map[s_i] = prev_list[0]
+                    else:
+                        prev_list.append(s_i)
+
             duplicate_shots_blocked = len(dup_map)
 
             flagged_entries: list[tuple[int, str]] = []
@@ -2096,6 +2156,24 @@ class VideoRenderer:
                             int(getattr(orig_shot.clip, "scene_cluster_id", -1)),
                         )
                     ]
+                    avoid_vids_repl: list[str] = [orig_shot.clip.video_id]
+                    for adj in (bad_idx - 1, bad_idx + 1):
+                        if 0 <= adj < len(planned_shots):
+                            adj_sh = planned_shots[adj]
+                            avoid_scenes.append(
+                                (adj_sh.clip.video_id, int(getattr(adj_sh.clip, "scene_cluster_id", -1)))
+                            )
+                            avoid_vids_repl.append(adj_sh.clip.video_id)
+                    # Also avoid any scene already used >= 2 times across the current timeline
+                    used_scene_cnt: dict[tuple[str, int], int] = {}
+                    for si_k, sh_k in enumerate(planned_shots):
+                        if si_k == bad_idx:
+                            continue
+                        sk_k = (sh_k.clip.video_id, int(getattr(sh_k.clip, "scene_cluster_id", -1)))
+                        used_scene_cnt[sk_k] = used_scene_cnt.get(sk_k, 0) + 1
+                    for sk_k, cnt_k in used_scene_cnt.items():
+                        if cnt_k >= 2 and sk_k not in avoid_scenes:
+                            avoid_scenes.append(sk_k)
 
                     for attempt in range(1, 11):
                         if cancel_event is not None and cancel_event.is_set():
@@ -2105,7 +2183,7 @@ class VideoRenderer:
                             reserve_clips,
                             target_dur,
                             preferred_action_tag=orig_shot.action_tag,
-                            avoid_video_ids=(orig_shot.clip.video_id,),
+                            avoid_video_ids=avoid_vids_repl,
                             avoid_file_paths=avoid_files,
                             avoid_scene_keys=avoid_scenes,
                         )
@@ -2654,6 +2732,19 @@ class VideoRenderer:
                 },
             },
             "director_cut": director_cut_report,
+            "shots": [
+                {
+                    "shot_index": idx + 1,
+                    "action_tag": sh.action_tag,
+                    "source_video_id": sh.clip.video_id,
+                    "scene_cluster_id": int(getattr(sh.clip, "scene_cluster_id", -1)),
+                    "behaviors": list(getattr(sh.clip, "behavior_highlights", ()) or ()),
+                    "trim_start_sec": round(float(sh.trim_start), 2),
+                    "duration_sec": round(float(sh.duration), 2),
+                    "framing_mode": framing_plans.get(idx, ShotFramingPlan()).mode,
+                }
+                for idx, sh in enumerate(planned_shots)
+            ],
             "segments": [
                 {
                     "action_tag": seg.action_tag,

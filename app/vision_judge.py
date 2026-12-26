@@ -498,7 +498,8 @@ def is_frame_pair_static_or_ken_burns(path_a: Path, path_b: Path) -> tuple[bool,
         return False, ""
 
     # 1. Exact/near-exact frozen still photograph or freeze-frame
-    if m.raw_mad <= 1.65 and m.raw_p95 <= 5.5 and m.raw_p99 <= 12.5:
+    #    Keep p99 tight (<= 8.5) so a small hovering/flying bird against smooth sky/water (p99 >= 10) is NOT falsely rejected!
+    if m.raw_mad <= 1.65 and m.raw_p95 <= 5.5 and m.raw_p99 <= 8.5:
         return True, "frozen_still_photo"
 
     # 2. Ken Burns pan / zoom / pan+zoom still photograph:
@@ -506,8 +507,8 @@ def is_frame_pair_static_or_ken_burns(path_a: Path, path_b: Path) -> tuple[bool,
     ratio = m.aligned_mad / max(0.1, m.raw_mad)
     moved_rigid = abs(m.scale - 1.0) >= 0.008 or math.hypot(m.dx, m.dy) >= 0.75
     if moved_rigid and (
-        (m.aligned_mad <= 2.35 and m.aligned_p95 <= 9.5 and m.aligned_p99 <= 24.0 and ratio <= 0.42)
-        or (m.aligned_mad <= 1.85 and m.aligned_p95 <= 7.0 and m.aligned_p99 <= 15.0 and ratio <= 0.75)
+        (m.aligned_mad <= 2.35 and m.aligned_p95 <= 9.5 and m.aligned_p99 <= 17.5 and ratio <= 0.42)
+        or (m.aligned_mad <= 1.85 and m.aligned_p95 <= 7.0 and m.aligned_p99 <= 14.0 and ratio <= 0.75)
     ):
         return True, "ken_burns_still_photo"
 
@@ -618,7 +619,7 @@ def compute_scene_color_signature(frame_path: Path) -> Optional[np.ndarray]:
 def cluster_visual_scenes(
     frame_paths: Sequence[Path],
     *,
-    similarity_threshold: float = 0.86,
+    similarity_threshold: float = 0.78,
 ) -> tuple[int, list[int]]:
     """Group frames sharing the same camera setup/background habitat into scene clusters; return (count, cluster_ids)."""
     clusters: list[list[np.ndarray]] = []
@@ -663,19 +664,20 @@ def cap_monotonous_candidate_clips(
     clips: Sequence[UsableClip],
     distinct_scene_count: int,
     *,
-    max_per_scene_sec: float = 22.0,
-    max_slice_sec: float = 16.0,
+    max_per_scene_sec: float = 12.0,
+    max_slice_sec: float = 11.0,
 ) -> list[UsableClip]:
     """Prevent a 1-3 scene continuous-tripod video from supplying 100+ seconds of the exact same background."""
     if not clips or distinct_scene_count <= 0 or distinct_scene_count >= 4:
         return list(clips)
 
-    budget_sec = min(62.0, max(22.0, float(distinct_scene_count) * float(max_per_scene_sec)))
+    per_scene = max(8.0, float(max_per_scene_sec))
+    budget_sec = min(48.0, max(per_scene, float(distinct_scene_count) * per_scene))
     total_dur = sum(c.duration for c in clips)
     if total_dur <= budget_sec + 2.0:
         return list(clips)
 
-    max_picks = min(4, max(2, distinct_scene_count + 1))
+    max_picks = min(4, max(1 if distinct_scene_count == 1 else 2, distinct_scene_count + 1))
     slice_target = min(float(max_slice_sec), round(budget_sec / max_picks, 2))
 
     # Break very long spans into early/middle/late windows so we pick the best non-adjacent moments
@@ -982,7 +984,19 @@ def parse_box2d_framing_grid(
         heads = per_tile_heads[t_idx]
         bodies = per_tile_bodies[t_idx]
         if not heads:
-            results.append(BirdFrameBox(has_bird_face=False))
+            if bodies:
+                bx0, bx1, by0, by1 = max(bodies, key=lambda b: (b[1] - b[0]) * (b[3] - b[2]))
+                results.append(
+                    BirdFrameBox(
+                        has_bird_face=False,
+                        body_x_min=round(bx0, 4),
+                        body_x_max=round(bx1, 4),
+                        body_y_min=round(by0, 4),
+                        body_y_max=round(by1, 4),
+                    )
+                )
+            else:
+                results.append(BirdFrameBox(has_bird_face=False))
             continue
 
         # Pick the primary (largest area) clearly visible bird head; merge its associated body span
@@ -1390,6 +1404,7 @@ def sanitize_vision_payload(
     video_duration: float,
     min_continuous_clip_sec: float = 3.5,
     allow_vocalization: bool = True,
+    allow_courtship_dance: bool = True,
 ) -> tuple[float, list[str], list[UsableClip]]:
     """Validate and clamp Gemini Vision JSON output, enforcing >= 3.5s continuous clips."""
     raw_pct = raw_data.get("clean_percentage", 0.0)
@@ -1514,6 +1529,8 @@ def sanitize_vision_payload(
             behaviors = normalize_behavior_highlights(
                 item.get("behaviors") or item.get("behavior_highlights")
             )
+            if not allow_courtship_dance:
+                behaviors = tuple(b for b in behaviors if b != "courtship_dance")
             if not allow_vocalization:
                 behaviors = tuple(b for b in behaviors if b != "singing_calling")
                 has_vocal = False
@@ -1712,13 +1729,21 @@ class VisionJudge:
             reason = str(item.get("reason") or "").strip()
             reason_low = reason.lower()
             declared_ai = bool(item.get("is_ai_or_cgi", False)) or bool(item.get("is_ai_generated", False))
-            reason_ai = any(
-                re.search(rf"\b{re.escape(tok)}\b", reason_low) for tok in ai_reason_tokens
+            declared_pass = bool(item.get("pass", True))
+            # Strip negated AI mentions ("without heavy text or AI artifacts", "no AI", "not AI-generated")
+            # so authentic real-camera videos that pass triage are NEVER falsely blacklisted as AI!
+            reason_sanitized = re.sub(
+                r"\b(?:without|no|not|non[- ]?|zero|free\s+of)\s+(?:any\s+|heavy\s+)?(?:\w+\s+){0,3}"
+                r"(?:ai|cgi|3d|synthetic|animated|animation|cartoon|fake)\w*",
+                "",
+                reason_low,
+            )
+            reason_ai = (not declared_pass or declared_ai) and any(
+                re.search(rf"\b{re.escape(tok)}\b", reason_sanitized) for tok in ai_reason_tokens
             )
             is_ai = declared_ai or reason_ai
             is_wrong = bool(item.get("is_wrong_species_or_owl", False))
             is_static_text = bool(item.get("is_static_or_text_heavy", False))
-            declared_pass = bool(item.get("pass", True))
             passed = declared_pass and (not is_ai) and (not is_wrong) and (not is_static_text)
             verdicts[vid] = PreTriageVerdict(
                 video_id=vid,
@@ -2048,6 +2073,7 @@ class VisionJudge:
                 note=f"candidate#{candidate_index}:{video_id}",
             )
 
+        from app.script_tts_engine import is_courtship_dancing_species
         from app.vocalization_engine import is_vocal_showcase_eligible_species
 
         clean_pct, reject_reasons, usable_clips = sanitize_vision_payload(
@@ -2057,6 +2083,7 @@ class VisionJudge:
             video_duration=video_duration,
             min_continuous_clip_sec=self.min_continuous_clip_sec,
             allow_vocalization=is_vocal_showcase_eligible_species(species),
+            allow_courtship_dance=is_courtship_dancing_species(species),
         )
         usable_sec = round(sum(c.duration for c in usable_clips), 2)
 
@@ -2283,9 +2310,12 @@ class VisionJudge:
             f"photo-frame/slideshow borders, picture-in-picture photo cards, split-screen borders, OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the tile.\n"
             f"- has_bird = true ONLY if a real wild bird (not AI/CGI, not a coin, object, empty foliage, or black screen) is clearly visible "
             f"in natural wild habitat (NOT in a metal cage, wire mesh, aviary, feeding bowl, or domestic farm yard).\n"
-            f"- has_bird_face = true ONLY if the MAIN wild bird's HEAD/FACE (clearly recognizable head with visible eye and beak/face) "
-            f"is clearly visible inside the tile. Set has_bird_face = false if ONLY claws/talons/feet, ONLY wings/tail/back feathers, "
-            f"or empty branches/forest/blur are shown.\n"
+            f"- has_bird_face = true if the MAIN wild bird's HEAD/FACE is clearly recognizable inside the tile "
+            f"(for close/medium shots: visible eye and beak/face; for dynamic active wild behaviors such as flying, hovering, "
+            f"diving, hunting prey, flocking in a colony, chasing, nest building, or courtship dancing: a clearly visible whole "
+            f"wild bird whose head is intact and NOT cut off at frame edges also counts as has_bird_face = true!). "
+            f"Set has_bird_face = false ONLY if no bird head is recognizable (empty branches/sky/water, claws/talons/feet-only, "
+            f"rear/tail/wing-tip-only, or heavy unrecognizable blur).\n"
             f"- face_cropped = true ONLY if ANY part of the MAIN / PRIMARY bird's HEAD, FACE, crown, eye, cheek, or beak TOUCHES or IS CUT OFF "
             f"by ANY of the 4 black borders (left, right, top, or bottom) of the tile, OR if the shot is zoomed in so tightly that "
             f"the primary bird's face/head is clipped at the edges. Even if one eye and beak remain visible, if the back of the main bird's head or beak tip "
@@ -2713,9 +2743,54 @@ class VisionJudge:
 
         plans: dict[int, ShotFramingPlan] = {}
         for s_idx, kf0, kf1, src_ar in shot_kf_pairs:
+            b0, b1 = boxes[kf0], boxes[kf1]
+            # Preserve dynamic active-action shots (flying, hovering, diving, hunting, flocking, dancing, nesting)
+            # when bird_body was cleanly detected safely inside the frame even if a distant moving head box was tiny
+            shot_obj = shots[s_idx]
+            shot_behs = tuple(getattr(shot_obj.clip, "behavior_highlights", ()) or ())
+            is_active_action = bool(shot_behs)
+            if is_active_action and not b0.has_bird_face and not b1.has_bird_face:
+                def _promote_body(b: BirdFrameBox) -> BirdFrameBox:
+                    if b.head_cut_in_source:
+                        return b
+                    bw = b.body_x_max - b.body_x_min
+                    bh = b.body_y_max - b.body_y_min
+                    # Must be an actual detected bird_body (not the default 0.30..0.70 placeholder) safely inside edges
+                    is_default = (
+                        abs(b.body_x_min - 0.30) < 1e-4
+                        and abs(b.body_x_max - 0.70) < 1e-4
+                        and abs(b.body_y_min - 0.15) < 1e-4
+                        and abs(b.body_y_max - 0.85) < 1e-4
+                    )
+                    if (
+                        not is_default
+                        and bw >= 0.04
+                        and bh >= 0.05
+                        and b.body_x_min >= 0.03
+                        and b.body_x_max <= 0.97
+                        and b.body_y_min >= 0.03
+                        and b.body_y_max <= 0.97
+                    ):
+                        return BirdFrameBox(
+                            has_bird_face=True,
+                            head_x_min=b.body_x_min,
+                            head_x_max=b.body_x_max,
+                            head_y_min=b.body_y_min,
+                            head_y_max=b.body_y_max,
+                            body_x_min=b.body_x_min,
+                            body_x_max=b.body_x_max,
+                            body_y_min=b.body_y_min,
+                            body_y_max=b.body_y_max,
+                            head_cut_in_source=False,
+                        )
+                    return b
+
+                b0 = _promote_body(b0)
+                b1 = _promote_body(b1)
+
             plans[s_idx] = compute_shot_framing_plan(
-                boxes[kf0],
-                boxes[kf1],
+                b0,
+                b1,
                 source_aspect=src_ar,
                 target_aspect=9.0 / 16.0,
                 allow_single_keyframe_anchor=True,
@@ -2906,6 +2981,46 @@ class VisionJudge:
 
         quarantined_vids = ai_quarantined_vids | static_quarantined_vids
 
+        # 1-frame mid-action continuity bridge: during fast dynamic behaviors (diving, flying, hunting, dancing),
+        # a single 2s sample where the bird briefly turns its head mid-dive (ZERO AI/human/text/static/cropped face,
+        # has_bird=True) between two 100% clean active-action neighbors must NOT shred an epic 10s action sequence!
+        for c_idx, entries in clip_frame_meta:
+            if downloaded_clips[c_idx].video_id in quarantined_vids or len(entries) < 3:
+                continue
+            for k in range(1, len(entries) - 1):
+                g_prev = entries[k - 1][1]
+                g_cur = entries[k][1]
+                g_next = entries[k + 1][1]
+                v_prev, v_cur, v_next = verdicts[g_prev], verdicts[g_cur], verdicts[g_next]
+                if v_cur.clean:
+                    continue
+                only_brief_no_face = (
+                    v_cur.has_bird
+                    and (not v_cur.has_bird_face)
+                    and (not v_cur.face_cropped)
+                    and (not v_cur.is_ai_or_cgi)
+                    and (not v_cur.has_human)
+                    and (not v_cur.has_text_or_graphic)
+                    and (not v_cur.is_static_photo)
+                )
+                neighbors_active_clean = (
+                    v_prev.clean
+                    and v_next.clean
+                    and (
+                        (v_prev.behavior and v_prev.behavior != "resting_perching")
+                        or (v_next.behavior and v_next.behavior != "resting_perching")
+                    )
+                )
+                if only_brief_no_face and neighbors_active_clean:
+                    v_cur.clean = True
+                    v_cur.has_bird_face = True
+                    if not v_cur.behavior or v_cur.behavior == "resting_perching":
+                        v_cur.behavior = (
+                            v_prev.behavior
+                            if (v_prev.behavior and v_prev.behavior != "resting_perching")
+                            else v_next.behavior
+                        )
+
         # Compute phashes for all clean frames before cleanup so replayed B-roll across clips is stripped early
         def _hash_clean_clips() -> tuple[list[list[Optional[imagehash.ImageHash]]], list[list[bool]]]:
             per_clip_hashes: list[list[Optional[imagehash.ImageHash]]] = []
@@ -2958,7 +3073,7 @@ class VisionJudge:
                     _, local_clusters = await asyncio.to_thread(
                         cluster_visual_scenes,
                         [all_frame_paths[g_idx] for _, g_idx in in_span],
-                        similarity_threshold=0.86,
+                        similarity_threshold=0.78,
                     )
                     cur_st = sp_start
                     cur_cl = local_clusters[0]
@@ -3004,22 +3119,27 @@ class VisionJudge:
                         for ts, g_idx in entries
                         if sub_st - 0.6 <= ts <= sub_en + 0.6 and verdicts[g_idx].behavior
                     ]
+                    from app.script_tts_engine import is_courtship_dancing_species
                     from app.vocalization_engine import is_vocal_showcase_eligible_species
 
                     allow_sp_vocal = is_vocal_showcase_eligible_species(species)
+                    allow_sp_dance = is_courtship_dancing_species(species)
                     if dense_labels:
                         active_counts = collections.Counter(
                             lab
                             for lab in dense_labels
-                            if lab != "resting_perching" and (allow_sp_vocal or lab != "singing_calling")
+                            if lab != "resting_perching"
+                            and (allow_sp_vocal or lab != "singing_calling")
+                            and (allow_sp_dance or lab != "courtship_dance")
                         )
                         seg_behaviors = tuple(lab for lab, _ in active_counts.most_common(2))
                     else:
                         raw_behs = tuple(getattr(clip, "behavior_highlights", ()) or ())
-                        seg_behaviors = (
-                            raw_behs
-                            if allow_sp_vocal
-                            else tuple(b for b in raw_behs if b != "singing_calling")
+                        seg_behaviors = tuple(
+                            b
+                            for b in raw_behs
+                            if (allow_sp_vocal or b != "singing_calling")
+                            and (allow_sp_dance or b != "courtship_dance")
                         )
                     cleaned_segments.append(
                         DownloadedClipSegment(
@@ -3046,7 +3166,7 @@ class VisionJudge:
             distinct_scrub_scenes, seg_clusters = await asyncio.to_thread(
                 cluster_visual_scenes,
                 segment_rep_frames,
-                similarity_threshold=0.86,
+                similarity_threshold=0.78,
             )
             for seg_obj, cl_id in zip(cleaned_segments, seg_clusters):
                 seg_obj.scene_cluster_id = cl_id if cl_id >= 0 else 0

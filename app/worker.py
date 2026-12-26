@@ -519,7 +519,10 @@ class StudioWorker:
         max_download_height = int(
             self.quota_guard.settings.get("max_download_height", self.video_renderer.width)
         )
-        max_footage_rounds = max(1, int(self.quota_guard.settings.get("max_footage_rounds", 3)))
+        max_footage_rounds = max(1, int(self.quota_guard.settings.get("max_footage_rounds", 4)))
+        min_action_clip_dur = max(
+            35.0, float(self.quota_guard.settings.get("min_action_clip_duration_sec", 45.0))
+        )
 
         downloaded_clips: list[Any] = []
         contributing_candidates: list[Any] = []
@@ -538,13 +541,14 @@ class StudioWorker:
             include_extended: bool,
             max_cands: Optional[int],
             priority_queries: Optional[list[str]] = None,
+            min_source_dur_override: Optional[float] = None,
         ) -> tuple[Any, list[Any], list[Any]]:
             self._set_status(
                 state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
                 stage="SCOUT & VISION 9:16",
                 banner=stage_banner,
             )
-            round_acc = await self.youtube_scout.scout_and_judge_species(
+            scout_kwargs: dict[str, Any] = dict(
                 species=species,
                 job_id=job_id,
                 job_dir=job_dir,
@@ -561,6 +565,13 @@ class StudioWorker:
                 include_extended_queries=include_extended,
                 max_candidates_override=max_cands,
             )
+            if min_source_dur_override is not None:
+                scout_sig = inspect.signature(self.youtube_scout.scout_and_judge_species).parameters
+                if "min_source_duration_override" in scout_sig or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in scout_sig.values()
+                ):
+                    scout_kwargs["min_source_duration_override"] = min_source_dur_override
+            round_acc = await self.youtube_scout.scout_and_judge_species(**scout_kwargs)
             for ev in round_acc.all_evaluated:
                 tried_video_ids.add(ev.video_id)
             for m in round_acc.vision_models_used:
@@ -635,11 +646,13 @@ class StudioWorker:
         diverse_supply = 0.0
         min_distinct_scenes = int(getattr(self.vision_judge, "min_distinct_scenes", 4))
         target_distinct_scenes = int(getattr(self.vision_judge, "target_distinct_scenes", 6))
-        max_single_scene_sec = float(getattr(self.vision_judge, "max_single_scene_sec", 22.0))
+        max_single_scene_sec = float(getattr(self.vision_judge, "max_single_scene_sec", 12.0))
         target_behaviors = int(getattr(self.vision_judge, "target_distinct_behaviors", 5))
         min_behaviors = int(getattr(self.vision_judge, "min_distinct_behaviors", 2))
         behavior_coverage: dict[str, float] = {}
         distinct_behaviors = 0
+        active_behavior_sec = 0.0
+        min_active_behavior_sec = round(max(18.0, min_output_sec * 0.35), 1)
 
         for round_num in range(1, max_footage_rounds + 1):
             is_topup = round_num > 1
@@ -678,6 +691,8 @@ class StudioWorker:
                 else f"[{species['category'].upper()}] Topping up {name} with more clean videos (+{deficit_sec:.0f}s / scene variety round {round_num}/{max_footage_rounds})..."
             )
 
+            # Top-up rounds (2..4) relax minimum source duration to 45s so punchy BBC/NatGeo wild action clips
+            # (flying, diving, hunting, nesting, chicks, courtship) are unlocked instead of only 3+ min static tripods!
             round_acc, round_cands, round_clean = await _acquire_and_scrub_round(
                 round_tag=f"round_{round_num}",
                 stage_banner=banner_txt,
@@ -686,6 +701,7 @@ class StudioWorker:
                 include_extended=is_topup,
                 max_cands=3 if is_topup else None,
                 priority_queries=behavior_priority_queries,
+                min_source_dur_override=min_action_clip_dur if is_topup else None,
             )
             last_stage1_reason = round_acc.summary_reason or last_stage1_reason
 
@@ -708,11 +724,12 @@ class StudioWorker:
                 )
                 behavior_coverage = summarize_behavior_coverage(downloaded_clips)
                 distinct_behaviors = count_distinct_behaviors(behavior_coverage)
+                active_behavior_sec = round(sum(behavior_coverage.values()), 1)
                 self.db.add_log(
                     "INFO",
                     "DIRECTOR",
                     f"Behavior coverage [{name}] after round {round_num}: {distinct_behaviors}/{target_behaviors} distinct behaviors "
-                    f"({format_coverage_line(behavior_coverage)}).",
+                    f"({active_behavior_sec:.0f}s active | {format_coverage_line(behavior_coverage)}).",
                 )
                 if is_topup:
                     self.db.add_log(
@@ -723,10 +740,17 @@ class StudioWorker:
                         f"{distinct_scenes} distinct scene(s) across {len(contributing_candidates)} video(s)).",
                     )
 
+            has_clustered_metadata = any(
+                int(getattr(c, "scene_cluster_id", -1)) >= 0 for c in downloaded_clips
+            )
             effective_target_scenes = (
-                max(4, target_distinct_scenes - 1)
+                max(5, target_distinct_scenes - 1)
                 if len(contributing_candidates) >= 2
                 else target_distinct_scenes
+            )
+            behaviors_ready = (not has_clustered_metadata) or (
+                distinct_behaviors >= max(min_behaviors, 3 if not is_topup else min_behaviors)
+                and active_behavior_sec >= min_active_behavior_sec
             )
             if (
                 downloaded_clips
@@ -734,13 +758,15 @@ class StudioWorker:
                 and effective_supply >= min_packable_required
                 and diverse_supply >= min_packable_required
                 and distinct_scenes >= effective_target_scenes
-                # Behavior shortfall alone buys exactly ONE targeted top-up round (never an endless search)
-                and (distinct_behaviors >= target_behaviors or is_topup)
+                and (
+                    (distinct_behaviors >= target_behaviors and active_behavior_sec >= min_active_behavior_sec)
+                    or (is_topup and behaviors_ready)
+                )
             ):
                 break
 
-            # Stop early if extended queries already found zero remaining eligible YouTube videos
-            if is_topup and not round_acc.all_evaluated:
+            # Stop early ONLY if extended action queries already found zero remaining eligible YouTube videos
+            if round_num >= 3 and not round_acc.all_evaluated:
                 break
 
             if round_num < max_footage_rounds:
@@ -753,8 +779,8 @@ class StudioWorker:
                     f"only {distinct_scenes}/{effective_target_scenes} distinct scene(s)"
                     if distinct_scenes < effective_target_scenes
                     else (
-                        f"only {distinct_behaviors}/{target_behaviors} distinct behaviors"
-                        if distinct_behaviors < target_behaviors
+                        f"only {distinct_behaviors}/{target_behaviors} distinct behaviors ({active_behavior_sec:.0f}s active)"
+                        if distinct_behaviors < target_behaviors or active_behavior_sec < min_active_behavior_sec
                         else f"+{next_deficit:.1f}s needed"
                     )
                 )
@@ -762,29 +788,42 @@ class StudioWorker:
                     "INFO",
                     "SCOUT",
                     f"Keeping {downloaded_total:.1f}s verified-clean ({distinct_scenes} scene(s) across {len(contributing_candidates)} video(s)) "
-                    f"for [{name}] and searching additional {name} videos ({variety_note}, "
+                    f"for [{name}] and searching additional {name} action videos ({variety_note}, "
                     f"round {round_num + 1}/{max_footage_rounds})...",
                 )
 
+        has_clustered_metadata = any(
+            int(getattr(c, "scene_cluster_id", -1)) >= 0 for c in downloaded_clips
+        )
         effective_min_scenes = (
-            max(3, min_distinct_scenes - 1)
+            max(4, min_distinct_scenes)
             if len(contributing_candidates) >= 2
-            else min_distinct_scenes
+            else max(5, min_distinct_scenes)
+        )
+        min_diverse_required = round(min_packable_required * 0.85, 1)
+        failed_scene_diversity = has_clustered_metadata and (
+            distinct_scenes < effective_min_scenes or diverse_supply < min_diverse_required
+        )
+        failed_behavior_dynamism = has_clustered_metadata and (
+            distinct_behaviors < min_behaviors or active_behavior_sec < min_active_behavior_sec
         )
         if (
             not downloaded_clips
             or downloaded_total < min_verified_clean_sec
             or effective_supply < min_packable_required
-            or distinct_scenes < effective_min_scenes
+            or failed_scene_diversity
+            or failed_behavior_dynamism
         ):
             reason = (
                 last_stage1_reason
                 if downloaded_total <= 0.0 and not contributing_candidates
                 else (
                     f"Rejected after {max_footage_rounds} scout/top-up round(s): accumulated {downloaded_total:.1f}s "
-                    f"verified-clean ({effective_supply:.1f}s packable, {distinct_scenes} distinct visual scene(s) "
+                    f"verified-clean ({diverse_supply:.1f}s diverse across {distinct_scenes} visual scene(s), "
+                    f"{distinct_behaviors} distinct active behavior(s) / {active_behavior_sec:.0f}s active "
                     f"across {len(contributing_candidates)} video(s)); need >= {min_verified_clean_sec:.0f}s clean, "
-                    f">= {min_packable_required:.0f}s packable, and >= {effective_min_scenes} distinct scenes so output is rich & varied."
+                    f">= {effective_min_scenes} distinct scenes ({min_diverse_required:.0f}s diverse), and "
+                    f">= {min_behaviors} distinct active behaviors ({min_active_behavior_sec:.0f}s active) so video is dynamic & varied."
                 )
             )
             self.db.mark_species_skipped(species["id"], reason)
@@ -846,6 +885,32 @@ class StudioWorker:
         available_behaviors = [
             beh for beh, sec in sorted(behavior_coverage.items(), key=lambda kv: -kv[1]) if sec >= 3.5
         ]
+        # Build concise visual scene brief ($0) so scriptwriter adapts naturally to actual captured visuals
+        _beh_en = {
+            "singing_calling": "singing/calling",
+            "hunting_foraging": "hunting/foraging",
+            "flight_soaring": "flying/soaring",
+            "nest_building": "nest building",
+            "nest_eggs": "incubating eggs",
+            "feeding_chicks": "feeding chicks",
+            "colony_flocking": "flocking/colony life",
+            "courtship_dance": "courtship display",
+            "territorial_chase": "chasing rivals",
+            "bathing_preening": "bathing/preening",
+            "unique_behavior": "unique wild behavior",
+        }
+        brief_parts = [
+            f"{_beh_en[b]} ({behavior_coverage[b]:.0f}s)"
+            for b in available_behaviors
+            if b in _beh_en
+        ]
+        idle_sec = max(0.0, downloaded_total - sum(behavior_coverage.values()))
+        if idle_sec >= 6.0:
+            brief_parts.append(f"wild habitat & close-up views ({idle_sec:.0f}s)")
+        visual_scene_brief = (
+            f"{distinct_scenes} distinct wild camera scenes across {max(1, len(contributing_candidates))} video(s): "
+            + (", ".join(brief_parts) if brief_parts else "natural wild habitat & close-up behavior")
+        )
         if distinct_behaviors < min_behaviors:
             self.db.add_log(
                 "WARNING",
@@ -861,10 +926,11 @@ class StudioWorker:
             cost_tracker=cost_tracker,
         )
         gen_params = inspect.signature(self.script_tts_engine.generate_script).parameters
-        if "available_behaviors" in gen_params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in gen_params.values()
-        ):
+        has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in gen_params.values())
+        if "available_behaviors" in gen_params or has_varkw:
             script_kwargs["available_behaviors"] = available_behaviors
+        if "visual_scene_brief" in gen_params or has_varkw:
+            script_kwargs["visual_scene_brief"] = visual_scene_brief
         script = await self.script_tts_engine.generate_script(species, **script_kwargs)
 
         # 4. Audio-First Step B: 1-Call Gemini TTS -> Local Kokoro-82M / Edge-TTS Fallback -> -14 LUFS

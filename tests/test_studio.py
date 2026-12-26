@@ -2710,20 +2710,21 @@ def test_rich_behavior_queries_vision_prioritization_and_audio_stream_picker(tmp
     )
     assert audio_picked == ("https://cdn/a.m4a", "m4a", "UA")
 
-    # 5. Script prompt celebrates wild behaviors and adds natural bird-call lead-in when showcase available
+    # 5. Script prompt celebrates ONLY behaviors actually captured in footage & adds vocalization lead-in when available
     db = DatabaseManager(tmp_path / "script_behav.db")
     db.initialize()
     qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
     eng = ScriptTTSEngine(db=db, quota_guard=qg)
     prompt = eng._build_script_prompt(
-        {"common_name": "Common Nightingale", "scientific_name": "Luscinia megarhynchos", "category": "songbird"},
+        {"common_name": "Superb Lyrebird", "scientific_name": "Menura novaehollandiae", "category": "songbird"},
         hook_archetype=("sensory_immersion", "Drop into sound."),
         cta_angle=("wonder_invite", "Invite like & subscribe."),
         target_duration_sec=65.0,
         has_vocalization_showcase=True,
+        available_behaviors=("singing_calling", "nest_building", "courtship_dance"),
     )
-    assert "nest building" in prompt.lower()
-    assert "courtship dances" in prompt.lower()
+    assert "building a nest" in prompt.lower()
+    assert "courtship dance" in prompt.lower()
     assert "NATURAL BIRD-CALL SHOWCASE ENDING" in prompt
 
 
@@ -4047,6 +4048,345 @@ def test_strict_pure_bird_vocalization_species_gate_bgm_block_and_ai_audit(
     assert "if(between(t,10.000,14.400),0.0," in cmd_str
     assert ",0.10,1.0)" not in cmd_str
     assert ",0.03,1.0)" not in cmd_str
+
+
+def test_dynamic_multi_action_anti_monotony_and_pretriage_negation_guard(tmp_path: Path) -> None:
+    """Verify negated AI triage fix, 12s tripod cap, active-first downloads, dynamic shot pacing, and worker dynamism gate."""
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    from app.species_manager import SpeciesManager
+    from app.subtitle_engine import AlignedSegment
+    from app.video_renderer import (
+        DownloadedClipSegment,
+        plan_visual_shots_with_reserve,
+        pop_fresh_reserve_span,
+    )
+    from app.vision_judge import (
+        AccumulationResult,
+        EvaluatedCandidate,
+        cap_monotonous_candidate_clips,
+        is_frame_pair_static_or_ken_burns,
+    )
+    from app.worker import StudioWorker
+    from app.youtube_scout import select_clips_for_download
+
+    # 1. Pre-download triage NEVER blacklists authentic wild video whose reason says "without AI artifacts"
+    tri = VisionJudge.parse_pretriage_payload(
+        {
+            "videos": [
+                {
+                    "video": 1,
+                    "pass": True,
+                    "is_ai_or_cgi": False,
+                    "is_wrong_species_or_owl": False,
+                    "is_static_or_text_heavy": False,
+                    "reason": "Authentic real-camera wild footage of Pied Kingfisher without heavy text or AI artifacts.",
+                },
+                {
+                    "video": 2,
+                    "pass": False,
+                    "is_ai_or_cgi": True,
+                    "reason": "Waxy synthetic Sora AI bird video",
+                },
+            ]
+        },
+        ["goodVid1", "aiVid2"],
+    )
+    assert tri["goodVid1"].passed is True and tri["goodVid1"].is_ai_or_cgi is False
+    assert tri["aiVid2"].passed is False and tri["aiVid2"].is_ai_or_cgi is True
+
+    # 2. Monotonous 1-scene tripod video capped tightly to <= 12.5s (no longer allowed to supply 22-44s!)
+    tripod_clips = [UsableClip("vTripod", "https://yt/vTripod", 240.0, 10.0, 210.0, "habitat_life", 8.5)]
+    capped_tripod = cap_monotonous_candidate_clips(tripod_clips, distinct_scene_count=1, max_per_scene_sec=12.0)
+    assert sum(c.duration for c in capped_tripod) <= 12.5
+
+    # 3. select_clips_for_download prioritizes active behaviors and caps passive perching clips
+    active_c = [
+        UsableClip("vAct1", "https://yt/a1", 200.0, 0.0, 20.0, "foraging_ecology", 9.0, ("hunting_foraging",)),
+        UsableClip("vAct2", "https://yt/a2", 200.0, 0.0, 20.0, "hook_behavior", 9.0, ("flight_soaring",)),
+        UsableClip("vAct3", "https://yt/a3", 200.0, 0.0, 20.0, "social_courtship", 9.0, ("courtship_dance",)),
+    ]
+    idle_c = [
+        UsableClip(f"vIdle{i}", f"https://yt/i{i}", 200.0, 0.0, 30.0, "habitat_life", 7.0, ())
+        for i in range(4)
+    ]
+    dl_picked = select_clips_for_download([*idle_c, *active_c], max_total_sec=120.0)
+    active_dur = sum(c.duration for c in dl_picked if c.behavior_highlights)
+    idle_dur = sum(c.duration for c in dl_picked if not c.behavior_highlights)
+    assert active_dur >= 58.0
+    assert idle_dur <= 36.0  # <= ~25-30% of budget rather than filling all 60s remaining with perching
+
+    # 4. Dynamic shot planner rotates scenes/videos/behaviors, avoids back-to-back idle, and uses snappy 2.8-4.2s cuts
+    files = []
+    for k in range(5):
+        fp = tmp_path / f"dyn_{k}.mp4"
+        fp.write_bytes(b"0")
+        files.append(fp)
+
+    dyn_clips = [
+        DownloadedClipSegment(files[0], "vidFly", "hook_behavior", 9.2, 0.0, 22.0, 0.0, 22.0, ("flight_soaring",), False, False, 0),
+        DownloadedClipSegment(files[1], "vidHunt", "foraging_ecology", 9.3, 0.0, 22.0, 0.0, 22.0, ("hunting_foraging",), False, False, 1),
+        DownloadedClipSegment(files[2], "vidNest", "social_courtship", 9.1, 0.0, 22.0, 0.0, 22.0, ("feeding_chicks",), False, False, 2),
+        DownloadedClipSegment(files[3], "vidDance", "social_courtship", 9.0, 0.0, 22.0, 0.0, 22.0, ("courtship_dance",), False, False, 3),
+        DownloadedClipSegment(files[4], "vidPerch", "habitat_life", 7.0, 0.0, 40.0, 0.0, 40.0, (), False, False, 4),
+    ]
+    segs = [
+        AlignedSegment("hook_behavior", "The bird hovers and dives.", 0.0, 8.0),
+        AlignedSegment("habitat_life", "It lives along wild rivers.", 8.0, 16.0),
+        AlignedSegment("physical_detail", "Sharp plumage and keen eyes.", 16.0, 24.0),
+        AlignedSegment("social_courtship", "Mates dance and feed hungry chicks.", 24.0, 32.0),
+        AlignedSegment("foraging_ecology", "It plunges to catch shimmering fish.", 32.0, 40.0),
+        AlignedSegment("closing_shot", "Like and subscribe for wild birds.", 40.0, 48.0),
+    ]
+    planned, reserve = plan_visual_shots_with_reserve(segs, dyn_clips, scene_cuts_by_file={})
+    assert len(planned) >= 11  # snappy 2.8-4.2s cuts across 48s
+    used_behs = {b for p in planned for b in p.clip.behavior_highlights}
+    assert len(used_behs) >= 4
+    # Idle perching never dominates and never appears back-to-back
+    for a, b in zip(planned, planned[1:]):
+        assert not (not a.clip.behavior_highlights and not b.clip.behavior_highlights)
+        assert (a.clip.video_id, a.clip.scene_cluster_id) != (b.clip.video_id, b.clip.scene_cluster_id)
+
+    # pop_fresh_reserve_span prefers active behavior clips over idle perching
+    pop_res = pop_fresh_reserve_span(
+        list(reserve),
+        3.5,
+        avoid_scene_keys=[("vidPerch", 4)],
+    )
+    assert pop_res is not None and bool(pop_res[0].behavior_highlights)
+
+    # 5. Localized small-bird motion against calm blue sky (p99 > 9) is NOT falsely rejected as frozen_still_photo
+    sky_a = Image.new("RGB", (240, 240), (130, 185, 235))
+    sky_b = Image.new("RGB", (240, 240), (130, 185, 235))
+    ImageDraw.Draw(sky_a).ellipse([(100, 100), (124, 118)], fill=(25, 25, 25))
+    ImageDraw.Draw(sky_b).ellipse([(116, 100), (140, 118)], fill=(25, 25, 25))
+    pa, pb = tmp_path / "sky_a.jpg", tmp_path / "sky_b.jpg"
+    sky_a.save(pa, quality=92)
+    sky_b.save(pb, quality=92)
+    assert is_frame_pair_static_or_ken_burns(pa, pb) == (False, "")
+
+    # 6. Worker skips monotonous 1-behavior / 2-scene perching-only footage AND relaxes min duration to 45s on top-up!
+    db = DatabaseManager(tmp_path / "dyn_worker.db")
+    db.initialize()
+    db.add_species_batch([("Pied Kingfisher", "Ceryle rudis", "exotic")])
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    sm = SpeciesManager(db, qg)
+    species = sm.pick_next_species()
+    assert species is not None
+    judge = VisionJudge(db=db, quota_guard=qg)
+
+    seen_min_durs: list[Optional[float]] = []
+
+    class _BoringScout:
+        async def scout_and_judge_species(self, *, min_source_duration_override=None, **_kw):
+            seen_min_durs.append(min_source_duration_override)
+            idx = len(seen_min_durs)
+            vid = f"boring_{idx}"
+            cand = EvaluatedCandidate(
+                index=1,
+                video_id=vid,
+                video_url=f"https://yt/{vid}",
+                title="Bird Sitting Still",
+                duration_sec=200.0,
+                grid_path=pa,
+                grid_web_url="/temp/g.jpg",
+                clean_percentage=90.0,
+                usable_seconds=40.0,
+                reject_reasons=[],
+                usable_clips=[UsableClip(vid, f"https://yt/{vid}", 200.0, 0.0, 40.0, "habitat_life", 7.0)],
+                verdict="accepted",
+                vision_model_used="test",
+                accepted=True,
+                distinct_scene_count=1,
+            )
+            return AccumulationResult(True, 90.0, 40.0, [cand], [cand], ["test"], "ok")
+
+        async def download_approved_sections(self, clips, job_dir, **_kw):
+            vid = clips[0].video_id
+            fp = Path(job_dir) / f"{vid}.mp4"
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(b"0")
+            # Only 1 scene cluster per video and ZERO active behaviors (100% passive perching)
+            return [
+                DownloadedClipSegment(fp, vid, "habitat_life", 7.0, 0.0, 35.0, 0.0, 35.0, (), False, False, 0)
+            ]
+
+    async def _keep_scrub(*, downloaded_clips, **_kw):
+        return list(downloaded_clips)
+
+    judge.scrub_downloaded_clips = _keep_scrub  # type: ignore[method-assign]
+
+    worker = StudioWorker(
+        db=db,
+        quota_guard=qg,
+        species_manager=SpeciesManager(db, qg),
+        youtube_scout=_BoringScout(),  # type: ignore[arg-type]
+        vision_judge=judge,
+        script_tts_engine=SimpleNamespace(),  # type: ignore[arg-type]
+        subtitle_engine=SimpleNamespace(),  # type: ignore[arg-type]
+        video_renderer=SimpleNamespace(width=1080, height=1920, encoder=SimpleNamespace(badge="TEST", codec="libx264")),  # type: ignore[arg-type]
+    )
+    asyncio.run(worker._process_single_species(species))
+    # Round 1 uses default 150s (None override), top-up rounds 2..4 unlock 45s action clips!
+    assert seen_min_durs[0] is None
+    assert len(seen_min_durs) == 4 and all(d == 45.0 for d in seen_min_durs[1:])
+    conn = db._connect()
+    try:
+        row = conn.execute("SELECT status, error_note FROM species WHERE id = ?", (species["id"],)).fetchone()
+        assert row["status"] == "skipped_low_footage"
+        assert "distinct active behaviors" in str(row["error_note"])
+    finally:
+        conn.close()
+
+
+def test_flexible_educational_script_blocks_phantom_dance_and_matches_visuals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify flexible 6-beat educational scriptwriter removes social_courtship bias and rewrites unseen 'dance' leaks."""
+    import app.script_tts_engine as script_mod
+    from app.aivene_client import AiveneResponse, _AiveneUsageMetadata
+    from app.script_tts_engine import (
+        STORY_ANGLES,
+        ScriptTTSEngine,
+        detect_unseen_dance_leak,
+        is_courtship_dancing_species,
+    )
+
+    # 0. Species-level dancing gate: ONLY true courtship-dancing bird species are allowed to mention 'dance'!
+    for dancer in (
+        {"common_name": "Greater Bird-of-Paradise", "scientific_name": "Paradisaea apoda", "category": "exotic"},
+        {"common_name": "Superb Lyrebird", "scientific_name": "Menura novaehollandiae", "category": "songbird"},
+        {"common_name": "Red-capped Manakin", "scientific_name": "Ceratopipra mentalis", "category": "songbird"},
+        {"common_name": "Satin Bowerbird", "scientific_name": "Ptilonorhynchus violaceus", "category": "songbird"},
+        {"common_name": "Andean Cock-of-the-Rock", "scientific_name": "Rupicola peruvianus", "category": "exotic"},
+        {"common_name": "Sandhill Crane", "scientific_name": "Antigone canadensis", "category": "wader"},
+        {"common_name": "Blue-footed Booby", "scientific_name": "Sula nebouxii", "category": "seabird"},
+        {"common_name": "Great Crested Grebe", "scientific_name": "Podiceps cristatus", "category": "waterfowl"},
+        {"common_name": "Greater Flamingo", "scientific_name": "Phoenicopterus roseus", "category": "wader"},
+        {"common_name": "Wandering Albatross", "scientific_name": "Diomedea exulans", "category": "seabird"},
+    ):
+        assert is_courtship_dancing_species(dancer) is True, f"Expected dancer: {dancer}"
+
+    for non_dancer in (
+        {"common_name": "Pied Kingfisher", "scientific_name": "Ceryle rudis", "category": "exotic"},
+        {"common_name": "Australian King Parrot", "scientific_name": "Alisterus scapularis", "category": "parrot"},
+        {"common_name": "Common Nightingale", "scientific_name": "Luscinia megarhynchos", "category": "songbird"},
+        {"common_name": "European Goldfinch", "scientific_name": "Carduelis carduelis", "category": "songbird"},
+        {"common_name": "Bald Eagle", "scientific_name": "Haliaeetus leucocephalus", "category": "raptor"},
+        {"common_name": "Mandarin Duck", "scientific_name": "Aix galericulata", "category": "waterfowl"},
+        {"common_name": "White Stork", "scientific_name": "Ciconia ciconia", "category": "wader"},
+        {"common_name": "Atlantic Puffin", "scientific_name": "Fratercula arctica", "category": "seabird"},
+    ):
+        assert is_courtship_dancing_species(non_dancer) is False, f"Expected non-dancer: {non_dancer}"
+        # Even if Vision mistakenly tagged courtship_dance on a non-dancer, dance leak is STILL blocked!
+        assert detect_unseen_dance_leak(["The male dances proudly."], ["courtship_dance"], species=non_dancer) is True
+
+    # Real dancing species WITH courtship_dance footage IS allowed to mention dancing!
+    bop = {"common_name": "Greater Bird-of-Paradise", "scientific_name": "Paradisaea apoda", "category": "exotic"}
+    assert detect_unseen_dance_leak(["The male dances on a high branch."], ["courtship_dance"], species=bop) is False
+    # Real dancing species WITHOUT courtship_dance footage stays grounded to visible footage!
+    assert detect_unseen_dance_leak(["The male dances on a high branch."], ["flight_soaring"], species=bop) is True
+
+    db = DatabaseManager(tmp_path / "flex_script.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    eng = ScriptTTSEngine(db=db, quota_guard=qg)
+
+    assert len(STORY_ANGLES) >= 5
+    # Rotating educational angles never repeat back-to-back
+    angles = [eng._pick_story_angle()[0] for _ in range(8)]
+    for a, b in zip(angles, angles[1:]):
+        assert a != b
+
+    sp = {"common_name": "Pied Kingfisher", "scientific_name": "Ceryle rudis", "category": "exotic"}
+
+    # 1. When courtship_dance is NOT in captured footage, prompt hides 'social_courtship' slot & explicitly bans 'dance'
+    p_no_dance = eng._build_script_prompt(
+        sp,
+        hook_archetype=("shocking_stat", "Open with a striking fact."),
+        cta_angle=("wonder_invite", "Invite like & subscribe."),
+        target_duration_sec=60.0,
+        available_behaviors=("flight_soaring", "hunting_foraging"),
+        visual_scene_brief="5 distinct wild camera scenes: flying/soaring (22s), hunting/foraging (28s)",
+    )
+    assert "social_courtship" not in p_no_dance
+    assert '"beat": 4' in p_no_dance
+    assert "NEVER use the words 'dance'" in p_no_dance
+    assert "hunting/foraging (28s)" in p_no_dance
+
+    # 2. detect_unseen_dance_leak catches phantom dance unless courtship_dance is actually present
+    assert detect_unseen_dance_leak(["The male dances proudly near the reeds."], ["flight_soaring"]) is True
+    assert detect_unseen_dance_leak(["The male dances proudly near the reeds."], ["courtship_dance"]) is False
+    assert detect_unseen_dance_leak(["Its specialized eyes adjust instantly for water refraction."], ["flight_soaring"]) is False
+
+    # 3. Auto-rewrite guard: if draft 1 leaks 'dances', generate_script() rewrites automatically & returns 0 'dance'
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("AIVENE_API_KEY", "test-key-123")
+    calls: list[str] = []
+
+    def _fake_llm(*, prompt: str, **_kw):
+        calls.append(prompt)
+        if len(calls) == 1:
+            # Draft 1 mistakenly includes phantom 'dances' on beat 4
+            out = {
+                "title": "How the Pied Kingfisher Hovers",
+                "thumbnail_hook": "Hovers Without Any Wind",
+                "video_hook": "Master of Mid-Air Hovering",
+                "cta_overlay": "Like & Subscribe for Wild Birds",
+                "description": "Wild pied kingfisher biology. #PiedKingfisher #Birds #Wildlife #Nature #Shorts",
+                "segments": [
+                    {"beat": 1, "text": "Suspended in empty air, a pied kingfisher tracks fish far below the surface."},
+                    {"beat": 2, "text": "Unlike smaller kingfishers, it hunts far from branches by flapping steadily in place."},
+                    {"beat": 3, "text": "Its polarized vision cuts through surface glare so hidden prey cannot escape."},
+                    {"beat": 4, "text": "Near the river reeds, the male dances wildly to impress a watching mate."},
+                    {"beat": 5, "text": "Folding both wings tight, it plunges straight down and grabs a small fish."},
+                    {"beat": 6, "text": "Tap like if this aerial hunter amazed you, and subscribe for more wild birds."},
+                ],
+            }
+        else:
+            assert "CRITICAL CORRECTION REQUIRED" in prompt
+            out = {
+                "title": "How the Pied Kingfisher Hovers",
+                "thumbnail_hook": "Hovers Without Any Wind",
+                "video_hook": "Master of Mid-Air Hovering",
+                "cta_overlay": "Like & Subscribe for Wild Birds",
+                "description": "Wild pied kingfisher biology. #PiedKingfisher #Birds #Wildlife #Nature #Shorts",
+                "segments": [
+                    {"beat": 1, "text": "Suspended in empty air, a pied kingfisher tracks fish far below the surface."},
+                    {"beat": 2, "text": "Unlike smaller kingfishers, it hunts far from branches by flapping steadily in place."},
+                    {"beat": 3, "text": "Its polarized vision cuts through surface glare so hidden prey cannot escape."},
+                    {"beat": 4, "text": "Adults even recruit grown offspring as helpers to feed hungry chicks inside riverside burrows."},
+                    {"beat": 5, "text": "Folding both wings tight, it plunges straight down and grabs a small fish."},
+                    {"beat": 6, "text": "Tap like if this aerial hunter amazed you, and subscribe for more wild birds."},
+                ],
+            }
+        resp = AiveneResponse(
+            text=json.dumps(out),
+            model_id="qwen3.7-flash",
+            usage_metadata=_AiveneUsageMetadata(1000, 0, 200),
+            raw_json={},
+        )
+        return out, resp, "qwen3.7-flash"
+
+    monkeypatch.setattr(script_mod, "call_aivene_json_sync", _fake_llm)
+    result = asyncio.run(
+        eng.generate_script(
+            sp,
+            target_duration_sec=58.0,
+            available_behaviors=("flight_soaring", "hunting_foraging"),
+            visual_scene_brief="5 scenes: flying/soaring (20s), hunting/foraging (26s)",
+        )
+    )
+    assert len(calls) == 2
+    assert len(result.segments) == 6
+    assert [s.action_tag for s in result.segments] == list(ACTION_TAGS)
+    assert detect_unseen_dance_leak([s.text for s in result.segments], ["flight_soaring", "hunting_foraging"]) is False
+    assert "helpers" in result.segments[3].text
+
+
 
 
 

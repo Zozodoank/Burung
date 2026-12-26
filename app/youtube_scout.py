@@ -473,7 +473,9 @@ def select_clips_for_download(
         return []
 
     total_all = sum(c.duration for c in valid)
-    if total_all <= max_total_sec + 10.0:
+    has_active_beh = any(bool(c.behavior_highlights) for c in valid)
+    active_all_dur = sum(c.duration for c in valid if c.behavior_highlights)
+    if total_all <= max_total_sec + 10.0 and (not has_active_beh or active_all_dur < 35.0):
         return list(valid)
 
     # Break very long monolithic spans (e.g. 500s continuous doc) into evenly distributed slices across timeline
@@ -550,19 +552,19 @@ def select_clips_for_download(
         else:
             idle_buckets.setdefault(clip.action_tag, []).append(clip)
 
-    def _drain(buckets: dict[str, list[UsableClip]]) -> None:
+    def _drain(buckets: dict[str, list[UsableClip]], budget_cap: float) -> None:
         nonlocal accum
         tag_keys = list(buckets.keys())
-        while tag_keys and accum < max_total_sec:
+        while tag_keys and accum < budget_cap:
             next_keys: list[str] = []
             for tag in tag_keys:
-                if accum >= max_total_sec:
+                if accum >= budget_cap:
                     break
                 q = buckets[tag]
                 if not q:
                     continue
                 cand = q.pop(0)
-                rem = max_total_sec - accum
+                rem = budget_cap - accum
                 if cand.duration <= rem + 6.0:
                     selected.append(cand)
                     accum += cand.duration
@@ -584,8 +586,14 @@ def select_clips_for_download(
                     next_keys.append(tag)
             tag_keys = next_keys
 
-    _drain(active_buckets)
-    _drain(idle_buckets)
+    _drain(active_buckets, max_total_sec)
+    # When active behaviors already supply solid footage, cap passive perching downloads to <= 25% of budget
+    idle_cap = (
+        min(max_total_sec, accum + max(18.0, max_total_sec * 0.25))
+        if active_buckets and accum >= 35.0
+        else max_total_sec
+    )
+    _drain(idle_buckets, idle_cap)
 
     selected.sort(key=lambda c: (c.video_id, c.start_sec))
     return selected
@@ -922,15 +930,26 @@ class YouTubeScout:
 
     @staticmethod
     def build_queries(species: dict[str, Any], *, include_extended: bool = False) -> list[str]:
+        from app.script_tts_engine import is_courtship_dancing_species
+
         common = str(species["common_name"]).strip()
         scientific = str(species["scientific_name"]).strip()
         cat = str(species.get("category") or "").strip().lower()
+        can_dance = is_courtship_dancing_species(species)
         if cat == "raptor":
             behavior_q = f"{common} catching prey flight nesting chicks wild"
         elif cat in ("seabird", "wader", "waterfowl"):
-            behavior_q = f"{common} colony nesting feeding chicks flying wild"
+            behavior_q = (
+                f"{common} courtship dance colony nesting feeding chicks wild"
+                if can_dance
+                else f"{common} colony nesting feeding chicks flying wild"
+            )
         elif cat in ("songbird", "parrot", "exotic"):
-            behavior_q = f"{common} singing courtship dance nesting chicks wild"
+            behavior_q = (
+                f"{common} singing courtship dance nesting chicks wild"
+                if can_dance
+                else f"{common} singing courtship display nesting chicks wild"
+            )
         else:
             behavior_q = f"{common} wild behavior nature"
         base = [
@@ -941,11 +960,15 @@ class YouTubeScout:
         if include_extended:
             from app.vocalization_engine import is_vocal_showcase_eligible_species
 
-            ext_beh = (
-                f"{common} singing calling mating dance nesting 4k"
-                if is_vocal_showcase_eligible_species(species)
-                else f"{common} flying foraging mating dance nesting 4k"
-            )
+            can_sing = is_vocal_showcase_eligible_species(species)
+            if can_sing and can_dance:
+                ext_beh = f"{common} singing courtship dance nesting 4k"
+            elif can_sing:
+                ext_beh = f"{common} singing calling foraging nesting 4k"
+            elif can_dance:
+                ext_beh = f"{common} courtship dance mating display nesting 4k"
+            else:
+                ext_beh = f"{common} flying foraging nesting chicks 4k"
             base.extend(
                 [
                     f"{common} BBC Earth National Geographic wild",
@@ -1390,6 +1413,7 @@ class YouTubeScout:
         target_clean_sec_override: Optional[float] = None,
         include_extended_queries: bool = False,
         max_candidates_override: Optional[int] = None,
+        min_source_duration_override: Optional[float] = None,
     ) -> AccumulationResult:
         """Stage 1: Search YouTube, sample 9:16 grids, phash dedup, and accumulate candidates (supports multi-round top-up)."""
         all_queries = list(self.build_queries(species, include_extended=include_extended_queries))
@@ -1426,7 +1450,11 @@ class YouTubeScout:
             else vision_judge.max_candidates_per_species
         )
         target_hd_pool = max_candidates + 1
-        min_source_dur = float(getattr(vision_judge, "min_source_video_duration_sec", 150.0))
+        min_source_dur = (
+            max(35.0, float(min_source_duration_override))
+            if min_source_duration_override is not None
+            else float(getattr(vision_judge, "min_source_video_duration_sec", 150.0))
+        )
         max_source_dur = float(getattr(vision_judge, "max_source_video_duration_sec", 900.0))
         effective_target_sec = (
             max(20.0, float(target_clean_sec_override))
@@ -1645,7 +1673,7 @@ class YouTubeScout:
             cand_scene_count, _ = await asyncio.to_thread(
                 cluster_visual_scenes,
                 [fp for _, fp in frames],
-                similarity_threshold=0.86,
+                similarity_threshold=0.78,
             )
 
             grid_path = job_dir / f"grid_{cand.video_id}.jpg"

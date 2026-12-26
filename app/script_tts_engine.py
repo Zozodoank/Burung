@@ -80,9 +80,104 @@ HOOK_ARCHETYPES: tuple[tuple[str, str], ...] = (
     ),
     (
         "high_stakes_moment",
-        "Open right in the middle of a decisive split-second survival, hunting, or courtship moment in nature.",
+        "Open right in the middle of a decisive split-second survival, hunting, flight, or wild instinct moment visible on screen.",
     ),
 )
+
+# 6 rotating educational storytelling lenses so narration feels fresh, flexible & genuinely informative (never a stiff template)
+STORY_ANGLES: tuple[tuple[str, str], ...] = (
+    (
+        "biomechanics_adaptation",
+        "Explain the natural engineering behind what viewers see — how beak shape, wing geometry, eyesight, talons, or feathers solve real physics challenges.",
+    ),
+    (
+        "ecological_role",
+        "Teach why this bird's daily actions matter to its ecosystem — balancing prey, dispersing seeds, shaping habitats, and surviving seasonal pressures.",
+    ),
+    (
+        "hidden_intelligence",
+        "Highlight surprising wild intelligence, sensory awareness, memory, social coordination, or clever problem-solving reflected in the footage.",
+    ),
+    (
+        "evolutionary_edge",
+        "Reveal why evolution sculpted this species' distinct colors, structure, and instincts to thrive where other birds struggle.",
+    ),
+    (
+        "field_observer_flow",
+        "Narrate like a passionate field biologist watching live — warm, conversational, curious, weaving concrete biological facts seamlessly across the scenes.",
+    ),
+    (
+        "survival_physics",
+        "Break down a fascinating real-world challenge (energy budget, water refraction, wind currents, predators, or scarce food) and how this bird beats it.",
+    ),
+)
+
+_DANCE_WORD_RE = re.compile(r"\b(?:courtship\s+|mating\s+)?danc(?:e|es|ed|ing)\b", re.IGNORECASE)
+
+# Only wild bird families/species that genuinely perform real courtship dances in nature.
+# Parrots, kingfishers, raptors, ducks, geese, swans, storks, herons, pelicans, songbirds like robins/tits/goldfinches/nightingales
+# do NOT perform courtship dances — 'dance' is strictly forbidden for non-dancing species!
+_COURTSHIP_DANCING_NAME_RE = re.compile(
+    r"\b(?:"
+    r"bird[- ]of[- ]paradise|birds[- ]of[- ]paradise|riflebird|parotia|sicklebill|astrapia|manucode|"
+    r"manakin|bowerbird|lyrebird|cock[- ]of[- ]the[- ]rock|umbrellabird|"
+    r"crane|grebe|boob(?:y|ies)|albatross(?:es)?|flamingo|"
+    r"widowbird|whydah|kagu|woodcock"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_COURTSHIP_DANCING_GENUS_RE = re.compile(
+    r"\b(?:"
+    # Birds-of-Paradise (Paradisaeidae)
+    r"paradisaea|diphyllodes|lophorina|pteridophora|parotia|cicinnurus|ptiloris|seleucidis|astrapia|epimachus|semioptera|"
+    # Manakins (Pipridae), Bowerbirds (Ptilonorhynchidae), Lyrebirds (Menuridae), Cotingidae lek dancers
+    r"ceratopipra|pipra|chiroxiphia|manacus|machaeropterus|"
+    r"ptilonorhynchus|amblyornis|sericulus|chlamydera|"
+    r"menura|rupicola|cephalopterus|"
+    # Cranes (Gruidae), Grebes (Podicipedidae), Boobies (Sulidae), Albatrosses (Diomedeidae), Flamingos (Phoenicopteridae)
+    r"grus|balearica|antigone|anthropoides|leucogeranus|"
+    r"podiceps|aechmophorus|sula|diomedea|thalassarche|phoebastria|phoebetria|"
+    r"phoenicopterus|phoeniconaias|phoenicoparrus|"
+    # Widowbirds, Whydahs, Kagu, Ruff, Woodcock
+    r"euplectes|vidua|rhynochetos|scolopax|calidris\s+pugnax"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_courtship_dancing_species(species: Optional[dict[str, Any]]) -> bool:
+    """Return True ONLY for wild bird species that biologically perform real courtship dances."""
+    if not isinstance(species, dict):
+        return False
+    common = str(species.get("common_name") or "").strip()
+    sci = str(species.get("scientific_name") or "").strip()
+    if common and _COURTSHIP_DANCING_NAME_RE.search(common):
+        return True
+    if sci and _COURTSHIP_DANCING_GENUS_RE.search(sci):
+        return True
+    return False
+
+
+def detect_unseen_dance_leak(
+    texts: Sequence[str],
+    available_behaviors: Sequence[str],
+    species: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Return True if script mentions 'dance/dancing' for a non-dancing species OR when no dancing is in the footage."""
+    combined = " ".join(str(t or "") for t in texts)
+    if not _DANCE_WORD_RE.search(combined):
+        return False
+    # Hard ornithological rule: non-dancing birds NEVER get 'dance' in narration, even if Vision mislabeled a clip!
+    if species is not None and not is_courtship_dancing_species(species):
+        return True
+    avail_set = {str(b).strip().lower() for b in (available_behaviors or ()) if str(b).strip()}
+    if "courtship_dance" in avail_set:
+        return False
+    # For genuine dancing species with empty available_behaviors (generic mode), allow; otherwise require visual match
+    if species is not None and is_courtship_dancing_species(species) and not avail_set:
+        return False
+    return True
 
 # 6 rotating Like & Subscribe CTA angles so closing calls-to-action feel organic, never repetitive
 CTA_ANGLES: tuple[tuple[str, str], ...] = (
@@ -258,6 +353,7 @@ class ScriptTTSEngine:
         self._kokoro_instance: Any = None
         self._last_hook_style: Optional[str] = None
         self._last_cta_style: Optional[str] = None
+        self._last_story_angle: Optional[str] = None
 
     def _pick_dynamic_styles(self) -> tuple[tuple[str, str], tuple[str, str]]:
         """Choose fresh hook & CTA archetypes that do not repeat the immediately preceding job."""
@@ -269,6 +365,13 @@ class ScriptTTSEngine:
         self._last_cta_style = chosen_cta[0]
         return chosen_hook, chosen_cta
 
+    def _pick_story_angle(self) -> tuple[str, str]:
+        """Choose a fresh educational storytelling lens that does not repeat the previous job."""
+        pool = [s for s in STORY_ANGLES if s[0] != self._last_story_angle] or list(STORY_ANGLES)
+        chosen = random.choice(pool)
+        self._last_story_angle = chosen[0]
+        return chosen
+
     def _build_script_prompt(
         self,
         species: dict[str, Any],
@@ -278,18 +381,18 @@ class ScriptTTSEngine:
         target_duration_sec: float = 80.0,
         has_vocalization_showcase: bool = False,
         available_behaviors: Sequence[str] = (),
+        story_angle: Optional[tuple[str, str]] = None,
+        visual_scene_brief: str = "",
     ) -> str:
-        acts_spec = "\n".join(
-            f"  {i + 1}. {tag}" for i, tag in enumerate(ACTION_TAGS)
-        )
         hook_name, hook_guide = hook_archetype
         cta_name, cta_guide = cta_angle
+        angle_name, angle_guide = story_angle or STORY_ANGLES[0]
         dur = max(45.0, min(90.0, float(target_duration_sec)))
         min_words, max_words, min_seg_words, max_seg_words = compute_script_word_budget(dur)
         dur_low = max(42, int(round(dur - 4.0)))
         dur_high = min(90, int(round(dur + 4.0)))
         vocal_ending_note = (
-            f"- NATURAL BIRD-CALL SHOWCASE ENDING: Just before the final Like & Subscribe CTA sentence in segment 6 ('closing_shot'), "
+            f"- NATURAL BIRD-CALL SHOWCASE ENDING: Just before the final Like & Subscribe CTA sentence in beat 6, "
             f"write a short evocative lead-in sentence inviting viewers to listen to the real wild call of {species['common_name']} "
             f"(e.g., 'Now pause and listen closely to its unmistakable voice in the wild.'), followed by a period and then the separate final Like & Subscribe CTA sentence. "
             f"(Our editor will insert pure natural bird song audio between those two sentences with zero voice-over!)\n"
@@ -297,60 +400,113 @@ class ScriptTTSEngine:
             else ""
         )
         behavior_plain = {
-            "singing_calling": "singing / calling",
-            "hunting_foraging": "hunting / foraging for food",
-            "flight_soaring": "flying / soaring",
-            "nest_building": "building a nest",
-            "nest_eggs": "incubating eggs at the nest",
-            "feeding_chicks": "feeding chicks or a mate",
-            "colony_flocking": "gathering in a colony / flock",
-            "courtship_dance": "courtship dance / display",
-            "territorial_chase": "chasing / driving away rivals or intruders",
-            "bathing_preening": "bathing / preening",
-            "unique_behavior": "a unique remarkable behavior",
+            "singing_calling": ("singing / calling", "sings, calls"),
+            "hunting_foraging": ("hunting / foraging for food", "hunts, dives, probes, forages"),
+            "flight_soaring": ("flying / soaring", "flies, hovers, glides, swoops"),
+            "nest_building": ("building a nest", "weaves, gathers twigs, builds its nest"),
+            "nest_eggs": ("incubating or guarding eggs at the nest", "incubates eggs, guards its nest"),
+            "feeding_chicks": ("feeding chicks or a mate", "feeds its chicks, raises young"),
+            "colony_flocking": ("gathering in a colony / flock", "gathers in flocks, coordinates in colonies"),
+            "courtship_dance": ("courtship dance / display", "displays, performs a courtship dance"),
+            "territorial_chase": ("chasing / driving away rivals or intruders", "chases rivals, defends territory"),
+            "bathing_preening": ("bathing / preening feathers", "bathes, splashes, preens its feathers"),
+            "unique_behavior": ("a remarkable wild survival behavior", "adapts, uses clever survival tactics"),
         }
-        shown = [behavior_plain[b] for b in available_behaviors if b in behavior_plain]
-        footage_match_note = (
-            f"FOOTAGE-MATCHED STORYTELLING (our editor cuts the picture to follow your words):\n"
-            f"- The verified footage we actually have shows this bird: {'; '.join(shown)}.\n"
-            f"- Narrate these real behaviors in DIFFERENT segments, one main behavior per segment (hook_behavior should use the most dramatic one), "
-            f"using plain clear verbs (e.g. sings, hunts, flies, builds its nest, feeds its chicks, gathers in colonies, dances, chases rivals) "
-            f"so each spoken line matches what viewers see on screen at that moment.\n"
-            f"- Do NOT claim the viewer is watching behaviors that are not in that list.\n\n"
-            if shown
+        can_dance_species = is_courtship_dancing_species(species)
+        norm_avail = [
+            str(b).strip().lower()
+            for b in (available_behaviors or ())
+            if str(b).strip() in behavior_plain
+            and (can_dance_species or str(b).strip().lower() != "courtship_dance")
+        ]
+        has_dance_visual = can_dance_species and ("courtship_dance" in norm_avail)
+        shown_labels = [behavior_plain[b][0] for b in norm_avail]
+        shown_verbs = ", ".join(behavior_plain[b][1] for b in norm_avail)
+
+        if not can_dance_species:
+            dance_rule = (
+                f"- STRICT SPECIES RULE: {species['common_name']} is NOT a courtship-dancing bird species. "
+                "NEVER use the words 'dance', 'dances', 'dancing', or 'courtship dance' anywhere in the narration! "
+                "Only describe real behaviors natural to this species and visible on screen.\n"
+            )
+        elif has_dance_visual:
+            dance_rule = (
+                f"- {species['common_name']} IS a genuine dancing bird species AND courtship display is visible in the footage, "
+                "so you may naturally describe its real courtship dance in ONE beat.\n"
+            )
+        else:
+            dance_rule = (
+                "- STRICT VISUAL GROUNDING: Although this species can display in nature, there is NO dancing in this footage. "
+                "Do NOT use the words 'dance', 'dances', 'dancing', or 'courtship dance' here — narrate the actual behaviors visible on screen.\n"
+            )
+
+        scene_context_line = (
+            f"- Captured visual summary: {visual_scene_brief.strip()}\n"
+            if (visual_scene_brief or "").strip()
             else ""
         )
+        if shown_labels:
+            footage_match_note = (
+                f"VISUAL-GROUNDED FLEXIBLE STORYTELLING (our editor matches each visual cut to your narration):\n"
+                f"{scene_context_line}"
+                f"- Real wild behaviors ACTUALLY visible on screen: {'; '.join(shown_labels)}.\n"
+                f"- Naturally weave these visible behaviors into different beats using crisp, authentic verbs ({shown_verbs}) "
+                f"so what viewers hear matches what they see.\n"
+                f"- For any remaining beats, DO NOT invent unseen behaviors — instead teach genuine, surprising educational facts "
+                f"about {species['common_name']} (anatomy, biomechanics, vision/hearing, diet science, habitat ecology, flight physics, "
+                f"nesting biology, or evolutionary role) that enrich what is on screen!\n"
+                f"{dance_rule}\n"
+            )
+        else:
+            footage_match_note = (
+                f"VISUAL-GROUNDED FLEXIBLE STORYTELLING:\n"
+                f"{scene_context_line}"
+                f"- Anchor every beat in real, accurate biology, habitat ecology, anatomy, foraging strategy, flight, or wild survival facts "
+                f"authentic to {species['common_name']}.\n"
+                f"{dance_rule}\n"
+            )
+
         return (
-            f"You are a master wildlife documentary writer crafting an intimate, captivating, warm "
-            f"BBC Earth / David Attenborough style English narration for a 9:16 vertical mini-documentary.\n"
+            f"You are an engaging, sharp wildlife educator and BBC Earth / Cornell Lab style storyteller crafting a warm, "
+            f"natural English voice-over for a 9:16 vertical mini-documentary.\n"
             f"Species: {species['common_name']} ({species['scientific_name']}, category: {species['category']}).\n\n"
+            f"EDUCATIONAL STORYTELLING LENS (angle: {angle_name}):\n"
+            f"- {angle_guide}\n"
+            f"- Write in a flexible, natural, conversational documentary flow — like ONE cohesive mini-story rather than "
+            f"6 rigid textbook cards. Vary sentence length and transitions smoothly between beats.\n"
+            f"- Teach viewers 3-4 genuinely memorable, biologically accurate facts (how its body or behavior works and WHY it evolved that way).\n\n"
             f"DYNAMIC HOOK DIRECTION (style: {hook_name}):\n"
             f"- {hook_guide}\n"
-            f"- Make the first sentence of segment 1 ('hook_behavior') instantly gripping and specific to {species['common_name']} "
-            f"(avoid generic openings like 'High above the canopy' or 'Meet the...').\n\n"
-            f"VIVID BEHAVIORAL STORYTELLING:\n"
-            f"- Highlight this wild bird's most extraordinary real behaviors across the 6 segments: gathering in colonies/flocks, "
-            f"crafty nest building & guarding eggs, feeding and raising chicks, precision hunting/foraging, breathtaking flight mastery, "
-            f"courtship dances & displays before mates, distinctive wild singing/calling, and unique survival wonders.\n\n"
+            f"- Make Beat 1 instantly intriguing and specific to {species['common_name']} "
+            f"(avoid generic openings like 'High above the canopy', 'Deep within', or 'Meet the...').\n\n"
             f"{footage_match_note}"
+            f"FLEXIBLE 6-BEAT ARC (adapt topics freely to the actual footage — NEVER force rigid topics):\n"
+            f"- Beat 1: Gripping opening hook anchored in the bird's most striking visible action or real biological trait.\n"
+            f"- Beats 2-5: Flow freely across what viewers actually see + fascinating educational insights "
+            f"(habitat context, clever physical engineering, real visible behaviors, foraging/survival science, social or ecological insight). "
+            f"Each beat should add a distinct angle with zero repetition.\n"
+            f"- Beat 6: Memorable closing reflection + a warm, tailored Like & Subscribe CTA sentence.\n\n"
+            f"STYLE & ANTI-CLICHÉ RULES:\n"
+            f"- AVOID overused robotic AI clichés: 'surgical precision', 'deep within', 'eternal bond', 'lifelong bond', "
+            f"'stunning plumage', 'breathtaking aerial mastery', 'masterpiece of nature', 'secret wonders', 'shimmering', "
+            f"'a testament to', 'tapestry', 'symphony'. Use fresh, concrete, vivid everyday wildlife language instead.\n\n"
             f"DYNAMIC LIKE & SUBSCRIBE CTA DIRECTION (style: {cta_name}):\n"
             f"- {cta_guide}\n"
-            f"- Make the final sentence of segment 6 ('closing_shot') a clean, self-contained, warm Like & Subscribe CTA sentence "
+            f"- Make the final sentence of Beat 6 a clean, self-contained, warm Like & Subscribe CTA sentence "
             f"tailored specifically to {species['common_name']}.\n"
             f"{vocal_ending_note}\n"
             f"REQUIREMENTS:\n"
-            f"- Language: English, evocative, biologically accurate, calm and warm storytelling tone.\n"
-            f"- Total word count across all 6 segments MUST be strictly between {min_words} and {max_words} words "
+            f"- Language: English, crisp, warm, educational, biologically accurate.\n"
+            f"- Total word count across all 6 beats MUST be strictly between {min_words} and {max_words} words "
             f"(~{dur_low} to {dur_high} seconds spoken at 95-105 words per minute; DO NOT exceed {max_words} words so video scenes never repeat).\n"
-            f"- Exactly 6 ordered segments, each {min_seg_words} to {max_seg_words} words, matching these exact action_tags in order:\n"
-            f"{acts_spec}\n"
-            f"- Do NOT include stage directions, brackets, bullet markers, or speaker labels in segment text.\n"
+            f"- Exactly 6 ordered beats (beat 1 to beat 6), each {min_seg_words} to {max_seg_words} words.\n"
+            f"- Do NOT include stage directions, brackets, bullet markers, or speaker labels in beat text.\n"
             f"- Also provide these dynamic content-matched fields:\n"
             f"  * title: compelling, natural YouTube Shorts documentary title (under 65 chars, no clickbait all-caps)\n"
-            f"  * thumbnail_hook: a simple, punchy 3 to 6 word curiosity hook placed below the thumbnail title, directly matching the key fact in this script (under 42 chars, e.g. 'Talons Stronger Than Grizzly Claws' or 'Hunts in Pitch-Black Silence')\n"
-            f"  * video_hook: a crisp 3 to 6 word on-screen opening hook banner for the first 3 seconds of the video (under 42 chars, matching segment 1)\n"
+            f"  * thumbnail_hook: a simple, punchy 3 to 6 word curiosity hook placed below the thumbnail title, directly matching the key fact in this script (under 42 chars)\n"
+            f"  * video_hook: a crisp 3 to 6 word on-screen opening hook banner for the first 3 seconds of the video (under 42 chars, matching Beat 1)\n"
             f"  * cta_overlay: a short, dynamic 4 to 7 word Like & Subscribe on-screen banner tailored to {species['common_name']} (under 46 chars, MUST include both 'Like' and 'Subscribe')\n"
-            f"  * description: 2-3 vivid biological sentences + a short dynamic Like & Subscribe line + exactly 5 relevant hashtags\n\n"
+            f"  * description: 2-3 vivid educational sentences + a short dynamic Like & Subscribe line + exactly 5 relevant hashtags\n\n"
             f"Return STRICT JSON with exact keys:\n"
             f'{{\n'
             f'  "title": "...",\n'
@@ -359,12 +515,12 @@ class ScriptTTSEngine:
             f'  "cta_overlay": "...",\n'
             f'  "description": "...",\n'
             f'  "segments": [\n'
-            f'    {{"action_tag": "hook_behavior", "text": "..."}},\n'
-            f'    {{"action_tag": "habitat_life", "text": "..."}},\n'
-            f'    {{"action_tag": "physical_detail", "text": "..."}},\n'
-            f'    {{"action_tag": "social_courtship", "text": "..."}},\n'
-            f'    {{"action_tag": "foraging_ecology", "text": "..."}},\n'
-            f'    {{"action_tag": "closing_shot", "text": "..."}}\n'
+            f'    {{"beat": 1, "text": "..."}},\n'
+            f'    {{"beat": 2, "text": "..."}},\n'
+            f'    {{"beat": 3, "text": "..."}},\n'
+            f'    {{"beat": 4, "text": "..."}},\n'
+            f'    {{"beat": 5, "text": "..."}},\n'
+            f'    {{"beat": 6, "text": "..."}}\n'
             f'  ]\n'
             f'}}'
         )
@@ -376,11 +532,12 @@ class ScriptTTSEngine:
         target_duration_sec: float = 80.0,
         has_vocalization_showcase: bool = False,
         available_behaviors: Sequence[str] = (),
+        visual_scene_brief: str = "",
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
     ) -> DocumentaryScript:
-        """Generate a biologically accurate 6-segment script with dynamic hook & CTA (Gemini Free Tier -> Aivene qwen3.7-flash)."""
+        """Generate a flexible, educational, visual-matched 6-beat script (Gemini Free Tier -> Aivene qwen3.7-flash)."""
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         has_gemini = bool(api_key) and api_key != "your_gemini_api_key_here"
         has_aivene = self.quota_guard.is_aivene_fallback_available()
@@ -388,6 +545,7 @@ class ScriptTTSEngine:
             raise RuntimeError("GEMINI_API_KEY is not configured in .env")
 
         hook_archetype, cta_angle = self._pick_dynamic_styles()
+        story_angle = self._pick_story_angle()
         prompt = self._build_script_prompt(
             species,
             hook_archetype=hook_archetype,
@@ -395,122 +553,168 @@ class ScriptTTSEngine:
             target_duration_sec=target_duration_sec,
             has_vocalization_showcase=has_vocalization_showcase,
             available_behaviors=available_behaviors,
+            story_angle=story_angle,
+            visual_scene_brief=visual_scene_brief,
         )
 
-        payload: Any = None
-        raw_response: Any = None
-        model_used = ""
+        async def _invoke_script_llm(active_prompt: str, *, note_suffix: str = "") -> tuple[Any, Any, str]:
+            out_payload: Any = None
+            out_resp: Any = None
+            out_model = ""
+            if has_gemini:
+                client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(timeout=55_000),
+                )
 
-        if has_gemini:
-            client = genai.Client(
-                api_key=api_key,
-                http_options=types.HttpOptions(timeout=55_000),
-            )
-
-            def _call(model_id: str) -> tuple[dict[str, Any], Any]:
-                cfg_kwargs: dict[str, Any] = {
-                    "response_mime_type": "application/json",
-                    "temperature": 0.80,
-                    "max_output_tokens": SCRIPT_MAX_OUTPUT_TOKENS,
-                    "thinking_config": types.ThinkingConfig(thinking_budget=SCRIPT_THINKING_BUDGET),
-                }
-                try:
-                    response = client.models.generate_content(
-                        model=model_id,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(**cfg_kwargs),
-                    )
-                except Exception as exc:
-                    err_low = str(exc).lower()
-                    err_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-                    if (
-                        err_code == 400
-                        or "400" in err_low
-                        or "invalid_argument" in err_low
-                        or "invalid argument" in err_low
-                        or "thinking" in err_low
-                    ):
-                        cfg_kwargs.pop("thinking_config", None)
+                def _call(model_id: str) -> tuple[dict[str, Any], Any]:
+                    cfg_kwargs: dict[str, Any] = {
+                        "response_mime_type": "application/json",
+                        "temperature": 0.80,
+                        "max_output_tokens": SCRIPT_MAX_OUTPUT_TOKENS,
+                        "thinking_config": types.ThinkingConfig(thinking_budget=SCRIPT_THINKING_BUDGET),
+                    }
+                    try:
                         response = client.models.generate_content(
                             model=model_id,
-                            contents=prompt,
+                            contents=active_prompt,
                             config=types.GenerateContentConfig(**cfg_kwargs),
                         )
-                    else:
-                        raise
-                raw_text = (response.text or "").strip()
-                if not raw_text:
-                    raise ValueError("Empty JSON response from Gemini Scriptwriter")
-                return json.loads(raw_text), response
+                    except Exception as exc:
+                        err_low = str(exc).lower()
+                        err_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                        if (
+                            err_code == 400
+                            or "400" in err_low
+                            or "invalid_argument" in err_low
+                            or "invalid argument" in err_low
+                            or "thinking" in err_low
+                        ):
+                            cfg_kwargs.pop("thinking_config", None)
+                            response = client.models.generate_content(
+                                model=model_id,
+                                contents=active_prompt,
+                                config=types.GenerateContentConfig(**cfg_kwargs),
+                            )
+                        else:
+                            raise
+                    raw_text = (response.text or "").strip()
+                    if not raw_text:
+                        raise ValueError("Empty JSON response from Gemini Scriptwriter")
+                    return json.loads(raw_text), response
 
-            try:
-                (payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
-                    "script",
-                    _call,
-                    cancel_event=cancel_event,
-                    on_cooldown_wait=on_cooldown_wait,
+                try:
+                    (out_payload, out_resp), out_model = await self.quota_guard.execute_with_routing(
+                        "script",
+                        _call,
+                        cancel_event=cancel_event,
+                        on_cooldown_wait=on_cooldown_wait,
+                    )
+                except AiveneFallbackRequired:
+                    out_payload = None
+
+            if out_payload is None:
+                cfg = self.quota_guard.aivene_config
+                script_m = str(cfg.get("script_model") or "qwen3.7-flash").strip()
+                backup_m = str(cfg.get("vision_precision_model") or "gemma-4-31b-it").strip()
+                out_payload, out_resp, used_m = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        call_aivene_json_sync,
+                        model_id=script_m,
+                        prompt=active_prompt,
+                        temperature=0.80,
+                        max_output_tokens=SCRIPT_MAX_OUTPUT_TOKENS,
+                        base_url=str(cfg.get("base_url") or ""),
+                        timeout_sec=60.0,
+                        disable_reasoning=True,
+                        fallback_models=(backup_m,),
+                    ),
+                    timeout=70.0,
                 )
-            except AiveneFallbackRequired:
-                payload = None
+                self.quota_guard.record_aivene_call("script", used_m)
+                out_model = f"aivene/{used_m}"
 
-        if payload is None:
-            cfg = self.quota_guard.aivene_config
-            script_m = str(cfg.get("script_model") or "qwen3.7-flash").strip()
-            backup_m = str(cfg.get("vision_precision_model") or "gemma-4-31b-it").strip()
-            payload, raw_response, used_m = await asyncio.wait_for(
-                asyncio.to_thread(
-                    call_aivene_json_sync,
-                    model_id=script_m,
-                    prompt=prompt,
-                    temperature=0.80,
-                    max_output_tokens=SCRIPT_MAX_OUTPUT_TOKENS,
-                    base_url=str(cfg.get("base_url") or ""),
-                    timeout_sec=60.0,
-                    disable_reasoning=True,
-                    fallback_models=(backup_m,),
-                ),
-                timeout=70.0,
-            )
-            self.quota_guard.record_aivene_call("script", used_m)
-            model_used = f"aivene/{used_m}"
+            if cost_tracker is not None:
+                cost_tracker.record_response(
+                    stage="script",
+                    model_id=out_model,
+                    response=out_resp,
+                    note=f"hook={hook_archetype[0]}, angle={story_angle[0]}, cta={cta_angle[0]}{note_suffix}",
+                )
+            return out_payload, out_resp, out_model
 
-        if cost_tracker is not None:
-            cost_tracker.record_response(
-                stage="script",
-                model_id=model_used,
-                response=raw_response,
-                note=f"hook={hook_archetype[0]}, cta={cta_angle[0]}",
+        def _parse_segments(raw_payload: Any) -> list[ScriptSegment]:
+            raw_segs = raw_payload.get("segments") or [] if isinstance(raw_payload, dict) else []
+            by_tag: dict[str, str] = {}
+            by_beat: dict[int, str] = {}
+            ordered_texts: list[str] = []
+            if isinstance(raw_segs, list):
+                for seg in raw_segs:
+                    if not isinstance(seg, dict):
+                        continue
+                    txt = _clean_narration_text(seg.get("text", ""))
+                    if not txt:
+                        continue
+                    ordered_texts.append(txt)
+                    tag = str(seg.get("action_tag", "")).strip().lower()
+                    if tag in ACTION_TAGS and tag not in by_tag:
+                        by_tag[tag] = txt
+                    beat_raw = seg.get("beat")
+                    if beat_raw is not None:
+                        try:
+                            b_num = int(beat_raw)
+                            if 1 <= b_num <= len(ACTION_TAGS) and b_num not in by_beat:
+                                by_beat[b_num] = txt
+                        except (TypeError, ValueError):
+                            pass
+
+            parsed_segs: list[ScriptSegment] = []
+            for idx, expected_tag in enumerate(ACTION_TAGS):
+                text = by_beat.get(idx + 1) or by_tag.get(expected_tag)
+                if not text and idx < len(ordered_texts):
+                    text = ordered_texts[idx]
+                if not text:
+                    raise ValueError(
+                        f"Scriptwriter returned fewer than 6 valid segments (missing beat {idx + 1} / '{expected_tag}')"
+                    )
+                if expected_tag == "closing_shot":
+                    text = _ensure_closing_has_cta(text, species)
+                parsed_segs.append(ScriptSegment(action_tag=expected_tag, text=text))
+            return parsed_segs
+
+        payload, _, model_used = await _invoke_script_llm(prompt)
+        segments = _parse_segments(payload)
+
+        # Post-generation anti-hallucination guard: if LLM still slipped 'dance/dancing' for a non-dancing species
+        # OR when courtship_dance is NOT in the captured visuals, auto-rewrite cleanly once so phantom dances never reach TTS!
+        if detect_unseen_dance_leak([s.text for s in segments], available_behaviors, species=species):
+            self.db.add_log(
+                "WARNING",
+                "SCRIPT",
+                f"Detected invalid 'dance' mention in draft script for [{species['common_name']}] -> "
+                f"rewriting cleanly to match species biology & actual visible footage...",
             )
+            rewrite_prompt = (
+                f"{prompt}\n\n"
+                f"CRITICAL CORRECTION REQUIRED: Your previous draft used the word 'dance/dancing', which is NOT valid "
+                f"for {species['common_name']} in this video! Rewrite the 6 beats with ZERO occurrences of 'dance', "
+                f"'dances', 'dancing', or 'courtship dance'. Replace that beat with a genuinely fascinating, natural "
+                f"educational fact about {species['common_name']} (its anatomy, diet, flight, senses, habitat, or actual visible behaviors)."
+            )
+            try:
+                rewritten_payload, _, rw_model = await _invoke_script_llm(
+                    rewrite_prompt, note_suffix="_nodance_rewrite"
+                )
+                rewritten_segs = _parse_segments(rewritten_payload)
+                if not detect_unseen_dance_leak([s.text for s in rewritten_segs], available_behaviors, species=species):
+                    payload = rewritten_payload
+                    segments = rewritten_segs
+                    model_used = rw_model
+            except Exception:
+                pass
 
         title = str(payload.get("title") or f"The Secret Life of the {species['common_name']}").strip()
         description = str(payload.get("description") or "").strip()
-        raw_segments = payload.get("segments") or []
-
-        by_tag: dict[str, str] = {}
-        ordered_texts: list[str] = []
-        if isinstance(raw_segments, list):
-            for seg in raw_segments:
-                if not isinstance(seg, dict):
-                    continue
-                txt = _clean_narration_text(seg.get("text", ""))
-                tag = str(seg.get("action_tag", "")).strip().lower()
-                if txt:
-                    ordered_texts.append(txt)
-                    if tag in ACTION_TAGS and tag not in by_tag:
-                        by_tag[tag] = txt
-
-        segments: list[ScriptSegment] = []
-        for idx, expected_tag in enumerate(ACTION_TAGS):
-            text = by_tag.get(expected_tag)
-            if not text and idx < len(ordered_texts):
-                text = ordered_texts[idx]
-            if not text:
-                raise ValueError(
-                    f"Scriptwriter returned fewer than 6 valid segments (missing '{expected_tag}')"
-                )
-            if expected_tag == "closing_shot":
-                text = _ensure_closing_has_cta(text, species)
-            segments.append(ScriptSegment(action_tag=expected_tag, text=text))
 
         thumbnail_hook = _sanitize_short_overlay(
             str(payload.get("thumbnail_hook") or ""),
@@ -551,7 +755,7 @@ class ScriptTTSEngine:
         self.db.add_log(
             "INFO",
             "SCRIPT",
-            f"Generated 6-segment script via {model_used} ({total_words}w, hook={hook_archetype[0]}, cta={cta_angle[0]}): "
+            f"Generated 6-beat educational script via {model_used} ({total_words}w, hook={hook_archetype[0]}, angle={story_angle[0]}, cta={cta_angle[0]}): "
             f"\"{title}\" | Thumb hook: \"{thumbnail_hook}\"",
         )
 
