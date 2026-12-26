@@ -4387,6 +4387,84 @@ def test_flexible_educational_script_blocks_phantom_dance_and_matches_visuals(
     assert "helpers" in result.segments[3].text
 
 
+def test_worker_auto_expands_species_queue_when_pending_reaches_zero(tmp_path: Path) -> None:
+    """Verify batch loop automatically expands wild bird species pool instead of stopping when pending hits 0."""
+    from types import SimpleNamespace
+
+    from app.species_manager import SpeciesManager
+    from app.worker import StudioWorker
+
+    db = DatabaseManager(tmp_path / "auto_expand.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    sm = SpeciesManager(db=db, quota_guard=qg)
+
+    expand_calls: list[int] = []
+    processed_names: list[str] = []
+
+    async def _fake_expand(*, batch_size: int = 120, cancel_event=None):
+        expand_calls.append(batch_size)
+        added = db.add_species_batch(
+            [
+                ("Blue-winged Kookaburra", "Dacelo leachii", "exotic"),
+                ("Scarlet Tanager", "Piranga olivacea", "songbird"),
+            ]
+        )
+        return {"added": added, "parsed": 2, "total": db.get_species_count(), "model_used": "test-expand"}
+
+    sm.expand_species_pool = _fake_expand  # type: ignore[method-assign]
+
+    worker = StudioWorker(
+        db=db,
+        quota_guard=qg,
+        species_manager=sm,
+        youtube_scout=SimpleNamespace(),  # type: ignore[arg-type]
+        vision_judge=VisionJudge(db=db, quota_guard=qg),
+        script_tts_engine=SimpleNamespace(),  # type: ignore[arg-type]
+        subtitle_engine=SimpleNamespace(),  # type: ignore[arg-type]
+        video_renderer=SimpleNamespace(width=1080, height=1920, encoder=SimpleNamespace(badge="TEST", codec="libx264")),  # type: ignore[arg-type]
+    )
+
+    async def _fake_process(sp: dict[str, Any]) -> None:
+        processed_names.append(sp["common_name"])
+        db.mark_species_completed(sp["id"], tmp_path / f"out_{sp['id']}")
+        worker._stop_after_current_flag = True
+
+    worker._process_single_species = _fake_process  # type: ignore[method-assign]
+    # DB starts with 0 pending species; _batch_loop MUST auto-expand and process the newly added bird!
+    asyncio.run(worker._batch_loop())
+
+    assert expand_calls == [120]
+    assert len(processed_names) == 1
+    assert db.get_kpis()["pending_species"] == 1
+
+    # Verify ultra-rare / critically endangered / cryptic nocturnal birds are filtered out in favor of well-filmed species
+    from data.seed_species import build_expansion_prompt, is_cryptic_or_ultra_rare, sanitize_species_batch
+
+    assert is_cryptic_or_ultra_rare("Helmeted Hornbill", "Rhinoplax vigil") is True
+    assert is_cryptic_or_ultra_rare("Baer's Pochard", "Aythya baeri") is True
+    assert is_cryptic_or_ultra_rare("Javan Frogmouth", "Batrachostomus javensis") is True
+    assert is_cryptic_or_ultra_rare("Christmas Frigatebird", "Fregata andrewsi") is True
+    assert is_cryptic_or_ultra_rare("African Fish Eagle", "Haliaeetus vocifer") is False
+    assert is_cryptic_or_ultra_rare("Cedar Waxwing", "Bombycilla cedrorum") is False
+
+    filtered = sanitize_species_batch(
+        [
+            {"common_name": "Helmeted Hornbill", "scientific_name": "Rhinoplax vigil", "category": "exotic"},
+            {"common_name": "Javan Frogmouth", "scientific_name": "Batrachostomus javensis", "category": "exotic"},
+            {"common_name": "Baer's Pochard", "scientific_name": "Aythya baeri", "category": "waterfowl"},
+            {"common_name": "African Fish Eagle", "scientific_name": "Haliaeetus vocifer", "category": "raptor"},
+            {"common_name": "Cedar Waxwing", "scientific_name": "Bombycilla cedrorum", "category": "songbird"},
+        ]
+    )
+    assert [r[0] for r in filtered] == ["African Fish Eagle", "Cedar Waxwing"]
+    exp_prompt = build_expansion_prompt(["Harpy Eagle"])
+    assert "STRICTLY FORBID RARE, VERY RARE, CRITICALLY ENDANGERED" in exp_prompt
+    assert "ABUNDANT IN 4K YOUTUBE WILDLIFE FOOTAGE" in exp_prompt
+
+
+
+
 
 
 

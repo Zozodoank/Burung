@@ -343,13 +343,73 @@ class StudioWorker:
 
                 species = self.species_manager.pick_next_species()
                 if species is None:
-                    self._set_status(
-                        state=STATE_IDLE,
-                        stage="QUEUE COMPLETE",
-                        banner="All species in queue have been processed. Click + EXPAND SPECIES (+200) to add more.",
-                    )
-                    self.db.add_log("INFO", "SPECIES", "No pending species remaining in queue.")
-                    break
+                    # Auto-replenish queue from Earth's ~11,000 authentic wild bird species so batch never stalls at 0 pending!
+                    auto_added = 0
+                    for exp_try in range(1, 3):
+                        if self._cancel_event.is_set():
+                            raise asyncio.CancelledError("Cancelled during species auto-expansion")
+                        self._set_status(
+                            state=STATE_RUNNING,
+                            stage="EXPANDING SPECIES",
+                            banner=f"Antrean spesies habis — menambah otomatis +120 spesies burung liar baru (percobaan {exp_try}/2)...",
+                        )
+                        self.db.add_log(
+                            "INFO",
+                            "SPECIES",
+                            f"Pending species queue empty — auto-expanding +120 authentic wild bird species (attempt {exp_try}/2)...",
+                        )
+                        try:
+                            exp_res = await self.species_manager.expand_species_pool(
+                                batch_size=120,
+                                cancel_event=self._cancel_event,
+                            )
+                            auto_added = int((exp_res or {}).get("added") or 0)
+                            self._emit("kpi_update", self.db.get_kpis())
+                            if auto_added > 0:
+                                species = self.species_manager.pick_next_species()
+                                if species is not None:
+                                    break
+                        except asyncio.CancelledError:
+                            raise
+                        except AiveneAuthOrBillingError as aiv_exc:
+                            self._set_status(
+                                state=STATE_ERROR,
+                                stage="AIVENE BILLING/KEY",
+                                banner=str(aiv_exc),
+                            )
+                            self.db.add_log("ERROR", "QUOTA", str(aiv_exc))
+                            species = None
+                            break
+                        except GlobalAutoStopError as stop_exc:
+                            self._set_status(
+                                state=STATE_AUTO_STOPPED,
+                                stage="QUOTA EXHAUSTED",
+                                banner=str(stop_exc),
+                            )
+                            species = None
+                            break
+                        except Exception as exp_exc:
+                            self.db.add_log(
+                                "WARNING",
+                                "SPECIES",
+                                f"Auto-expansion attempt {exp_try}/2 failed: {str(exp_exc)[:180]}",
+                            )
+                            if exp_try == 1:
+                                await asyncio.sleep(2.0)
+
+                    if species is None:
+                        if self.state not in (STATE_ERROR, STATE_AUTO_STOPPED):
+                            self._set_status(
+                                state=STATE_IDLE,
+                                stage="QUEUE COMPLETE",
+                                banner="Antrean spesies habis & auto-expand belum berhasil. Periksa API key / koneksi atau klik + EXPAND SPECIES.",
+                            )
+                            self.db.add_log(
+                                "WARNING",
+                                "SPECIES",
+                                "No pending species remaining in queue after auto-expansion attempt.",
+                            )
+                        break
 
                 self._current_species = species
                 self._emit("kpi_update", self.db.get_kpis())

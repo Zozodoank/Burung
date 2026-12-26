@@ -14,6 +14,7 @@ from app.aivene_client import call_aivene_json_sync
 from app.db import DatabaseManager
 from app.quota_guard import AiveneFallbackRequired, QuotaGuard
 from data.seed_species import (
+    EXPANSION_REGIONS,
     VALID_CATEGORIES,
     build_expansion_prompt,
     sanitize_species_batch,
@@ -26,6 +27,7 @@ class SpeciesManager:
     def __init__(self, db: DatabaseManager, quota_guard: QuotaGuard) -> None:
         self.db = db
         self.quota_guard = quota_guard
+        self._region_cursor: int = 0
 
     def ensure_seeded(self) -> int:
         """Seed initial 160 authentic wild diurnal bird species (excluding ground fowl & owls) and sync existing queue."""
@@ -84,11 +86,14 @@ class SpeciesManager:
             raise RuntimeError("GEMINI_API_KEY is not configured in .env")
 
         existing = self.db.get_all_species_names()
-        prompt = build_expansion_prompt(existing, batch_size=batch_size)
+        region_idx = (len(existing) // 80 + self._region_cursor) % len(EXPANSION_REGIONS)
+        self._region_cursor += 1
+        region_focus = EXPANSION_REGIONS[region_idx]
+        prompt = build_expansion_prompt(existing, batch_size=batch_size, region_focus=region_focus)
         self.db.add_log(
             "INFO",
             "SPECIES",
-            f"Requesting +{batch_size} new authentic wild bird species via Vision pool...",
+            f"Requesting +{batch_size} new authentic wild bird species (region: {region_focus.split('(')[0].strip()})...",
         )
 
         payload: Any = None
@@ -96,7 +101,7 @@ class SpeciesManager:
         if has_gemini:
             client = genai.Client(
                 api_key=api_key,
-                http_options=types.HttpOptions(timeout=60_000),
+                http_options=types.HttpOptions(timeout=75_000),
             )
 
             def _call(model_id: str) -> dict[str, Any]:
@@ -106,6 +111,7 @@ class SpeciesManager:
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         temperature=0.85,
+                        max_output_tokens=8192,
                     ),
                 )
                 raw_text = (response.text or "").strip()
@@ -132,13 +138,13 @@ class SpeciesManager:
                     model_id=sp_m,
                     prompt=prompt,
                     temperature=0.85,
-                    max_output_tokens=4096,
+                    max_output_tokens=8192,
                     base_url=str(cfg.get("base_url") or ""),
-                    timeout_sec=65.0,
+                    timeout_sec=75.0,
                     disable_reasoning=True,
                     fallback_models=(backup_m,),
                 ),
-                timeout=75.0,
+                timeout=85.0,
             )
             self.quota_guard.record_aivene_call("vision", used_m)
             model_used = f"aivene/{used_m}"

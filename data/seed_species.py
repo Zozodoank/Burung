@@ -132,14 +132,64 @@ def is_excluded_owl(
     return False
 
 
+_CRYPTIC_OR_ULTRA_RARE_NAME_RE = re.compile(
+    r"\b(?:"
+    # Cryptic nocturnal non-owl families (almost zero clean daytime 4K video)
+    r"frogmouths?|nightjars?|potoos?|oilbirds?|poorwills?|whip[- ]poor[- ]wills?|pauraques?|"
+    # Critically Endangered / ultra-rare / obscure single-island or deep-forest endemics with scarce 4K YouTube footage
+    r"helmeted\s+hornbill|baer'?s\s+pochard|christmas\s+frigatebird|bornean\s+bristlehead|"
+    r"straw[- ]headed\s+bulbul|spoon[- ]billed\s+sandpiper|spix'?s\s+macaw|california\s+condor|"
+    r"whooping\s+crane|javan\s+plover|malaysian\s+plover|wallace'?s\s+hawk[- ]eagle|"
+    r"twelve[- ]wired\s+bird[- ]of[- ]paradise|black[- ]and[- ]chestnut\s+eagle|"
+    r"blue[- ]naped\s+parrot|philippine\s+duck|black[- ]winged\s+lory|chattering\s+lory|"
+    r"jerdon'?s\s+baza|bulwer'?s\s+petrel|streaked\s+shearwater|mangrove\s+pitta|"
+    r"banded\s+kingfisher|rufous[- ]backed\s+kingfisher|golden[- ]whiskered\s+barbet|"
+    r"fire[- ]tufted\s+barbet|red[- ]bearded\s+bee[- ]eater|yellow[- ]throated\s+hanging\s+parrot|"
+    r"red[- ]flanked\s+lorikeet|great[- ]billed\s+parrot|fire[- ]breasted\s+flowerpecker|"
+    r"greater\s+painted[- ]snipe|spotted\s+whistling\s+duck|sunda\s+teal|radjah\s+shelduck|"
+    r"green\s+pygmy\s+goose|cotton\s+pygmy\s+goose|falcated\s+duck|black[- ]thighed\s+falconet|"
+    r"rufous[- ]bellied\s+eagle|philippine\s+serpent\s+eagle|oriental\s+hobby|besra"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CRYPTIC_OR_ULTRA_RARE_GENUS_RE = re.compile(
+    r"\b(?:"
+    r"batrachostomus|podargus|nyctibius|caprimulgus|chordeiles|steatornis|"
+    r"rhinoplax|aythya\s+baeri|fregata\s+andrewsi|pityriasis\s+gymnocephala|"
+    r"pycnonotus\s+zeylanicus|calidris\s+pygmaea|cyanopsitta\s+spixii|"
+    r"gymnogyps\s+californianus|grus\s+americana|seleucidis\s+melanoleucus|"
+    r"spizaetus\s+isidori|charadrius\s+peronii|charadrius\s+javanicus|"
+    r"tanygnathus\s+lucionensis|nisaetus\s+nanus"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_cryptic_or_ultra_rare(
+    common_name: str,
+    scientific_name: str = "",
+) -> bool:
+    """Return True for cryptic nocturnal birds or ultra-rare/critically endangered endemics scarce on YouTube."""
+    common = (common_name or "").strip()
+    sci = (scientific_name or "").strip()
+    if common and _CRYPTIC_OR_ULTRA_RARE_NAME_RE.search(common):
+        return True
+    if sci and _CRYPTIC_OR_ULTRA_RARE_GENUS_RE.search(sci):
+        return True
+    return False
+
+
 def is_excluded_species(
     common_name: str,
     scientific_name: str = "",
     category: str = "",
 ) -> bool:
-    """Return True if species is excluded from production (terrestrial ground fowl OR owl / burung hantu)."""
-    return is_terrestrial_ground_fowl(common_name, scientific_name, category) or is_excluded_owl(
-        common_name, scientific_name, category
+    """Return True if species is excluded from production (ground fowl, owl, cryptic nocturnal, or ultra-rare)."""
+    return (
+        is_terrestrial_ground_fowl(common_name, scientific_name, category)
+        or is_excluded_owl(common_name, scientific_name, category)
+        or is_cryptic_or_ultra_rare(common_name, scientific_name)
     )
 
 _TERRESTRIAL_FOWL_NAME_REGEX = re.compile(
@@ -190,7 +240,7 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Secretarybird", "Sagittarius serpentarius", "raptor"),
     ("Peregrine Falcon", "Falco peregrinus", "raptor"),
     ("Golden Eagle", "Aquila chrysaetos", "raptor"),
-    ("Philippine Eagle", "Pithecophaga jefferyi", "raptor"),
+    ("African Fish Eagle", "Haliaeetus vocifer", "raptor"),
     ("Martial Eagle", "Polemaetus bellicosus", "raptor"),
     ("Steller's Sea Eagle", "Haliaeetus pelagicus", "raptor"),
     ("Bald Eagle", "Haliaeetus leucocephalus", "raptor"),
@@ -198,7 +248,7 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Andean Condor", "Vultur gryphus", "raptor"),
     ("Osprey", "Pandion haliaetus", "raptor"),
     ("Bateleur Eagle", "Terathopius ecaudatus", "raptor"),
-    ("Crowned Eagle", "Stephanoaetus coronatus", "raptor"),
+    ("Red Kite", "Milvus milvus", "raptor"),
     ("Crested Serpent Eagle", "Spilornis cheela", "raptor"),
     ("Wedge-tailed Eagle", "Aquila audax", "raptor"),
     ("Gyrfalcon", "Falco rusticolus", "raptor"),
@@ -211,9 +261,9 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Eurasian Sparrowhawk", "Accipiter nisus", "raptor"),
     # --- EXOTIC (23) ---
     ("Greater Bird-of-Paradise", "Paradisaea apoda", "exotic"),
-    ("Wilson's Bird-of-Paradise", "Diphyllodes respublica", "exotic"),
+    ("Laughing Kookaburra", "Dacelo novaeguineae", "exotic"),
     ("Superb Bird-of-Paradise", "Lophorina superba", "exotic"),
-    ("King of Saxony Bird-of-Paradise", "Pteridophora alberti", "exotic"),
+    ("Malachite Kingfisher", "Corythornis cristatus", "exotic"),
     ("Great Hornbill", "Buceros bicornis", "exotic"),
     ("Rhinoceros Hornbill", "Buceros rhinoceros", "exotic"),
     ("Common Kingfisher", "Alcedo atthis", "exotic"),
@@ -225,7 +275,7 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Hoatzin", "Opisthocomus hoazin", "exotic"),
     ("Andean Cock-of-the-Rock", "Rupicola peruvianus", "exotic"),
     ("Great Blue Turaco", "Corythaeola cristata", "exotic"),
-    ("Sword-billed Hummingbird", "Ensifera ensifera", "exotic"),
+    ("Anna's Hummingbird", "Calypte anna", "exotic"),
     ("European Bee-eater", "Merops apiaster", "exotic"),
     ("Eurasian Hoopoe", "Upupa epops", "exotic"),
     ("Ruby-throated Hummingbird", "Archilochus colubris", "exotic"),
@@ -249,8 +299,8 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Hawaiian Goose", "Branta sandvicensis", "waterfowl"),
     ("Northern Pintail", "Anas acuta", "waterfowl"),
     ("Long-tailed Duck", "Clangula hyemalis", "waterfowl"),
-    ("Torrent Duck", "Merganetta armata", "waterfowl"),
-    ("Baikal Teal", "Sibirionetta formosa", "waterfowl"),
+    ("Common Goldeneye", "Bucephala clangula", "waterfowl"),
+    ("Bufflehead", "Bucephala albeola", "waterfowl"),
     ("Smew", "Mergellus albellus", "waterfowl"),
     ("Ruddy Shelduck", "Tadorna ferruginea", "waterfowl"),
     ("Snow Goose", "Anser caerulescens", "waterfowl"),
@@ -260,8 +310,8 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     # --- SONGBIRD (23) ---
     ("Superb Lyrebird", "Menura novaehollandiae", "songbird"),
     ("Satin Bowerbird", "Ptilonorhynchus violaceus", "songbird"),
-    ("Vogelkop Bowerbird", "Amblyornis inornata", "songbird"),
-    ("Flame Bowerbird", "Sericulus ardens", "songbird"),
+    ("Cedar Waxwing", "Bombycilla cedrorum", "songbird"),
+    ("Baltimore Oriole", "Icterus galbula", "songbird"),
     ("Superb Fairywren", "Malurus cyaneus", "songbird"),
     ("Eurasian Bullfinch", "Pyrrhula pyrrhula", "songbird"),
     ("Northern Cardinal", "Cardinalis cardinalis", "songbird"),
@@ -272,7 +322,7 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Long-tailed Tit", "Aegithalos caudatus", "songbird"),
     ("Paradise Tanager", "Tangara chilensis", "songbird"),
     ("Red-capped Manakin", "Ceratopipra mentalis", "songbird"),
-    ("Three-wattled Bellbird", "Procnias tricarunculatus", "songbird"),
+    ("Superb Starling", "Lamprotornis superbus", "songbird"),
     ("Common Raven", "Corvus corax", "songbird"),
     ("Baya Weaver", "Ploceus philippinus", "songbird"),
     ("Common Nightingale", "Luscinia megarhynchos", "songbird"),
@@ -285,7 +335,7 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Shoebill Stork", "Balaeniceps rex", "wader"),
     ("Marabou Stork", "Leptoptilos crumenifer", "wader"),
     ("Saddle-billed Stork", "Ephippiorhynchus senegalensis", "wader"),
-    ("Jabiru Stork", "Jabiru mycteria", "wader"),
+    ("Yellow-billed Stork", "Mycteria ibis", "wader"),
     ("Red-crowned Crane", "Grus japonensis", "wader"),
     ("Grey Crowned Crane", "Balearica regulorum", "wader"),
     ("Demoiselle Crane", "Grus virgo", "wader"),
@@ -295,7 +345,7 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Great Blue Heron", "Ardea herodias", "wader"),
     ("Goliath Heron", "Ardea goliath", "wader"),
     ("Black Heron", "Egretta ardesiaca", "wader"),
-    ("Sunbittern", "Eurypyga helias", "wader"),
+    ("Northern Lapwing", "Vanellus vanellus", "wader"),
     ("African Jacana", "Actophilornis africanus", "wader"),
     ("Pied Avocet", "Recurvirostra avosetta", "wader"),
     ("Snowy Egret", "Egretta thula", "wader"),
@@ -341,15 +391,15 @@ SEED_SPECIES: list[tuple[str, str, str]] = [
     ("Eclectus Parrot", "Eclectus roratus", "parrot"),
     ("Rainbow Lorikeet", "Trichoglossus moluccanus", "parrot"),
     ("African Grey Parrot", "Psittacus erithacus", "parrot"),
-    ("Pesquet's Parrot", "Psittrichas fulgidus", "parrot"),
+    ("Eastern Rosella", "Platycercus eximius", "parrot"),
     ("Sun Conure", "Aratinga solstitialis", "parrot"),
     ("Rose-ringed Parakeet", "Psittacula krameri", "parrot"),
     ("Galah Cockatoo", "Eolophus roseicapilla", "parrot"),
-    ("Golden Parakeet", "Guaruba guarouba", "parrot"),
+    ("Monk Parakeet", "Myiopsitta monachus", "parrot"),
     ("Red-tailed Black Cockatoo", "Calyptorhynchus banksii", "parrot"),
     ("Yellow-crowned Amazon", "Amazona ochrocephala", "parrot"),
     ("Budgerigar", "Melopsittacus undulatus", "parrot"),
-    ("Blue-crowned Hanging Parrot", "Loriculus galgulus", "parrot"),
+    ("Yellow-tailed Black Cockatoo", "Zanda funerea", "parrot"),
     ("Australian King Parrot", "Alisterus scapularis", "parrot"),
     ("Crimson Rosella", "Platycercus elegans", "parrot"),
 ]
@@ -465,32 +515,55 @@ def seed_species_if_empty(conn: sqlite3.Connection) -> int:
     return insert_species_rows(conn, SEED_SPECIES)
 
 
-def build_expansion_prompt(existing_names: Sequence[str], batch_size: int = 200) -> str:
-    """Create a strict Gemini prompt to generate additional authentic wild bird species."""
-    if len(existing_names) <= 400:
+EXPANSION_REGIONS: tuple[str, ...] = (
+    "North America (US & Canadian National Parks, Wetlands, Forests, Coasts)",
+    "Europe & United Kingdom (Nature Reserves, Wetlands, Woodlands, Alps, Mediterranean)",
+    "East & Southern Africa (Kenya, Tanzania, Botswana, South Africa Safari Parks)",
+    "Australia & New Zealand (National Parks, Bushland, Coastal Sanctuaries)",
+    "South & Central America Eco-Reserves (Costa Rica, Pantanal Brazil, Ecuador, Patagonia)",
+    "India, Japan & East Asia (Bharatpur, Hokkaido, National Parks & Famous Wetlands)",
+    "Arctic, Sub-Arctic, Atlantic & Pacific Coastal Marine Sanctuaries",
+)
+
+
+def build_expansion_prompt(
+    existing_names: Sequence[str],
+    batch_size: int = 120,
+    region_focus: Optional[str] = None,
+) -> str:
+    """Create a strict prompt for well-documented, moderately-uncommon-to-common wild birds abundant on YouTube 4K."""
+    if len(existing_names) <= 450:
         sample_list = list(existing_names)
     else:
-        sample_list = list(existing_names[:150]) + list(existing_names[-250:])
+        sample_list = list(existing_names[:150]) + list(existing_names[-300:])
     sample_existing = ", ".join(sample_list)
     categories_str = ", ".join(VALID_CATEGORIES)
+    chosen_region = region_focus or EXPANSION_REGIONS[(len(existing_names) // 80) % len(EXPANSION_REGIONS)]
     return (
-        f"Generate exactly {batch_size} additional authentic, real-world WILD flying, soaring, singing, "
-        f"nesting, or marine bird species suitable for high-resolution nature wildlife documentaries. "
-        f"STRICTLY EXCLUDE domestic pets, farm breeds, poultry, wild galliforms/ground fowl "
+        f"Generate exactly {batch_size} additional authentic, real-world WILD diurnal bird species "
+        f"that are POPULAR, WIDELY FILMED, and ABUNDANT IN 4K YOUTUBE WILDLIFE FOOTAGE.\n"
+        f"CRITICAL RARITY & FOOTAGE AVAILABILITY RULE (MUST OBEY):\n"
+        f"- ONLY choose common, widespread, or MODERATELY UNCOMMON ('agak langka' / IUCN Least Concern or well-known Near Threatened) "
+        f"wild bird species that wildlife photographers film extensively in national parks, safaris, reserves, and wetlands "
+        f"(so YouTube has DOZENS of clean 4K/1080p wild videos of each species!).\n"
+        f"- STRICTLY FORBID RARE, VERY RARE, CRITICALLY ENDANGERED, ENDANGERED, Data Deficient, obscure single-island endemics, "
+        f"shy deep-rainforest canopy endemics, or obscure regional lookalikes with scarce YouTube footage "
+        f"(NO Helmeted Hornbill, NO Baer's Pochard, NO Christmas Frigatebird, NO Bornean Bristlehead, NO Straw-headed Bulbul, "
+        f"NO Wallace's Hawk-Eagle, NO Black-and-chestnut Eagle, NO Twelve-wired Bird-of-Paradise, NO Javan/Malaysian Plover, "
+        f"NO obscure flowerpeckers/barbets/hanging parrots/bazas/petrels/shearwaters).\n"
+        f"- STRICTLY EXCLUDE domestic pets, farm breeds, poultry, wild galliforms/ground fowl "
         f"(chickens, junglefowl, turkeys, guineafowl, pheasants, peafowl, grouse, quail, partridges, brushturkeys), "
         f"flightless terrestrial land fowl (ostriches, emus, cassowaries, rheas, kiwis, takahe, kakapo), "
-        f"ALL OWLS / Strigiformes (snowy owl, barn owl, eagle-owl, owlets, scops owls, boobooks, etc. — nocturnal owls are blocked), "
+        f"ALL OWLS / Strigiformes, AND cryptic nocturnal birds (frogmouths, nightjars, potoos, oilbirds, poorwills), "
         f"fictional birds, or duplicates.\n"
-        f"Favor visually expressive wild birds famous for rich behaviors (colony life, intricate nest building, "
-        f"feeding chicks, aerial hunting, courtship dancing, melodic singing/calling, or unique survival traits).\n"
-        f"Current database already contains {len(existing_names)} species. Prioritize regionally diverse wild birds "
-        f"(Africa, South America, Southeast Asia, Australasia, Eurasia, Americas).\n"
+        f"Current database already contains {len(existing_names)} species. Prioritize well-known, photogenic wild birds "
+        f"especially from: {chosen_region} (plus other popular birdwatching hotspots).\n"
         f"Spread species evenly across these exact categories: {categories_str}.\n"
         f"Exclude every species in this existing list: {sample_existing}.\n"
         f"Return STRICT JSON as an object with a single key 'species' containing an array of objects, "
         f"each with exact keys:\n"
         f'  {{"common_name": "...", "scientific_name": "Genus species", "category": "..."}}\n'
-        f"Use accurate binomial Latin scientific names and well-known English common names."
+        f"Use accurate binomial Latin scientific names and widely searched English common names."
     )
 
 

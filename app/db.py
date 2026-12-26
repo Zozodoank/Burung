@@ -12,6 +12,7 @@ from app import DB_PATH, OUTPUT_DIR, TEMP_DIR, local_today_str, safe_cleanup, ut
 from data.seed_species import (
     SEED_SPECIES,
     insert_species_rows,
+    is_cryptic_or_ultra_rare,
     is_excluded_owl,
     is_terrestrial_ground_fowl,
     seed_species_if_empty,
@@ -163,6 +164,7 @@ class DatabaseManager:
         """Exclude terrestrial ground fowl & owls (burung hantu), migrate marine penguins to seabird, and add missing wild birds."""
         excluded_count = 0
         excluded_owl_count = 0
+        excluded_rare_count = 0
         migrated_count = 0
         added_count = 0
         with self._lock:
@@ -202,6 +204,18 @@ class DatabaseManager:
                                 (sid,),
                             )
                             excluded_owl_count += 1
+                    elif is_cryptic_or_ultra_rare(common, sci):
+                        if st in ("pending", "failed"):
+                            conn.execute(
+                                """
+                                UPDATE species
+                                SET status = 'skipped_too_rare',
+                                    error_note = 'Excluded: ultra-rare / cryptic species (minim video 4K di YouTube)'
+                                WHERE id = ?
+                                """,
+                                (sid,),
+                            )
+                            excluded_rare_count += 1
                     elif cat == "flightless":
                         conn.execute(
                             "UPDATE species SET category = 'seabird' WHERE id = ?",
@@ -221,6 +235,7 @@ class DatabaseManager:
         return {
             "excluded_fowl": excluded_count,
             "excluded_owls": excluded_owl_count,
+            "excluded_rare": excluded_rare_count,
             "migrated_marine": migrated_count,
             "added_wild_birds": added_count,
         }
