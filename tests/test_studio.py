@@ -1271,7 +1271,7 @@ def test_source_duration_thresholds_and_adaptive_script_word_budget(tmp_path: Pa
     judge = VisionJudge(db=db, quota_guard=qg)
     assert judge.min_source_video_duration_sec == 150.0
     assert judge.target_clean_duration_sec == 110.0
-    assert judge.min_verified_clean_sec == 60.0
+    assert judge.min_verified_clean_sec == 50.0
     assert judge.min_output_duration_sec == 50.0
 
     lo_short, hi_short, seg_lo_s, seg_hi_s = compute_script_word_budget(55.0)
@@ -4467,5 +4467,190 @@ def test_worker_auto_expands_species_queue_when_pending_reaches_zero(tmp_path: P
 
 
 
+
+
+
+
+def test_speed_fastfail_query_exhaustion_precision_scrub_and_relaxed_gates(tmp_path: Path) -> None:
+    """Verify duplicate-query exhaustion, unusable-stream memory, precision-tier scrub and recalibrated gates."""
+    import inspect
+
+    from app.vision_judge import AccumulationResult
+
+    db = DatabaseManager(tmp_path / "speed.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    judge = VisionJudge(db=db, quota_guard=qg)
+    assert judge.min_verified_clean_sec == 50.0
+    assert judge.max_single_scene_sec == 16.0
+    assert AccumulationResult(False, 0.0, 0.0).queries_exhausted is False
+
+    # Scrub audits run on the precision tier (gemma-4-31b-it fallback) instead of over-strict bulk qwen
+    assert 'task_tier="precision"' in inspect.getsource(VisionJudge.scrub_downloaded_clips)
+
+    # Softened prompt: small distant birds count and AI flag needs a concrete artifact
+    prompt = judge._build_tile_audit_prompt({"common_name": "Whimbrel", "scientific_name": "Numenius phaeopus", "category": "wader"}, 4)
+    assert "small or distant birds count" in prompt
+    assert "concrete artifact" in prompt
+
+    # Scout returns immediately (no repeat searches) once every query has been tried
+    scout = YouTubeScout(db=db)
+    species = {"id": 1, "common_name": "Terek Sandpiper", "scientific_name": "Xenus cinereus", "category": "wader"}
+    tried = set(YouTubeScout.build_queries(species, include_extended=True))
+    tried |= {"Terek Sandpiper bird wildlife footage 4k", "Xenus cinereus wild bird footage"}
+    res = asyncio.run(
+        scout.scout_and_judge_species(
+            species=species, job_id="j", job_dir=tmp_path, vision_judge=judge,
+            prior_queries=tried, include_extended_queries=True,
+        )
+    )
+    assert res.queries_exhausted is True and res.passed is False
+
+    # Sibling-species $0 title filter catches wrong sandpipers, boobies, and tropicbirds before AI pre-triage
+    assert YouTubeScout.is_title_species_relevant("Terek Sandpiper Foraging on Mudflat 4K", species) is True
+    assert YouTubeScout.is_title_species_relevant("Common Sandpiper Wildlife Footage 4K", species) is False
+    assert YouTubeScout.is_title_species_relevant("Spotted Sandpiper Foraging at the Coast", species) is False
+    rt_trop = {"common_name": "Red-tailed Tropicbird", "scientific_name": "Phaethon rubricauda", "category": "seabird"}
+    assert YouTubeScout.is_title_species_relevant("White-tailed Tropicbird Fledges Midway", rt_trop) is False
+    br_booby = {"common_name": "Brown Booby", "scientific_name": "Sula leucogaster", "category": "seabird"}
+    assert YouTubeScout.is_title_species_relevant("The Blue-Footed Booby Dance 4K", br_booby) is False
+    bw_kite = {"common_name": "Black-winged Kite", "scientific_name": "Elanus caeruleus", "category": "raptor"}
+    assert YouTubeScout.is_title_species_relevant("Black Kite, Call & Foraging", bw_kite) is False
+    assert YouTubeScout.is_title_species_relevant("Black-winged Kite Hovering in Wild 4K", bw_kite) is True
+    bc_kf = {"common_name": "Black-capped Kingfisher", "scientific_name": "Halcyon pileata", "category": "exotic"}
+    assert YouTubeScout.is_title_species_relevant("Beautiful Javan KINGFISHER - Halcyon cyanoventris", bc_kf) is False
+    assert YouTubeScout.is_title_species_relevant("Halcyon pileata hunting crabs", bc_kf) is True
+    ag_star = {"common_name": "Asian Glossy Starling", "scientific_name": "Aplonis panayensis", "category": "songbird"}
+    assert YouTubeScout.is_title_species_relevant("Cape Glossy Starling singing", ag_star) is False
+
+    # 1-scene clean 4K video capped to max_single_scene_sec (16.0s) MUST still be retained as a contributor (never discarded!)
+    capped_cand = EvaluatedCandidate(
+        index=1,
+        video_id="9zZXztlrwjM",
+        video_url="https://youtube.com/watch?v=9zZXztlrwjM",
+        title="GOLDENEYE Ducks UK - Bucephala clangula",
+        duration_sec=262.0,
+        grid_path=tmp_path / "g.jpg",
+        grid_web_url="/temp/g.jpg",
+        clean_percentage=96.0,
+        usable_seconds=16.0,
+        reject_reasons=[],
+        usable_clips=[UsableClip("9zZXztlrwjM", "u", 262.0, 10.0, 26.0, "habitat_life", 9.2)],
+        verdict="partial_used",
+        vision_model_used="gemini-3.1-flash-lite",
+        distinct_scene_count=1,
+    )
+    acc_capped = judge.evaluate_accumulation([capped_cand])
+    assert len(acc_capped.accepted_candidates) == 1 and acc_capped.total_usable_seconds == 16.0
+
+    # Paranoid clean=false rescue: 0 defect flags & empty/benign reason -> clean=True; real defect reason -> clean=False
+    rescued = VisionJudge.parse_tile_audit_payload(
+        {
+            "tiles": [
+                {
+                    "tile": 1, "clean": False, "is_ai_or_cgi": False, "has_human": False,
+                    "has_text_or_graphic": False, "has_bird": True, "has_bird_face": True,
+                    "face_cropped": False, "reason": "",
+                },
+                {
+                    "tile": 2, "clean": False, "is_ai_or_cgi": False, "has_human": False,
+                    "has_text_or_graphic": False, "has_bird": True, "has_bird_face": True,
+                    "face_cropped": False, "reason": "heavy motion blur",
+                },
+            ]
+        },
+        tile_count=2,
+    )
+    assert rescued[0].clean is True
+    assert rescued[1].clean is False
+
+    # Escalating 503 overload cooldown: 1st 503 -> ~20s, 2nd consecutive 503 -> ~90s, resets on record_success
+    t_a = time.monotonic()
+    qg.record_failure("vision", "gemini-3.1-flash-lite", FakeAPIError(503, "Overloaded"))
+    st31 = qg.model_states["gemini-3.1-flash-lite"]
+    assert 15.0 <= (st31.cooldown_until - t_a) <= 22.0
+    st31.status = STATUS_ACTIVE
+    t_b = time.monotonic()
+    qg.record_failure("vision", "gemini-3.1-flash-lite", FakeAPIError(503, "Overloaded again"))
+    assert 85.0 <= (st31.cooldown_until - t_b) <= 95.0
+    qg.record_success("gemini-3.1-flash-lite")
+    assert st31.consecutive_503s == 0
+
+
+def test_json_decode_error_fails_over_across_pool_and_aivene_without_exhausting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify repeated truncated/malformed JSON fails over to next Gemini model or single-call Aivene instead of crashing."""
+    from types import SimpleNamespace
+    import app.vision_judge as vj_mod
+    from app.aivene_client import extract_json_payload
+    from app.quota_guard import STATUS_COOLDOWN
+
+    # 1. Resilient JSON parser tolerates trailing commas & markdown fences while still rejecting truncated JSON
+    assert extract_json_payload('```json\n{"tiles": [{"tile": 1, "clean": true,},],}\n```') == {
+        "tiles": [{"tile": 1, "clean": True}]
+    }
+
+    db = DatabaseManager(tmp_path / "json_failover.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    # Speed up retry delay inside unit test
+    async def _fast_sleep(_sec: float, _ev: Any = None) -> None:
+        return None
+    monkeypatch.setattr(qg, "_interruptible_sleep", _fast_sleep)
+
+    # 2. First Gemini model returns truncated JSON twice -> automatically fails over to 2nd Gemini model!
+    seen_models: list[str] = []
+
+    def _broken_first_good_second(model_id: str) -> dict[str, Any]:
+        seen_models.append(model_id)
+        if model_id == "gemini-3.1-flash-lite":
+            return extract_json_payload('{"tiles": [{"tile": 1, "reason": "truncated mid-str')
+        return {"ok": True, "by": model_id}
+
+    res, used = asyncio.run(qg.execute_with_routing("vision", _broken_first_good_second))
+    assert used == "gemini-3.5-flash-lite"
+    assert res == {"ok": True, "by": "gemini-3.5-flash-lite"}
+    assert seen_models == ["gemini-3.1-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+    # Failed model got brief cooldown (NOT permanent EXHAUSTED!)
+    assert qg.model_states["gemini-3.1-flash-lite"].status == STATUS_COOLDOWN
+
+    # 3. If ALL Gemini models return truncated JSON on a single call while Aivene is configured:
+    #    _execute_vision_json bumps max_output_tokens on retries, fails over cleanly to Aivene for THIS call,
+    #    and leaves aivene_fallback_pools["vision"] False (Gemini not permanently daily-exhausted!).
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+    monkeypatch.setenv("AIVENE_API_KEY", "fake-aivene-key")
+    qg2 = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    monkeypatch.setattr(qg2, "_interruptible_sleep", _fast_sleep)
+    judge = VisionJudge(db=db, quota_guard=qg2)
+
+    seen_budgets: list[int] = []
+    aivene_calls: list[str] = []
+
+    def _always_truncated_gemini(_client: Any, *, max_output_tokens: int, **_kw: Any) -> Any:
+        seen_budgets.append(max_output_tokens)
+        return SimpleNamespace(text='{"tiles": [{"tile": 1, "clean": tr')
+
+    def _good_aivene(*, model_id: str, **_kw: Any) -> tuple[Any, Any, str]:
+        aivene_calls.append(model_id)
+        return {"tiles": [{"tile": 1, "clean": True}]}, SimpleNamespace(usage_metadata=None), model_id
+
+    monkeypatch.setattr(vj_mod, "_generate_json_with_budget", _always_truncated_gemini)
+    monkeypatch.setattr(vj_mod, "call_aivene_json_sync", _good_aivene)
+
+    payload, _resp, model_used = asyncio.run(
+        judge._execute_vision_json(
+            task_tier="precision",
+            prompt="audit tiles",
+            image_bytes=b"fakejpg",
+            temperature=0.0,
+            max_output_tokens=1200,
+        )
+    )
+    assert payload == {"tiles": [{"tile": 1, "clean": True}]}
+    assert model_used == "aivene/gemma-4-31b-it"
+    assert aivene_calls == ["gemma-4-31b-it"]
+    assert seen_budgets[0] == 1200 and seen_budgets[1] >= 4096
+    assert qg2.aivene_fallback_pools["vision"] is False
 
 

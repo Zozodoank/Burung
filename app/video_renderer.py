@@ -1992,10 +1992,16 @@ class VideoRenderer:
             clean_phashes = {i: shot_phashes[i] for i in vision_clean_indices if i in shot_phashes}
             dup_map = find_duplicate_shot_indices(clean_phashes)
 
-            # Also cap repetitive same-tripod scenes (3rd+ shot from identical (video_id, scene_cluster_id))
-            # whenever reserve footage from a genuinely different visual scene is available!
+            # Optional best-effort scene-variety upgrades (3rd+ non-pHash-duplicate shot from same tripod scene):
+            # run AFTER mandatory dirty & true-pHash-duplicate replacements, and fall back to the verified-clean
+            # non-duplicate original shot rather than aborting the render if alternate-scene reserve runs out!
+            variety_upgrade_map: dict[int, int] = {}
             if reserve_clips:
                 seen_scene_shots: dict[tuple[str, int], list[int]] = {}
+                sim_alt_budgets: list[tuple[tuple[str, int], float]] = [
+                    ((rc.video_id, int(getattr(rc, "scene_cluster_id", -1))), float(rc.duration))
+                    for rc in reserve_clips
+                ]
                 for s_i in vision_clean_indices:
                     if s_i in dup_map or (vocal_shot_idx is not None and s_i == vocal_shot_idx):
                         continue
@@ -2005,24 +2011,33 @@ class VideoRenderer:
                         continue
                     sk_i = (sh_i.clip.video_id, cid_i)
                     prev_list = seen_scene_shots.setdefault(sk_i, [])
-                    has_alt_reserve = any(
-                        (rc.video_id, int(getattr(rc, "scene_cluster_id", -1))) != sk_i
-                        and rc.duration >= shot_durations[s_i] - 0.02
-                        for rc in reserve_clips
+                    need_dur = shot_durations[s_i] - 0.02
+                    matched_slot = next(
+                        (
+                            b_idx
+                            for b_idx, (b_sk, b_rem) in enumerate(sim_alt_budgets)
+                            if b_sk != sk_i and b_rem >= need_dur
+                        ),
+                        None,
                     )
-                    if len(prev_list) >= 2 and has_alt_reserve:
-                        dup_map[s_i] = prev_list[0]
+                    if len(prev_list) >= 2 and matched_slot is not None:
+                        b_sk, b_rem = sim_alt_budgets[matched_slot]
+                        sim_alt_budgets[matched_slot] = (b_sk, max(0.0, b_rem - shot_durations[s_i]))
+                        variety_upgrade_map[s_i] = prev_list[0]
                     else:
                         prev_list.append(s_i)
 
             duplicate_shots_blocked = len(dup_map)
 
+            # Prioritize mandatory replacements (dirty & true pHash replays) BEFORE optional variety upgrades
             flagged_entries: list[tuple[int, str]] = []
             for s_idx in range(len(rendered_shot_paths)):
                 if s_idx in dirty_map:
                     flagged_entries.append((s_idx, dirty_map[s_idx]))
                 elif s_idx in dup_map:
                     flagged_entries.append((s_idx, f"visual_duplicate_of_shot#{dup_map[s_idx] + 1}"))
+            for s_idx in sorted(variety_upgrade_map):
+                flagged_entries.append((s_idx, f"variety_upgrade_of_shot#{variety_upgrade_map[s_idx] + 1}"))
 
             flagged_set = {idx for idx, _ in flagged_entries}
             verified_clean_indices = [
@@ -2038,10 +2053,11 @@ class VideoRenderer:
                     "WARNING",
                     "RENDER",
                     f"Final shot gate flagged {len(flagged_entries)}/{len(rendered_shot_paths)} shot(s) "
-                    f"(dirty={len(dirty_map)}, duplicate={len(dup_map)}) -> replacing strictly from FRESH unused "
-                    f"reserve footage ({sum(c.duration for c in reserve_clips):.1f}s available, zero cloning)...",
+                    f"(dirty={len(dirty_map)}, duplicate={len(dup_map)}, variety_swap={len(variety_upgrade_map)}) -> "
+                    f"replacing strictly from FRESH unused reserve footage ({sum(c.duration for c in reserve_clips):.1f}s available, zero cloning)...",
                 )
                 for bad_idx, reason in flagged_entries:
+                    is_optional_variety = reason.startswith("variety_upgrade_of_shot#")
                     target_dur = shot_durations[bad_idx]
                     orig_shot = planned_shots[bad_idx]
                     replaced = False
@@ -2175,7 +2191,7 @@ class VideoRenderer:
                         if cnt_k >= 2 and sk_k not in avoid_scenes:
                             avoid_scenes.append(sk_k)
 
-                    for attempt in range(1, 11):
+                    for attempt in range(1, 4):
                         if cancel_event is not None and cancel_event.is_set():
                             raise asyncio.CancelledError("Render cancelled during fresh reserve replacement")
 
@@ -2294,6 +2310,22 @@ class VideoRenderer:
                         break
 
                     if not replaced:
+                        orig_hashes = shot_phashes.get(bad_idx, [])
+                        orig_still_unique = not any(
+                            is_shot_visually_duplicate(orig_hashes, kh) for kh in kept_phashes.values()
+                        )
+                        if is_optional_variety and orig_still_unique:
+                            if orig_hashes:
+                                kept_phashes[bad_idx] = orig_hashes
+                            verified_clean_indices.append(bad_idx)
+                            verified_clean_indices.sort()
+                            self.db.add_log(
+                                "INFO",
+                                "RENDER",
+                                f"Retained already-verified-clean non-duplicate shot #{bad_idx + 1} "
+                                f"(optional {reason} skipped after mandatory swaps used distinct-scene reserve).",
+                            )
+                            continue
                         raise DirtyFootageRejectedError(
                             f"Cannot replace flagged shot #{bad_idx + 1} ({reason}) without repeating an existing scene: "
                             f"unused verified-clean reserve footage exhausted ({sum(c.duration for c in reserve_clips):.1f}s left)."

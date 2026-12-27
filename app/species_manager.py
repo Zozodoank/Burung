@@ -10,7 +10,7 @@ from typing import Any, Optional
 from google import genai
 from google.genai import types
 
-from app.aivene_client import call_aivene_json_sync
+from app.aivene_client import call_aivene_json_sync, extract_json_payload
 from app.db import DatabaseManager
 from app.quota_guard import AiveneFallbackRequired, QuotaGuard
 from data.seed_species import (
@@ -117,7 +117,7 @@ class SpeciesManager:
                 raw_text = (response.text or "").strip()
                 if not raw_text:
                     raise ValueError("Empty JSON response from Gemini species expander")
-                return json.loads(raw_text)
+                return extract_json_payload(raw_text)
 
             try:
                 payload, model_used = await self.quota_guard.execute_with_routing(

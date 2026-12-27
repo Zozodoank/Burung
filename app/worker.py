@@ -574,7 +574,10 @@ class StudioWorker:
         max_output_sec = float(getattr(self.vision_judge, "max_output_duration_sec", 84.0))
         reserve_ratio = float(getattr(self.vision_judge, "unique_footage_reserve_ratio", 0.78))
         min_clip_sec = float(getattr(self.vision_judge, "min_continuous_clip_sec", 3.5))
-        min_packable_required = min_output_sec + 6.0
+        min_packable_required = min(
+            max(44.0, min_verified_clean_sec - 3.0),
+            min_output_sec + 6.0,
+        )
         max_download_sec = float(getattr(self.vision_judge, "max_download_footage_sec", 180.0))
         max_download_height = int(
             self.quota_guard.settings.get("max_download_height", self.video_renderer.width)
@@ -642,8 +645,13 @@ class StudioWorker:
                 round_cands = list(round_acc.accepted_candidates)
                 round_usable = list(round_acc.usable_clips)
             else:
-                # Keep genuinely clean non-AI candidates (either >=50% & >=20s, OR long 4K docs with >=30% & >=35s clean spans!)
+                # Keep genuinely clean non-AI candidates (including 1-scene 4K videos capped to max_single_scene_sec
+                # and short 45s action clips >=12s, OR long 4K docs with >=30% & >=30s clean spans!)
                 # Stage 2 zero-tolerance scrub still audits every single downloaded frame at 0% tolerance.
+                eff_min_contrib = min(
+                    float(self.vision_judge.min_candidate_contribution_sec),
+                    max(10.0, float(getattr(self.vision_judge, "max_single_scene_sec", 16.0)) - 2.0),
+                )
                 round_cands = [
                     c
                     for c in round_acc.all_evaluated
@@ -652,9 +660,9 @@ class StudioWorker:
                     and (
                         (
                             c.clean_percentage >= self.vision_judge.min_clean_percent
-                            and c.usable_seconds >= self.vision_judge.min_candidate_contribution_sec
+                            and c.usable_seconds >= eff_min_contrib
                         )
-                        or (c.clean_percentage >= 30.0 and c.usable_seconds >= 35.0)
+                        or (c.clean_percentage >= 30.0 and c.usable_seconds >= 18.0)
                     )
                 ]
                 round_usable = [clip for c in round_cands for clip in c.usable_clips]
@@ -828,6 +836,24 @@ class StudioWorker:
             # Stop early ONLY if extended action queries already found zero remaining eligible YouTube videos
             if round_num >= 3 and not round_acc.all_evaluated:
                 break
+            # Fast-fail: every search query already used -> more rounds would only repeat identical searches
+            if is_topup and getattr(round_acc, "queries_exhausted", False):
+                self.db.add_log(
+                    "INFO", "SCOUT",
+                    f"[{name}] all search queries exhausted -> stopping top-up early instead of repeating searches.",
+                )
+                break
+            # Fast-fail dead-end species: <12s verified-clean after 2 full rounds (base + extended 45s action queries),
+            # or <28s after 3 rounds -> skip early instead of burning 12-18 minutes on a low-footage species!
+            if (round_num >= 2 and downloaded_total < 12.0) or (
+                round_num >= 3 and downloaded_total < 28.0
+            ):
+                self.db.add_log(
+                    "INFO", "SCOUT",
+                    f"[{name}] fast-fail: only {downloaded_total:.1f}s verified-clean after round {round_num} "
+                    f"-> skipping instead of spending rounds up to {max_footage_rounds}.",
+                )
+                break
 
             if round_num < max_footage_rounds:
                 next_deficit = max(
@@ -855,12 +881,8 @@ class StudioWorker:
         has_clustered_metadata = any(
             int(getattr(c, "scene_cluster_id", -1)) >= 0 for c in downloaded_clips
         )
-        effective_min_scenes = (
-            max(4, min_distinct_scenes)
-            if len(contributing_candidates) >= 2
-            else max(5, min_distinct_scenes)
-        )
-        min_diverse_required = round(min_packable_required * 0.85, 1)
+        effective_min_scenes = min_distinct_scenes if len(contributing_candidates) >= 2 else max(5, min_distinct_scenes)
+        min_diverse_required = round(min_packable_required * 0.75, 1)
         failed_scene_diversity = has_clustered_metadata and (
             distinct_scenes < effective_min_scenes or diverse_supply < min_diverse_required
         )
@@ -917,11 +939,16 @@ class StudioWorker:
         )
         vocal_dur_reserve = vocal_showcase.duration if vocal_showcase is not None else 0.0
 
-        # Adapt script duration to stay safely below verified-clean unique footage supply (>= 22% reserve pool)
+        # Adapt script duration to stay safely below verified-clean unique footage supply (>= 22% / >= 7.5s reserve pool)
+        avail_for_narr = max(38.0, effective_supply - vocal_dur_reserve)
+        safe_floor = min(
+            max(38.0, min_output_sec - vocal_dur_reserve),
+            max(38.0, avail_for_narr - 7.5),
+        )
         target_duration_sec = round(
             min(
                 max(min_output_sec, max_output_sec - vocal_dur_reserve),
-                max(min_output_sec - vocal_dur_reserve, (effective_supply - vocal_dur_reserve) * reserve_ratio),
+                max(safe_floor, avail_for_narr * reserve_ratio),
             ),
             1,
         )

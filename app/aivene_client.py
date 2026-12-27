@@ -67,10 +67,10 @@ def is_aivene_configured() -> bool:
 
 
 def extract_json_payload(raw_text: str) -> Any:
-    """Parse strict or markdown-fenced JSON returned by OpenAI-compatible vision/text models."""
+    """Parse strict, markdown-fenced, or trailing-comma JSON returned by Gemini / OpenAI-compatible models."""
     text = (raw_text or "").strip()
     if not text:
-        raise ValueError("Empty JSON response from Aivene API")
+        raise ValueError("Empty JSON response from AI model")
 
     # Strip optional <think>...</think> reasoning block if a model emits one
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
@@ -80,8 +80,15 @@ def extract_json_payload(raw_text: str) -> Any:
     if fence:
         text = fence.group(1).strip()
 
+    def _loads_relaxed(candidate: str) -> Any:
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            cleaned = re.sub(r",\s*([}\]])", r"\1", candidate)
+            return json.loads(cleaned)
+
     try:
-        return json.loads(text)
+        return _loads_relaxed(text)
     except json.JSONDecodeError:
         pass
 
@@ -90,14 +97,14 @@ def extract_json_payload(raw_text: str) -> Any:
     arr_start = text.find("[")
     starts = [i for i in (obj_start, arr_start) if i >= 0]
     if not starts:
-        raise ValueError(f"Aivene response did not contain JSON: {text[:160]}")
+        raise ValueError(f"AI response did not contain JSON: {text[:160]}")
     first = min(starts)
     open_ch = text[first]
     close_ch = "}" if open_ch == "{" else "]"
     last = text.rfind(close_ch)
     if last <= first:
-        raise ValueError(f"Aivene response JSON truncated: {text[:160]}")
-    return json.loads(text[first : last + 1])
+        raise ValueError(f"AI response JSON truncated: {text[:160]}")
+    return _loads_relaxed(text[first : last + 1])
 
 
 def _extract_message_text(payload: dict[str, Any]) -> str:

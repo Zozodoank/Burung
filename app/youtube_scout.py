@@ -795,10 +795,28 @@ class YouTubeScout:
         if norm_common in norm_title or (norm_sci and norm_sci in norm_title):
             return True
 
-        # Check genus or specific epithet (length >= 5)
-        sci_parts = [p for p in norm_sci.split() if len(p) >= 5]
-        if any(re.search(rf"\b{re.escape(p)}\b", norm_title) for p in sci_parts):
+        # Check specific epithet vs shared genus (do not let shared genus like 'Halcyon cyanoventris'
+        # bypass sibling checks when target is 'Halcyon pileata')
+        sci_tokens = norm_sci.split()
+        genus = sci_tokens[0] if sci_tokens else ""
+        epithet = sci_tokens[1] if len(sci_tokens) >= 2 else ""
+        if len(epithet) >= 5 and re.search(rf"\b{re.escape(epithet)}\b", norm_title):
             return True
+        has_genus = len(genus) >= 5 and bool(re.search(rf"\b{re.escape(genus)}\b", norm_title))
+        if has_genus and epithet:
+            non_latin_words = {
+                "bird", "birds", "wild", "wildlife", "nature", "video", "footage", "sound", "sounds",
+                "call", "calls", "calling", "song", "singing", "nest", "nesting", "hunting", "foraging",
+                "feeding", "flying", "flight", "courtship", "display", "documentary", "species", "chicks",
+            }
+            for m_epi in re.finditer(rf"\b{re.escape(genus)}\s+([a-z]{{4,}})\b", norm_title):
+                cand_epi = m_epi.group(1)
+                if (
+                    cand_epi != epithet
+                    and cand_epi not in norm_common.split()
+                    and cand_epi not in non_latin_words
+                ):
+                    return False
 
         # Extract core bird head phrase (handle compounds like 'bee eater', 'bird of paradise', 'cock of the rock', 'sea eagle', 'night heron')
         common_tokens = norm_common.split()
@@ -855,20 +873,26 @@ class YouTubeScout:
         has_distinctive = any(
             re.search(rf"\b{re.escape(t)}(?:s|es)?\b", norm_title) for t in distinctive_tokens
         )
-        if not (has_head or has_distinctive):
+        if not (has_head or has_distinctive or has_genus):
             return False
 
         # Reject explicit wrong sibling-species prefix right before the head noun (e.g., "Red Kite" for "Black Kite",
-        # "Collared Kingfisher" for "Common Kingfisher", "Black Palm Cockatoo" for "Red-tailed Black Cockatoo")
+        # "Black Kite" for "Black-winged Kite", "White-tailed Tropicbird" for "Red-tailed Tropicbird",
+        # "Orange-fronted Parakeet" for "Orange-chinned Parakeet", "Javan Kingfisher" for "Black-capped Kingfisher")
         qualifier_tokens = [
             t for t in common_tokens if t not in head_phrase.split() and t not in ("of", "the", "and", "s")
         ]
-        target_qual_present = any(
-            re.search(rf"\b{re.escape(q)}\b", norm_title) for q in qualifier_tokens if len(q) >= 3
-        )
-        if qualifier_tokens and not target_qual_present:
+        if qualifier_tokens:
             sibling_prefixes = (
                 "red", "white", "yellow", "blue", "green", "black", "brown", "grey", "gray", "golden",
+                "common", "spotted", "solitary", "pectoral", "marsh", "curlew", "least", "western", "eastern",
+                "northern", "southern", "greater", "semipalmated", "purple", "purple rumped", "crimson backed",
+                "olive backed", "green tailed", "white tailed", "blue footed", "red footed", "masked", "white capped",
+                "orange fronted", "orange winged", "orange bellied", "canary winged", "rose ringed", "monk",
+                "javan", "oriental", "stork billed", "ruddy", "cape", "burchell", "bali", "metallic",
+                "superb", "violet backed", "chestnut tailed", "rosy", "barrow", "bufflehead",
+                "fronted", "bellied", "winged", "rumped", "throated", "breasted", "cheeked", "shouldered", "capped",
+                "billed", "tailed", "crested",
                 "palm", "glossy", "collared", "belted", "pied", "swallow tailed", "brahminy", "mississippi",
                 "white throated", "white breasted", "blue cheeked", "little", "lesser", "bald", "harpy",
                 "martial", "crowned", "philippine", "wedge tailed", "steller", "emperor", "king", "adelie",
@@ -882,9 +906,20 @@ class YouTubeScout:
                 last_word,
                 last_word[:-1] + "ies" if last_word.endswith("y") and len(last_word) > 3 else last_word + "s",
             }
+            anatomical_mods = {
+                "billed", "tailed", "crested", "crowned", "throated", "bellied", "winged", "backed",
+                "headed", "necked", "footed", "eyed", "faced", "capped", "breasted", "rumped",
+                "cheeked", "shouldered", "chinned", "fronted", "wattled", "collared", "ringed",
+            }
+            if len(common_tokens) >= 3 and common_tokens[-2] not in anatomical_mods:
+                tail2 = " ".join(common_tokens[-2:])
+                check_heads.add(tail2)
+                check_heads.add(
+                    tail2[:-1] + "ies" if tail2.endswith("y") and len(tail2) > 3 else tail2 + "s"
+                )
             head_pat = "|".join(re.escape(v) for v in sorted(check_heads, key=len, reverse=True))
             for pref in sibling_prefixes:
-                if pref in norm_common:
+                if re.search(rf"\b{re.escape(pref)}\s+(?:black\s+)?(?:{head_pat})\b", norm_common):
                     continue
                 if re.search(rf"\b{re.escape(pref)}\s+(?:black\s+)?(?:{head_pat})\b", norm_title):
                     return False
@@ -1435,10 +1470,24 @@ class YouTubeScout:
             all_queries.insert(0, pq)
         if prior_queries is not None:
             untried = [q for q in all_queries if q not in prior_queries]
-            queries = untried if untried else all_queries
+            if not untried:
+                self.db.add_log(
+                    "INFO",
+                    "SCOUT",
+                    f"All search queries already tried for {species['common_name']}; skipping duplicate searches.",
+                )
+                return AccumulationResult(
+                    passed=False,
+                    weighted_clean_percent=0.0,
+                    total_usable_seconds=0.0,
+                    summary_reason="All search queries exhausted for this species.",
+                    queries_exhausted=True,
+                )
+            queries = untried
         else:
             queries = all_queries
-        seen_ids: set[str] = set(exclude_video_ids or ())
+        unusable_ids: set[str] = self.__dict__.setdefault("_unusable_video_ids", set())
+        seen_ids: set[str] = set(exclude_video_ids or ()) | unusable_ids
         raw_candidates: list[dict[str, Any]] = []
 
         # Collect leads across rotated queries and verify >=1080p stream availability
@@ -1584,6 +1633,8 @@ class YouTubeScout:
                 )
                 if meta is not None:
                     hd_candidates.append(meta)
+                else:
+                    unusable_ids.add(str(lead["id"]))
 
             if len(hd_candidates) >= target_hd_pool:
                 break
@@ -1673,7 +1724,7 @@ class YouTubeScout:
             cand_scene_count, _ = await asyncio.to_thread(
                 cluster_visual_scenes,
                 [fp for _, fp in frames],
-                similarity_threshold=0.78,
+                similarity_threshold=0.82,
             )
 
             grid_path = job_dir / f"grid_{cand.video_id}.jpg"
@@ -1810,7 +1861,11 @@ class YouTubeScout:
             if any("ai_generated" in str(r).lower() for r in (ev.reject_reasons or [])):
                 final_verdict = "ai_rejected"
             else:
-                final_verdict = ev.verdict if latest_result.passed else "rejected"
+                final_verdict = (
+                    ev.verdict
+                    if latest_result.passed
+                    else ("partial_used" if ev.accepted else "rejected")
+                )
             self.db.record_processed_video(
                 video_id=ev.video_id,
                 species_id=species["id"],

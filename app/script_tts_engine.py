@@ -22,7 +22,7 @@ from google import genai
 from google.genai import types
 
 from app import MODELS_DIR, resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
-from app.aivene_client import call_aivene_json_sync
+from app.aivene_client import call_aivene_json_sync, extract_json_payload
 from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.quota_guard import (
@@ -567,11 +567,19 @@ class ScriptTTSEngine:
                     http_options=types.HttpOptions(timeout=55_000),
                 )
 
+                attempt_n = {"n": 0}
+
                 def _call(model_id: str) -> tuple[dict[str, Any], Any]:
+                    attempt_n["n"] += 1
+                    eff_tokens = (
+                        SCRIPT_MAX_OUTPUT_TOKENS
+                        if attempt_n["n"] == 1
+                        else max(SCRIPT_MAX_OUTPUT_TOKENS * 2, 4096)
+                    )
                     cfg_kwargs: dict[str, Any] = {
                         "response_mime_type": "application/json",
                         "temperature": 0.80,
-                        "max_output_tokens": SCRIPT_MAX_OUTPUT_TOKENS,
+                        "max_output_tokens": eff_tokens,
                         "thinking_config": types.ThinkingConfig(thinking_budget=SCRIPT_THINKING_BUDGET),
                     }
                     try:
@@ -601,7 +609,7 @@ class ScriptTTSEngine:
                     raw_text = (response.text or "").strip()
                     if not raw_text:
                         raise ValueError("Empty JSON response from Gemini Scriptwriter")
-                    return json.loads(raw_text), response
+                    return extract_json_payload(raw_text), response
 
                 try:
                     (out_payload, out_resp), out_model = await self.quota_guard.execute_with_routing(

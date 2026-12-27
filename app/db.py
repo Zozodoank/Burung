@@ -251,6 +251,30 @@ class DatabaseManager:
 
     def recover_from_crash(self, temp_dir: Path = TEMP_DIR) -> dict[str, int]:
         """Reset interrupted 'processing' rows to 'pending' and purge orphan temp folders."""
+        import os
+        import socket
+
+        # Safety guard: NEVER wipe live TEMP_DIR or active 'processing' species when test suite / TestClient
+        # boots against the production workspace while a live uvicorn studio server is listening!
+        try:
+            is_prod_paths = (
+                Path(temp_dir).resolve() == TEMP_DIR.resolve()
+                and self.db_path.resolve() == DB_PATH.resolve()
+            )
+        except Exception:
+            is_prod_paths = False
+
+        if is_prod_paths:
+            if os.getenv("AVIAN_TEST_RUNNER", "").strip() == "1" or "PYTEST_CURRENT_TEST" in os.environ:
+                return {"recovered_species": 0, "cleaned_temp_items": 0}
+            port = int(os.getenv("STUDIO_PORT", "8765") or 8765)
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                    # Another live studio process is already bound to STUDIO_PORT
+                    return {"recovered_species": 0, "cleaned_temp_items": 0}
+            except OSError:
+                pass
+
         recovered_rows = 0
         cleaned_dirs = 0
 

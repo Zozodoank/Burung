@@ -19,7 +19,11 @@ from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
 
 from app import resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
-from app.aivene_client import AiveneAuthOrBillingError, call_aivene_json_sync
+from app.aivene_client import (
+    AiveneAuthOrBillingError,
+    call_aivene_json_sync,
+    extract_json_payload,
+)
 from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.fonts import load_pil_font
@@ -219,6 +223,7 @@ class AccumulationResult:
     all_evaluated: list[EvaluatedCandidate] = field(default_factory=list)
     vision_models_used: list[str] = field(default_factory=list)
     summary_reason: str = ""
+    queries_exhausted: bool = False
 
     @property
     def usable_clips(self) -> list[UsableClip]:
@@ -619,7 +624,7 @@ def compute_scene_color_signature(frame_path: Path) -> Optional[np.ndarray]:
 def cluster_visual_scenes(
     frame_paths: Sequence[Path],
     *,
-    similarity_threshold: float = 0.78,
+    similarity_threshold: float = 0.82,
 ) -> tuple[int, list[int]]:
     """Group frames sharing the same camera setup/background habitat into scene clusters; return (count, cluster_ids)."""
     clusters: list[list[np.ndarray]] = []
@@ -1049,9 +1054,9 @@ def parse_box2d_framing_grid(
 SAFE_ZONE_LEFT_X = 0.16
 SAFE_ZONE_RIGHT_X = 0.84
 
-VISION_CONTACT_MAX_TOKENS = 1536
-VISION_AUDIT_MAX_TOKENS = 1800
-VISION_FRAMING_MAX_TOKENS = 1024
+VISION_CONTACT_MAX_TOKENS = 2048
+VISION_AUDIT_MAX_TOKENS = 2048
+VISION_FRAMING_MAX_TOKENS = 1200
 
 
 def _is_thinking_or_invalid_arg_400(exc: Exception) -> bool:
@@ -1784,7 +1789,12 @@ class VisionJudge:
 
             def _gemini_call(model_id: str) -> tuple[Any, Any]:
                 attempt_n["n"] += 1
-                temp = temperature if attempt_n["n"] == 1 else min(0.2, temperature + 0.1)
+                # Bump output token budget on retries / failover so verbose or thinking models never truncate JSON
+                eff_max_tokens = (
+                    max_output_tokens
+                    if attempt_n["n"] == 1
+                    else max(max_output_tokens * 2, 4096)
+                )
                 response = _generate_json_with_budget(
                     client,
                     model_id=model_id,
@@ -1792,14 +1802,14 @@ class VisionJudge:
                         types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
                         prompt,
                     ],
-                    temperature=temp,
-                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                    max_output_tokens=eff_max_tokens,
                     thinking_budget=0,
                 )
                 raw_text = (response.text or "").strip()
                 if not raw_text:
                     raise ValueError("Empty JSON response from Gemini Vision")
-                return json.loads(raw_text), response
+                return extract_json_payload(raw_text), response
 
             try:
                 (raw_payload, raw_response), model_used = await self.quota_guard.execute_with_routing(
@@ -1827,7 +1837,7 @@ class VisionJudge:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Vision Aivene fallback cancelled")
 
-        timeout_s = float(call_timeout_sec or 55.0)
+        timeout_s = max(55.0, float(call_timeout_sec or 55.0))
         raw_payload, aivene_resp, used_model = await asyncio.wait_for(
             asyncio.to_thread(
                 call_aivene_json_sync,
@@ -2062,7 +2072,7 @@ class VisionJudge:
             max_output_tokens=VISION_CONTACT_MAX_TOKENS,
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,
-            call_timeout_sec=50.0,
+            call_timeout_sec=32.0,
         )
 
         if cost_tracker is not None:
@@ -2163,11 +2173,16 @@ class VisionJudge:
                 summary_reason="Direct pass on multi-scene Candidate #1.",
             )
 
-        # Rule 2: Complementary accumulation of candidates contributing >= min_candidate_contribution_sec
+        # Rule 2: Complementary accumulation of candidates contributing >= effective_min_contrib
+        # (never higher than max_single_scene_sec so anti-monotony-capped 1-scene 4K videos are never discarded!)
+        effective_min_contrib = min(
+            self.min_candidate_contribution_sec,
+            max(10.0, self.max_single_scene_sec - 2.0),
+        )
         contributors = [
             c
             for c in evaluated
-            if c.usable_seconds >= self.min_candidate_contribution_sec and c.clean_percentage > 0.0
+            if c.usable_seconds >= effective_min_contrib and c.clean_percentage > 0.0
         ]
         if not contributors:
             return AccumulationResult(
@@ -2178,7 +2193,7 @@ class VisionJudge:
                 all_evaluated=list(evaluated),
                 vision_models_used=models_used,
                 summary_reason=(
-                    f"No candidate contributed >= {self.min_candidate_contribution_sec:.0f}s "
+                    f"No candidate contributed >= {effective_min_contrib:.0f}s "
                     f"of valid clean 9:16 footage."
                 ),
             )
@@ -2310,7 +2325,7 @@ class VisionJudge:
             f"photo-frame/slideshow borders, picture-in-picture photo cards, split-screen borders, OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the tile.\n"
             f"- has_bird = true ONLY if a real wild bird (not AI/CGI, not a coin, object, empty foliage, or black screen) is clearly visible "
             f"in natural wild habitat (NOT in a metal cage, wire mesh, aviary, feeding bowl, or domestic farm yard).\n"
-            f"- has_bird_face = true if the MAIN wild bird's HEAD/FACE is clearly recognizable inside the tile "
+            f"- has_bird_face = true if the MAIN wild bird's HEAD/FACE is recognizable inside the tile (small or distant birds count as long as the whole bird is visible and its head and beak outline can be made out) "
             f"(for close/medium shots: visible eye and beak/face; for dynamic active wild behaviors such as flying, hovering, "
             f"diving, hunting prey, flocking in a colony, chasing, nest building, or courtship dancing: a clearly visible whole "
             f"wild bird whose head is intact and NOT cut off at frame edges also counts as has_bird_face = true!). "
@@ -2323,7 +2338,9 @@ class VisionJudge:
             f"{action_rule}"
             f"- clean = true ONLY if is_ai_or_cgi is false AND has_human is false AND has_text_or_graphic is false AND has_bird is true "
             f"AND has_bird_face is true AND face_cropped is false AND the frame is sharp/usable.\n"
-            f"- When in ANY doubt at all (especially if a frame looks slightly AI-generated or synthetic), set clean = false.\n"
+            f"- Set clean = false whenever a concrete defect is present or clearly plausible (human, text/graphic, cropped head, obvious AI artifact). "
+            f"Do NOT reject real footage only because the bird is small in a wide shot, the image is sharp/saturated, has shallow depth of field, or is slow-motion. "
+            f"Set is_ai_or_cgi = true ONLY when you can point to a concrete artifact (melted/extra limbs, waxy plastic feathers, impossible physics or habitat).\n"
             f"- Keep JSON ultra-compact: set \"reason\": \"\" (empty string) for EVERY tile with clean = true, and <= 6 words for rejected tiles.\n\n"
             f"Return STRICT JSON object with key 'tiles' as a JSON ARRAY containing {tile_count} objects (tile 1 through {tile_count}):\n"
             f'{{"tiles": [{{"tile": 1, "clean": true, "is_ai_or_cgi": false, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "has_bird_face": true, "face_cropped": false{action_example}, "reason": ""}}]}}'
@@ -2399,18 +2416,55 @@ class VisionJudge:
             else:
                 canon = normalize_behavior_highlights(raw_beh) if raw_beh else ()
                 behavior_label = canon[0] if canon else ""
+            reason = str(item.get("reason") or "").strip()
+            reason_low = reason.lower()
             declared_clean = bool(item.get("clean", False))
-            is_clean = (
-                declared_clean
-                and (not is_ai_or_cgi)
+            all_safety_flags_clean = (
+                (not is_ai_or_cgi)
                 and (not has_human)
                 and (not has_text)
                 and has_bird
                 and has_bird_face
                 and (not face_cropped)
             )
+            has_concrete_defect_reason = bool(
+                reason_low
+                and any(
+                    tok in reason_low
+                    for tok in (
+                        "blur",
+                        "dark",
+                        "black",
+                        "cage",
+                        "captiv",
+                        "zoo",
+                        "wrong",
+                        "photo",
+                        "static",
+                        "freeze",
+                        "human",
+                        "person",
+                        "hand",
+                        "text",
+                        "logo",
+                        "watermark",
+                        "caption",
+                        "subtitle",
+                        "crop",
+                        "cut",
+                        "edge",
+                        "ai",
+                        "cgi",
+                        "synthetic",
+                    )
+                )
+            )
+            # Guard against over-strict models setting clean=false while reporting 0 defect flags & no concrete defect
+            effective_declared_clean = declared_clean or (
+                all_safety_flags_clean and not has_concrete_defect_reason
+            )
+            is_clean = effective_declared_clean and all_safety_flags_clean
 
-            reason = str(item.get("reason") or "").strip()
             if not is_clean and not reason:
                 tags = []
                 if is_ai_or_cgi:
@@ -2530,7 +2584,7 @@ class VisionJudge:
                 max_output_tokens=VISION_AUDIT_MAX_TOKENS,
                 cancel_event=cancel_event,
                 on_cooldown_wait=on_cooldown_wait,
-                call_timeout_sec=50.0,
+                call_timeout_sec=32.0,
             )
 
             if cost_tracker is not None:
@@ -2680,7 +2734,7 @@ class VisionJudge:
                 expect_json_array=True,
                 cancel_event=cancel_event,
                 on_cooldown_wait=on_cooldown_wait,
-                call_timeout_sec=50.0,
+                call_timeout_sec=32.0,
             )
 
             if cost_tracker is not None:
@@ -2934,6 +2988,7 @@ class VisionJudge:
             batch_size=16,
             frame_aspect="safe_center",
             label_behavior=True,
+            task_tier="precision",
             pre_rejected_reasons=static_pre_rejected,
             cancel_event=cancel_event,
             on_cooldown_wait=on_cooldown_wait,
@@ -3073,7 +3128,7 @@ class VisionJudge:
                     _, local_clusters = await asyncio.to_thread(
                         cluster_visual_scenes,
                         [all_frame_paths[g_idx] for _, g_idx in in_span],
-                        similarity_threshold=0.78,
+                        similarity_threshold=0.82,
                     )
                     cur_st = sp_start
                     cur_cl = local_clusters[0]
@@ -3166,7 +3221,7 @@ class VisionJudge:
             distinct_scrub_scenes, seg_clusters = await asyncio.to_thread(
                 cluster_visual_scenes,
                 segment_rep_frames,
-                similarity_threshold=0.78,
+                similarity_threshold=0.82,
             )
             for seg_obj, cl_id in zip(cleaned_segments, seg_clusters):
                 seg_obj.scene_cluster_id = cl_id if cl_id >= 0 else 0

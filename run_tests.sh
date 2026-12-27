@@ -9,6 +9,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 export PATH="$HOME/.local/bin:$HOME/.deno/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin:$PATH"
+export AVIAN_TEST_RUNNER=1
 
 REINSTALL=0
 if [[ "${1:-}" == "--reinstall" ]]; then
