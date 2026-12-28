@@ -229,7 +229,7 @@ class StudioWorker:
         return {"ok": True, "message": "Batch started.", "state": self.state}
 
     async def stop_after_current(self) -> dict[str, Any]:
-        """Gracefully finish the currently active species, then stop cleanly."""
+        """Gracefully wait until 1 completed video output is delivered, then stop cleanly."""
         if not self.is_running():
             return {"ok": False, "message": "Batch worker is not running.", "state": self.state}
 
@@ -239,14 +239,36 @@ class StudioWorker:
         )
         self._set_status(
             state=STATE_STOPPING_AFTER_CURRENT,
-            banner=f"Graceful stop armed — finishing {species_name}, then halting.",
+            banner=(
+                f"Stop After Current aktif — menyelesaikan 1 video output "
+                f"({species_name}, atau spesies berikutnya bila dilewati) lalu berhenti otomatis."
+            ),
         )
         self.db.add_log(
             "WARNING",
             "SYSTEM",
-            f"STOP AFTER CURRENT requested: will halt cleanly after {species_name}.",
+            f"STOP AFTER CURRENT requested: will halt cleanly only after delivering 1 completed video output "
+            f"(starting with {species_name}).",
         )
-        return {"ok": True, "message": "Will stop after current species completes.", "state": self.state}
+        return {
+            "ok": True,
+            "message": "Will stop cleanly after 1 completed video output is saved.",
+            "state": self.state,
+        }
+
+    def _is_species_completed(self, species_id: int) -> bool:
+        """Return True iff SQLite confirms this species reached status='completed'."""
+        try:
+            conn = self.db._connect()
+            try:
+                row = conn.execute(
+                    "SELECT status FROM species WHERE id = ?", (int(species_id),)
+                ).fetchone()
+                return bool(row and row["status"] == "completed")
+            finally:
+                conn.close()
+        except Exception:
+            return False
 
     async def force_stop(self) -> dict[str, Any]:
         """Immediately terminate active subprocesses, cancel batch task, and clean workspace."""
@@ -349,7 +371,7 @@ class StudioWorker:
                         if self._cancel_event.is_set():
                             raise asyncio.CancelledError("Cancelled during species auto-expansion")
                         self._set_status(
-                            state=STATE_RUNNING,
+                            state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
                             stage="EXPANDING SPECIES",
                             banner=f"Antrean spesies habis — menambah otomatis +120 spesies burung liar baru (percobaan {exp_try}/2)...",
                         )
@@ -414,8 +436,12 @@ class StudioWorker:
                 self._current_species = species
                 self._emit("kpi_update", self.db.get_kpis())
 
+                produced_output = False
                 try:
-                    await self._process_single_species(species)
+                    proc_res = await self._process_single_species(species)
+                    produced_output = (proc_res is True) or (
+                        proc_res is None and self._is_species_completed(species["id"])
+                    )
                 except YouTubeBotBlockedError as bot_exc:
                     self.db.reset_species_to_pending(
                         species["id"],
@@ -509,13 +535,39 @@ class StudioWorker:
                     self._emit("outputs_update", {"outputs": self.db.get_recent_outputs(20)})
 
                 if self._stop_after_current_flag:
+                    if produced_output:
+                        self._stop_after_current_flag = False
+                        self._set_status(
+                            state=STATE_IDLE,
+                            stage="IDLE",
+                            banner=(
+                                f"Graceful stop complete — video output [{species['common_name']}] "
+                                f"berhasil selesai & tersimpan."
+                            ),
+                        )
+                        self.db.add_log(
+                            "INFO",
+                            "SYSTEM",
+                            f"Batch halted cleanly after delivering completed video output [{species['common_name']}].",
+                        )
+                        break
+
+                    # Active species was skipped/aborted/failed without saving an MP4 output:
+                    # keep STOP AFTER CURRENT armed and continue until 1 finished video output is saved!
                     self._set_status(
-                        state=STATE_IDLE,
-                        stage="IDLE",
-                        banner="Graceful stop complete. Batch paused cleanly after last species.",
+                        state=STATE_STOPPING_AFTER_CURRENT,
+                        stage="NEXT SPECIES",
+                        banner=(
+                            f"Stop After Current aktif — [{species['common_name']}] tidak menghasilkan video, "
+                            f"lanjut ke spesies berikutnya sampai 1 video output selesai..."
+                        ),
                     )
-                    self.db.add_log("INFO", "SYSTEM", "Batch halted cleanly after completing current species.")
-                    break
+                    self.db.add_log(
+                        "WARNING",
+                        "SYSTEM",
+                        f"STOP AFTER CURRENT tetap aktif: [{species['common_name']}] belum menghasilkan video output "
+                        f"-> melanjutkan ke spesies berikutnya sampai 1 video selesai ter-render.",
+                    )
 
                 # Brief breather between species
                 await asyncio.sleep(1.5)
@@ -525,8 +577,8 @@ class StudioWorker:
         finally:
             self._task = None
 
-    async def _process_single_species(self, species: dict[str, Any]) -> None:
-        """Execute strict Audio-First pipeline for a single bird/fowl species."""
+    async def _process_single_species(self, species: dict[str, Any]) -> bool:
+        """Execute strict Audio-First pipeline for a single bird/fowl species. Return True iff an MP4 was delivered."""
         name = species["common_name"]
         slug = slugify(name)
         job_id = f"{local_compact_date()}_{slug}_{uuid.uuid4().hex[:6]}"
@@ -565,7 +617,7 @@ class StudioWorker:
                 "Excluded: owl / burung hantu (minim adegan & rawan konten AI)",
             )
             self.db.add_log("WARNING", "SPECIES", f"Blocked owl species [{name}] before scouting.")
-            return
+            return False
 
         # Never discard clean clips if video #1 falls short: keep verified-clean clips
         # and top up with additional videos of the SAME species (up to 3 rounds) until quota/duration is satisfied.
@@ -605,6 +657,7 @@ class StudioWorker:
             max_cands: Optional[int],
             priority_queries: Optional[list[str]] = None,
             min_source_dur_override: Optional[float] = None,
+            disable_scene_cap: bool = False,
         ) -> tuple[Any, list[Any], list[Any]]:
             self._set_status(
                 state=STATE_STOPPING_AFTER_CURRENT if self._stop_after_current_flag else STATE_RUNNING,
@@ -628,12 +681,16 @@ class StudioWorker:
                 include_extended_queries=include_extended,
                 max_candidates_override=max_cands,
             )
-            if min_source_dur_override is not None:
-                scout_sig = inspect.signature(self.youtube_scout.scout_and_judge_species).parameters
-                if "min_source_duration_override" in scout_sig or any(
-                    p.kind is inspect.Parameter.VAR_KEYWORD for p in scout_sig.values()
-                ):
-                    scout_kwargs["min_source_duration_override"] = min_source_dur_override
+            scout_sig = inspect.signature(self.youtube_scout.scout_and_judge_species).parameters
+            has_scout_varkw = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in scout_sig.values()
+            )
+            if min_source_dur_override is not None and (
+                "min_source_duration_override" in scout_sig or has_scout_varkw
+            ):
+                scout_kwargs["min_source_duration_override"] = min_source_dur_override
+            if disable_scene_cap and ("disable_scene_cap" in scout_sig or has_scout_varkw):
+                scout_kwargs["disable_scene_cap"] = True
             round_acc = await self.youtube_scout.scout_and_judge_species(**scout_kwargs)
             for ev in round_acc.all_evaluated:
                 tried_video_ids.add(ev.video_id)
@@ -910,7 +967,7 @@ class StudioWorker:
             )
             self.db.mark_species_skipped(species["id"], reason)
             self.db.add_log("WARNING", "VISION", f"Skipped [{name}]: {reason}")
-            return
+            return False
 
         # Compute weighted cleanliness across all contributing source videos
         if contributing_candidates:
@@ -1174,9 +1231,11 @@ class StudioWorker:
                         max_dl_sec=round(max(90.0, min(max_download_sec, effective_audio_dur * 1.4)), 1),
                         include_extended=True,
                         max_cands=3,
+                        min_source_dur_override=min_action_clip_dur,
+                        disable_scene_cap=True,
                     )
                     rescue_dur = sum(c.duration for c in rescue_clean)
-                    if rescue_clean and rescue_dur >= 20.0:
+                    if rescue_clean and rescue_dur >= 6.0:
                         # Prioritize brand-new clean clips ahead of previous footage so clean scenes come first
                         downloaded_clips = list(rescue_clean) + list(downloaded_clips)
                         rescue_vids = {c.video_id for c in rescue_clean}
@@ -1194,10 +1253,10 @@ class StudioWorker:
 
                 self.db.mark_species_skipped(species["id"], str(dirty_exc))
                 self.db.add_log("WARNING", "VISION", f"Aborted render for [{name}]: {dirty_exc}")
-                return
+                return False
 
         if render_out is None:
-            return
+            return False
 
         # Recompute final cost summary AFTER final Pass 1 shot gate
         api_cost_summary = cost_tracker.summary()
@@ -1228,3 +1287,4 @@ class StudioWorker:
             f"(Vision: {vision_models_str} | Script: {script.script_model_used} | TTS: {narration.tts_engine_used} | "
             f"Tarif: Rp {tariff_idr:,}).",
         )
+        return True

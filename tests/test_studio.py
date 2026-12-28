@@ -4654,3 +4654,72 @@ def test_json_decode_error_fails_over_across_pool_and_aivene_without_exhausting(
     assert qg2.aivene_fallback_pools["vision"] is False
 
 
+def test_stop_after_current_waits_for_completed_output_before_halting(tmp_path: Path) -> None:
+    """Verify STOP AFTER CURRENT never stops on a skipped/aborted/failed species — only after 1 real output video finishes."""
+    import inspect
+    from types import SimpleNamespace
+
+    from app.worker import STATE_IDLE, STATE_STOPPING_AFTER_CURRENT, StudioWorker
+
+    db = DatabaseManager(tmp_path / "stop_after_output.db")
+    db.initialize()
+    db.add_species_batch(
+        [
+            ("Mallard", "Anas platyrhynchos", "waterfowl"),
+            ("Peregrine Falcon", "Falco peregrinus", "raptor"),
+            ("Common Kingfisher", "Alcedo atthis", "exotic"),
+            ("Atlantic Puffin", "Fratercula arctica", "seabird"),
+        ]
+    )
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    worker = StudioWorker(
+        db=db,
+        quota_guard=qg,
+        species_manager=SpeciesManager(db, qg),
+        youtube_scout=SimpleNamespace(),  # type: ignore[arg-type]
+        vision_judge=VisionJudge(db=db, quota_guard=qg),
+        script_tts_engine=SimpleNamespace(),  # type: ignore[arg-type]
+        subtitle_engine=SimpleNamespace(),  # type: ignore[arg-type]
+        video_renderer=SimpleNamespace(width=1080, height=1920, encoder=SimpleNamespace(badge="TEST", codec="libx264")),  # type: ignore[arg-type]
+    )
+
+    attempted: list[str] = []
+    states_after_each: list[str] = []
+
+    async def _fake_process(sp: dict[str, Any]) -> bool:
+        attempted.append(sp["common_name"])
+        idx = len(attempted)
+        if idx == 1:
+            # Operator clicks STOP AFTER CURRENT during species #1, which then aborts/skips with NO video output!
+            worker._stop_after_current_flag = True
+            worker.state = STATE_STOPPING_AFTER_CURRENT
+            db.mark_species_skipped(sp["id"], "Aborted render without output")
+            return False
+        if idx == 2:
+            # Species #2 fails unexpectedly (still NO video output -> must keep going!)
+            states_after_each.append(worker.state)
+            raise RuntimeError("transient test failure without output")
+        if idx == 3:
+            # Species #3 delivers a completed video output -> MUST halt cleanly right after!
+            states_after_each.append(worker.state)
+            db.mark_species_completed(sp["id"], tmp_path / "delivered_out")
+            return True
+        return True
+
+    worker._process_single_species = _fake_process  # type: ignore[method-assign]
+    asyncio.run(worker._batch_loop())
+
+    # Must NOT have stopped after skipped #1 or failed #2; must halt cleanly right after delivered #3 (never touching #4!)
+    assert len(attempted) == 3
+    assert states_after_each == [STATE_STOPPING_AFTER_CURRENT, STATE_STOPPING_AFTER_CURRENT]
+    assert worker.state == STATE_IDLE
+    assert worker._stop_after_current_flag is False
+    assert "berhasil selesai" in worker.banner_message
+
+    # Verify render rescue unlocks 45s action clips, disables 16s scene cap, and accepts >= 6.0s clean rescue footage
+    worker_src = inspect.getsource(StudioWorker._process_single_species)
+    assert "disable_scene_cap=True" in worker_src
+    assert "rescue_dur >= 6.0" in worker_src
+
+
+

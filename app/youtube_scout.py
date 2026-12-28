@@ -1449,6 +1449,7 @@ class YouTubeScout:
         include_extended_queries: bool = False,
         max_candidates_override: Optional[int] = None,
         min_source_duration_override: Optional[float] = None,
+        disable_scene_cap: bool = False,
     ) -> AccumulationResult:
         """Stage 1: Search YouTube, sample 9:16 grids, phash dedup, and accumulate candidates (supports multi-round top-up)."""
         all_queries = list(self.build_queries(species, include_extended=include_extended_queries))
@@ -1800,7 +1801,8 @@ class YouTubeScout:
                 cost_tracker=cost_tracker,
             )
             eval_cand.distinct_scene_count = max(1, int(cand_scene_count)) if eval_cand.usable_clips else 0
-            max_per_scene = float(getattr(vision_judge, "max_single_scene_sec", 22.0))
+            base_max_per_scene = float(getattr(vision_judge, "max_single_scene_sec", 22.0))
+            max_per_scene = max(45.0, base_max_per_scene * 3.0) if disable_scene_cap else base_max_per_scene
             if (
                 1 <= eval_cand.distinct_scene_count <= 3
                 and eval_cand.usable_seconds > eval_cand.distinct_scene_count * max_per_scene + 2.0
