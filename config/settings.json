@@ -120,6 +120,7 @@
     "species_model": "qwen3.7-flash"
   },
   "commercial_tariff_idr_per_job": 1500,
+  "active_theme": "birds",
   "cooldown_seconds": 65,
   "min_source_video_duration_sec": 150,
   "min_action_clip_duration_sec": 45,

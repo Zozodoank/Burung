@@ -493,7 +493,12 @@ def compute_frame_motion_metrics(
     )
 
 
-def is_frame_pair_static_or_ken_burns(path_a: Path, path_b: Path) -> tuple[bool, str]:
+def is_frame_pair_static_or_ken_burns(
+    path_a: Path,
+    path_b: Path,
+    *,
+    motion_mode: str = "strict",
+) -> tuple[bool, str]:
     """Return (True, reason) when two frames depict a frozen still photo or Ken Burns pan/zoom still photo."""
     if not path_a.exists() or not path_b.exists():
         return False, ""
@@ -503,12 +508,21 @@ def is_frame_pair_static_or_ken_burns(path_a: Path, path_b: Path) -> tuple[bool,
         return False, ""
 
     # 1. Exact/near-exact frozen still photograph or freeze-frame
-    #    Keep p99 tight (<= 8.5) so a small hovering/flying bird against smooth sky/water (p99 >= 10) is NOT falsely rejected!
-    if m.raw_mad <= 1.65 and m.raw_p95 <= 5.5 and m.raw_p99 <= 8.5:
+    #    - strict (birds/mammals/marine/insects): p99 <= 8.5, raw_mad <= 1.65
+    #    - stalking_friendly (reptiles): slightly gentler so subtle breathing/tongue motion isn't flagged
+    #    - timelapse_friendly (flora_fungi / earth_wonders): still blocks truly frozen photos while allowing slow organic bloom/aurora motion
+    if motion_mode == "timelapse_friendly":
+        mad_thr, p95_thr, p99_thr = 0.75, 2.8, 4.5
+    elif motion_mode == "stalking_friendly":
+        mad_thr, p95_thr, p99_thr = 1.20, 4.0, 6.2
+    else:
+        mad_thr, p95_thr, p99_thr = 1.65, 5.5, 8.5
+
+    if m.raw_mad <= mad_thr and m.raw_p95 <= p95_thr and m.raw_p99 <= p99_thr:
         return True, "frozen_still_photo"
 
     # 2. Ken Burns pan / zoom / pan+zoom still photograph:
-    #    Entire image moves by one rigid global scale+shift with zero independent bird/foliage motion.
+    #    Entire image moves by one rigid global scale+shift with zero independent subject motion.
     ratio = m.aligned_mad / max(0.1, m.raw_mad)
     moved_rigid = abs(m.scale - 1.0) >= 0.008 or math.hypot(m.dx, m.dy) >= 0.75
     if moved_rigid and (
@@ -522,6 +536,8 @@ def is_frame_pair_static_or_ken_burns(path_a: Path, path_b: Path) -> tuple[bool,
 
 def detect_static_frames_in_sequence(
     frame_paths: Sequence[Path],
+    *,
+    motion_mode: str = "strict",
 ) -> tuple[dict[int, str], int, int]:
     """Scan consecutive frames from one continuous clip and flag every frame inside a static or Ken Burns span."""
     n = len(frame_paths)
@@ -533,7 +549,11 @@ def detect_static_frames_in_sequence(
     total_pairs = n - 1
 
     for idx in range(total_pairs):
-        is_static, reason = is_frame_pair_static_or_ken_burns(frame_paths[idx], frame_paths[idx + 1])
+        is_static, reason = is_frame_pair_static_or_ken_burns(
+            frame_paths[idx],
+            frame_paths[idx + 1],
+            motion_mode=motion_mode,
+        )
         if is_static:
             static_pairs += 1
             static_reasons.setdefault(idx, reason)
@@ -544,16 +564,25 @@ def detect_static_frames_in_sequence(
 
 def detect_stage1_static_slideshow(
     frame_paths: Sequence[Path],
+    *,
+    motion_mode: str = "strict",
 ) -> tuple[bool, int, int, str]:
     """Zero-cost Stage 1 detector catching single-still-photo videos and slow photo slideshows before Vision calls."""
-    reasons, static_pairs, total_pairs = detect_static_frames_in_sequence(frame_paths)
+    reasons, static_pairs, total_pairs = detect_static_frames_in_sequence(
+        frame_paths,
+        motion_mode=motion_mode,
+    )
     if total_pairs >= 6 and static_pairs >= 6 and (static_pairs / float(total_pairs)) >= 0.55:
         dominant = "ken_burns_still_photo" if "ken_burns_still_photo" in reasons.values() else "frozen_still_photo"
         return True, static_pairs, total_pairs, dominant
     return False, static_pairs, total_pairs, ""
 
 
-def is_rendered_shot_static(frame_paths: Sequence[Path]) -> tuple[bool, str]:
+def is_rendered_shot_static(
+    frame_paths: Sequence[Path],
+    *,
+    motion_mode: str = "strict",
+) -> tuple[bool, str]:
     """Zero-cost Final Shot Gate check rejecting any rendered shot with frozen still frames or Ken Burns photos."""
     valid = [p for p in frame_paths if p.exists()]
     if len(valid) < 2:
@@ -561,13 +590,15 @@ def is_rendered_shot_static(frame_paths: Sequence[Path]) -> tuple[bool, str]:
 
     # Check every consecutive interval (start->mid, mid->end) so even a half-shot freeze or multi-slide cut is caught
     for a, b in zip(valid, valid[1:]):
-        is_static, reason = is_frame_pair_static_or_ken_burns(a, b)
+        is_static, reason = is_frame_pair_static_or_ken_burns(a, b, motion_mode=motion_mode)
         if is_static:
             return True, reason
 
     # Also check full span (start->end) to catch ultra-slow drift/looping freeze across the whole shot
     if len(valid) >= 3:
-        is_static, reason = is_frame_pair_static_or_ken_burns(valid[0], valid[-1])
+        is_static, reason = is_frame_pair_static_or_ken_burns(
+            valid[0], valid[-1], motion_mode=motion_mode
+        )
         if is_static:
             return True, reason
 
@@ -1920,8 +1951,24 @@ class VisionJudge:
             titles_spec = "\n".join(
                 f"  V{i}: {title[:110]}" for i, (_, title, _) in enumerate(chunk, start=1)
             )
+            from app.themes import THEME_BIRDS, get_theme_profile, resolve_theme_id
+
+            t_id = resolve_theme_id(species)
+            t_prof = get_theme_profile(t_id)
+            if t_id == THEME_BIRDS:
+                wrong_subject_rule = (
+                    "- is_wrong_species_or_owl = true if the video shows an OWL / burung hantu (STRICTLY BLOCKED!), "
+                    "a non-bird animal (spider/mammal/reptile), a completely different bird species, OR a captive pet bird in a cage/indoors.\n"
+                )
+                authentic_noun = f"wild footage of {species['common_name']}"
+            else:
+                wrong_subject_rule = (
+                    f"- is_wrong_species_or_owl = true if the video does NOT depict {species['common_name']} ({t_prof.subject_noun}), "
+                    f"depicts a completely unrelated subject, OR violates captivity/setting rules ({t_prof.captivity_block_prompt}).\n"
+                )
+                authentic_noun = f"authentic real-camera {t_prof.subject_noun} footage of {species['common_name']}"
             prompt = (
-                f"You are an ULTRA-STRICT pre-download wildlife video screener for a documentary about "
+                f"You are an ULTRA-STRICT pre-download documentary video screener for a 9:16 mini-documentary about "
                 f"{species['common_name']} ({species['scientific_name']}).\n"
                 f"This grid has {len(chunk)} horizontal rows (V1 to V{len(chunk)}). "
                 f"Each row shows 4 preview thumbnails of ONE YouTube video: "
@@ -1929,14 +1976,13 @@ class VisionJudge:
                 f"Video titles:\n{titles_spec}\n\n"
                 f"Screen EVERY row V1..V{len(chunk)} strictly BEFORE downloading any video:\n"
                 f"- is_ai_or_cgi = true if ANY column (cover OR in-video frames 2-4) shows AI-generated video (Sora/Veo/Kling/Runway/Hailuo/Midjourney), "
-                f"CGI, 3D render, video game, cartoon, illustration, plastic/waxy airbrushed feathers, artificial HDR glow, or synthetic imagery. "
+                f"CGI, 3D render, video game, cartoon, illustration, plastic/waxy airbrushed textures, artificial HDR glow, or synthetic imagery. "
                 f"ZERO TOLERANCE for AI/CGI!\n"
-                f"- is_wrong_species_or_owl = true if the video shows an OWL / burung hantu (STRICTLY BLOCKED!), a non-bird animal (spider/mammal/reptile), "
-                f"a completely different bird species, OR a captive pet bird in a cage/indoors.\n"
+                f"{wrong_subject_rule}"
                 f"- is_static_or_text_heavy = true ONLY if the IN-VIDEO frames (Columns 2, 3, 4 — IGNORE title text on Column 1 cover!) are "
                 f"mostly static photo slideshows, talking human hosts/presenters, heavy permanent text/subtitles, or audio waveforms.\n"
                 f"- pass = true ONLY if is_ai_or_cgi=false AND is_wrong_species_or_owl=false AND is_static_or_text_heavy=false "
-                f"(at least 1 in-video frame in Columns 2-4 looks like authentic real-camera wild footage of {species['common_name']}).\n\n"
+                f"(at least 1 in-video frame in Columns 2-4 looks like {authentic_noun}).\n\n"
                 f'Return STRICT JSON ONLY: {{"videos": [{{"video": 1, "pass": true, "is_ai_or_cgi": false, '
                 f'"is_wrong_species_or_owl": false, "is_static_or_text_heavy": false, "reason": ""}}, ...]}}'
             )
@@ -1984,12 +2030,60 @@ class VisionJudge:
         video_duration: float,
         sampled_timestamps: Sequence[float],
     ) -> str:
+        from app.themes import THEME_BIRDS, get_theme_profile, resolve_theme_id
+        from app.vocalization_engine import is_vocal_showcase_eligible_species
+
         ts_summary = ", ".join(f"{t:.1f}s ({format_mmss(t)})" for t in sampled_timestamps)
         tags_str = ", ".join(ACTION_TAGS)
         grid_desc = f"5x5 ({len(sampled_timestamps)} panels)" if len(sampled_timestamps) > 16 else f"4x4 ({len(sampled_timestamps)} panels)"
-        from app.vocalization_engine import is_vocal_showcase_eligible_species
-
+        t_id = resolve_theme_id(species)
+        t_prof = get_theme_profile(t_id)
         can_sing = is_vocal_showcase_eligible_species(species)
+
+        if t_id != THEME_BIRDS:
+            sound_bullet = (
+                f"    * singing_calling: clear audible natural call, roar, howl, chorus, or dramatic natural sound -> set is_singing_clip = true\n"
+                if can_sing
+                else ""
+            )
+            sound_out = (
+                f"    * is_singing_clip: boolean — true ONLY if the subject is actively vocalizing or producing dramatic natural sound\n"
+                if can_sing
+                else f"    * is_singing_clip: MUST ALWAYS be false for {species['common_name']}\n"
+            )
+            return (
+                f"You are an ULTRA-STRICT ZERO-TOLERANCE BBC Earth 9:16 vertical nature documentary footage inspector.\n"
+                f"Target subject ({t_prof.label_en}): {species['common_name']} ({species['scientific_name']}, category: {species['category']}).\n"
+                f"Source video title: {video_title}\n"
+                f"Total video duration: {video_duration:.1f} seconds.\n"
+                f"This {grid_desc} contact sheet shows center-cropped 9:16 vertical panels taken evenly across the video "
+                f"at timestamps: {ts_summary}.\n\n"
+                f"ABSOLUTE ZERO-TOLERANCE REJECTION RULES (REJECT ANY PANEL WITH EVEN A TINY TRACE OF):\n"
+                f"0. AI-GENERATED / CGI / SYNTHETIC VIDEO (STRICTLY FORBIDDEN — HIGHEST PRIORITY): REJECT THE ENTIRE VIDEO immediately if EVEN ONE panel looks AI-generated (Veo, Sora, Kling, Runway, Hailuo, Midjourney), CGI, 3D-rendered, or animated! ONLY authentic real-world camera footage is allowed!\n"
+                f"1. HUMANS: ANY human face, person, presenter, diver, tourist, vlogger, host, hat, hand, arm, body, clothing, or camera equipment.\n"
+                f"2. TEXT / GRAPHICS / OVERLAYS: ANY hardcoded text, letters, numbers, captions, subtitles, title cards, lower-third bars, channel logos, watermarks, subscribe icons, timestamps, maps, diagrams, OR audio waveform bars (ignore ONLY our cyan top-left [MM:SS] stamp).\n"
+                f"3. CAPTIVITY / ARTIFICIAL SETTING: {t_prof.captivity_block_prompt}\n"
+                f"4. STATIC PHOTOS / WRONG SUBJECT / DEFECTIVE: Still photo slideshows, freeze-frames, black screens, empty frames missing {species['common_name']}, wrong species/location, clipped/cropped focal subject, split-screens, or heavy blur.\n\n"
+                f"CINEMATIC ACTION & DYNAMISM PRIORITY (SCORE 8.5..10.0 FOR DYNAMIC REAL MOTION / TIME-LAPSE):\n"
+                f"    * hunting_foraging: hunting, striking, trapping, feeding, foraging, predation\n"
+                f"    * flight_soaring: swimming, gliding, leaping, flying, dramatic movement across habitat\n"
+                f"    * colony_flocking: schools, pods, packs, herds, colonies, blooms, group dynamics\n"
+                f"    * feeding_chicks: mother with cubs/calves/young, parental care\n"
+                f"    * nest_building / nest_eggs: dens, dams, webs, burrows, nests, eggs\n"
+                f"{sound_bullet}"
+                f"    * courtship_dance: genuine courtship display or mating ritual\n"
+                f"    * territorial_chase: chasing rivals, defense, eruptions, calving, dramatic natural force\n"
+                f"    * bathing_preening: grooming, cleaning station, shedding, basking\n"
+                f"    * unique_behavior: camouflage, bioluminescence, blooming/growing time-lapse, spore release, lava flow, aurora, or extraordinary natural traits\n\n"
+                f"OUTPUT RULES (STRICT JSON ONLY):\n"
+                f"- is_ai_generated: boolean — true ONLY if ANY panel looks AI-generated, CGI, or synthetic.\n"
+                f"- clean_percentage: number 0..100 for authentic real-camera clean 9:16 footage of {species['common_name']}.\n"
+                f"- reject_reasons: array of short strings explaining rejected panels.\n"
+                f"- usable_clips: array of continuous clean timestamp spans (end_sec - start_sec >= {self.min_continuous_clip_sec:.1f}s, 0 <= start_sec < end_sec <= {video_duration:.1f}) with action_tag in [{tags_str}], visual_quality_score (1.0..10.0), behaviors array, and:\n"
+                f"{sound_out}"
+                f"Return JSON object with exact keys: is_ai_generated, clean_percentage, reject_reasons, usable_clips."
+            )
+
         singing_bullet = (
             f"    * singing_calling: clearly singing, chirping, or calling (beak open, throat puffed/vibrating -> set is_singing_clip = true!)\n"
             if can_sing
@@ -2282,6 +2376,61 @@ class VisionJudge:
             orient = "center-cropped wildlife"
         else:
             orient = "vertical 9:16"
+
+        from app.themes import THEME_BIRDS, get_theme_profile, resolve_theme_id
+
+        t_id = resolve_theme_id(species)
+        t_prof = get_theme_profile(t_id)
+        if t_id != THEME_BIRDS:
+            if t_prof.framing_mode == "animal_head":
+                subj_vis = f"real wild {t_prof.subject_noun} ({species['common_name']}) in natural habitat (NOT: {t_prof.captivity_block_prompt})"
+                face_vis = f"the primary {t_prof.subject_noun}'s HEAD/FACE is recognizable (small or distant animals count as long as the whole body and head outline are intact)"
+                crop_vis = f"ANY part of the primary {t_prof.subject_noun}'s HEAD/FACE touches or is cut off by ANY of the 4 black borders"
+            elif t_prof.framing_mode == "plant_focal":
+                subj_vis = f"real living {species['common_name']} ({t_prof.subject_noun}) in natural setting (NOT: {t_prof.captivity_block_prompt})"
+                face_vis = f"the primary focal part (flower, carnivorous trap, moving leaves, or mushroom cap) of {species['common_name']} is clearly visible and recognizable"
+                crop_vis = f"the main focal flower/trap/mushroom cap is awkwardly sliced off by ANY of the 4 black borders"
+            elif t_prof.framing_mode == "landscape_focal":
+                subj_vis = f"real {species['common_name']} ({t_prof.subject_noun}) captured by a real camera (NOT: {t_prof.captivity_block_prompt})"
+                face_vis = f"the primary natural focal feature (lava plume, aurora arc, geyser jet, glacier face, waterfall, or storm) is clearly visible"
+                crop_vis = f"the main focal phenomenon is severely cut off or obscured at the borders"
+            else:
+                subj_vis = f"real wild {t_prof.subject_noun} ({species['common_name']}) in natural habitat (NOT: {t_prof.captivity_block_prompt})"
+                face_vis = f"the primary {t_prof.subject_noun}'s head/front or complete focal body is clearly recognizable (small or distant subjects count as long as the whole creature is intact)"
+                crop_vis = f"the primary creature's head or focal body is sliced off by ANY of the 4 black borders"
+
+            beh_rule = (
+                "- behavior = what the subject is visibly DOING, one of: singing_calling, hunting_foraging, "
+                "flight_soaring (swimming/gliding/flying/leaping), nest_building, nest_eggs, feeding_chicks, "
+                "colony_flocking, courtship_dance, territorial_chase (defense/eruption/calving), bathing_preening, "
+                "unique_behavior (camouflage/blooming/time-lapse/bioluminescence/geological motion), resting_perching (idle/static).\n"
+                if label_behavior
+                else ""
+            )
+            act_rule = (
+                "- cut_mid_action = true ONLY if frozen mid-strike/mid-climax before resolution; false otherwise (does NOT make clean=false).\n"
+                if check_action_completion
+                else ""
+            )
+            return (
+                f"You are a ZERO-TOLERANCE quality & framing gate auditing a {cols}-column x {rows}-row grid of {tile_count} {orient} video frames "
+                f"separated by wide black borders (tiles 1 to {tile_count} strictly in reading order: {row_map}) "
+                f"for a {t_prof.label_en} documentary about {species['common_name']} ({species['scientific_name']}).\n\n"
+                f"IMPORTANT: There are NO badges, numbers, or labels added by us — ANY text, letters, logos, watermarks, or graphics inside a tile belong to the source video and MUST set has_text_or_graphic = true and clean = false.\n"
+                f"Inspect EVERY tile 1..{tile_count} independently:\n"
+                f"- is_ai_or_cgi = true ONLY when you can point to a concrete artifact (AI-generated Sora/Veo/Kling/Runway/CGI, melted/extra limbs, waxy plastic textures, impossible physics).\n"
+                f"- has_human = true if ANY human face, person, diver, tourist, presenter, hand, arm, clothing, or silhouette appears ANYWHERE in the tile.\n"
+                f"- has_text_or_graphic = true if ANY text, letters, numbers, captions, logos, watermarks, maps, diagrams, split-screen borders, or audio waveforms appear ANYWHERE in the tile.\n"
+                f"- has_bird = true ONLY if {subj_vis} is clearly visible (keep exact JSON key name 'has_bird').\n"
+                f"- has_bird_face = true if {face_vis} (keep exact JSON key name 'has_bird_face').\n"
+                f"- face_cropped = true ONLY if {crop_vis} (keep exact JSON key name 'face_cropped').\n"
+                f"{act_rule}{beh_rule}"
+                f"- clean = true ONLY if is_ai_or_cgi=false AND has_human=false AND has_text_or_graphic=false AND has_bird=true AND has_bird_face=true AND face_cropped=false AND frame is sharp/usable.\n"
+                f"- Do NOT reject real footage merely because the subject is small/distant, sharp/saturated, shallow depth-of-field, or slow-motion/time-lapse.\n"
+                f'- Keep JSON ultra-compact: set "reason": "" for clean=true, and <= 6 words for rejected tiles.\n\n'
+                f"Return STRICT JSON object with key 'tiles' as a JSON ARRAY containing {tile_count} objects (tile 1 through {tile_count}):\n"
+                f'{{"tiles": [{{"tile": 1, "clean": true, "is_ai_or_cgi": false, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "has_bird_face": true, "face_cropped": false, "reason": ""}}, ...]}}'
+            )
 
         action_rule = (
             "- cut_mid_action = true ONLY if the frame is frozen right in the middle of an UNFINISHED dramatic climax "
@@ -2714,16 +2863,43 @@ class VisionJudge:
                 max_cols,
                 12,
             )
-            prompt = (
-                f"Detect the PRIMARY wild {species['common_name']} bird head/face and body across ALL {len(chunk_paths)} frames "
-                f"in this {cols}x{rows} grid image (frames separated by black borders). Do NOT skip any frame!\n"
-                f"Output a compact JSON list (MAX 2 detections per frame: 1 primary 'bird_head' + 1 primary 'bird_body' — never spam duplicate boxes) "
-                f"where each item has exact keys:\n"
-                f'- "box_2d": [ymin, xmin, ymax, xmax] scaled 0..1000 of the FULL grid image\n'
-                f'- "label": either "bird_head" or "bird_body"\n'
-                f'CRITICAL: Inspect EVERY SINGLE ONE of the {len(chunk_paths)} frames independently. Emit "bird_head" ONLY when a '
-                f'bird head/face (visible eye & beak/face) is clearly present; do NOT emit "bird_head" for talons/wings/tail/empty frames.'
-            )
+            from app.themes import THEME_BIRDS, get_theme_profile, resolve_theme_id
+
+            f_tid = resolve_theme_id(species)
+            f_prof = get_theme_profile(f_tid)
+            if f_tid == THEME_BIRDS:
+                prompt = (
+                    f"Detect the PRIMARY wild {species['common_name']} bird head/face and body across ALL {len(chunk_paths)} frames "
+                    f"in this {cols}x{rows} grid image (frames separated by black borders). Do NOT skip any frame!\n"
+                    f"Output a compact JSON list (MAX 2 detections per frame: 1 primary 'bird_head' + 1 primary 'bird_body' — never spam duplicate boxes) "
+                    f"where each item has exact keys:\n"
+                    f'- "box_2d": [ymin, xmin, ymax, xmax] scaled 0..1000 of the FULL grid image\n'
+                    f'- "label": either "bird_head" or "bird_body"\n'
+                    f'CRITICAL: Inspect EVERY SINGLE ONE of the {len(chunk_paths)} frames independently. Emit "bird_head" ONLY when a '
+                    f'bird head/face (visible eye & beak/face) is clearly present; do NOT emit "bird_head" for talons/wings/tail/empty frames.'
+                )
+            else:
+                if f_prof.framing_mode == "animal_head":
+                    head_desc = f"primary {species['common_name']} head/face"
+                    body_desc = f"full {species['common_name']} body"
+                elif f_prof.framing_mode == "plant_focal":
+                    head_desc = f"primary focal flower/trap/cap of {species['common_name']}"
+                    body_desc = f"overall {species['common_name']} plant/fungus"
+                elif f_prof.framing_mode == "landscape_focal":
+                    head_desc = f"primary dramatic focal point of {species['common_name']} (eruption/aurora/geyser/waterfall/glacier)"
+                    body_desc = f"wider scenic span of {species['common_name']}"
+                else:
+                    head_desc = f"primary {species['common_name']} head/front or focal center"
+                    body_desc = f"complete {species['common_name']} body"
+                prompt = (
+                    f"Detect the {head_desc} (use exact label 'bird_head') and {body_desc} (use exact label 'bird_body') "
+                    f"across ALL {len(chunk_paths)} frames in this {cols}x{rows} grid image (frames separated by black borders). Do NOT skip any frame!\n"
+                    f"Output a compact JSON list (MAX 2 detections per frame: 1 primary 'bird_head' + 1 primary 'bird_body') where each item has exact keys:\n"
+                    f'- "box_2d": [ymin, xmin, ymax, xmax] scaled 0..1000 of the FULL grid image\n'
+                    f'- "label": either "bird_head" or "bird_body"\n'
+                    f'CRITICAL: Inspect EVERY SINGLE ONE of the {len(chunk_paths)} frames independently. Emit "bird_head" on the main focal subject '
+                    f'only when {species["common_name"]} is clearly visible.'
+                )
             image_bytes = sheet_path.read_bytes()
             raw_payload, raw_response, model_used = await self._execute_vision_json(
                 task_tier="precision",
@@ -2795,14 +2971,17 @@ class VisionJudge:
 
         safe_cleanup(frame_dir)
 
+        from app.themes import get_theme_profile as _get_tp_frame
+
+        frame_prof = _get_tp_frame(species)
         plans: dict[int, ShotFramingPlan] = {}
         for s_idx, kf0, kf1, src_ar in shot_kf_pairs:
             b0, b1 = boxes[kf0], boxes[kf1]
-            # Preserve dynamic active-action shots (flying, hovering, diving, hunting, flocking, dancing, nesting)
-            # when bird_body was cleanly detected safely inside the frame even if a distant moving head box was tiny
+            # Preserve dynamic active-action shots AND non-face themes (marine, insects, flora_fungi, earth_wonders)
+            # when subject body/focal area was cleanly detected safely inside the frame
             shot_obj = shots[s_idx]
             shot_behs = tuple(getattr(shot_obj.clip, "behavior_highlights", ()) or ())
-            is_active_action = bool(shot_behs)
+            is_active_action = bool(shot_behs) or (not frame_prof.require_face)
             if is_active_action and not b0.has_bird_face and not b1.has_bird_face:
                 def _promote_body(b: BirdFrameBox) -> BirdFrameBox:
                     if b.head_cut_in_source:
@@ -2842,13 +3021,27 @@ class VisionJudge:
                 b0 = _promote_body(b0)
                 b1 = _promote_body(b1)
 
-            plans[s_idx] = compute_shot_framing_plan(
-                b0,
-                b1,
-                source_aspect=src_ar,
-                target_aspect=9.0 / 16.0,
-                allow_single_keyframe_anchor=True,
-            )
+            if frame_prof.framing_mode == "landscape_focal":
+                # Sweeping natural wonders (volcanoes, auroras, glaciers, waterfalls): prefer wide cinematic ambient_fit
+                cx0 = (b0.head_x_min + b0.head_x_max) / 2.0 if b0.has_bird_face else 0.50
+                cx1 = (b1.head_x_min + b1.head_x_max) / 2.0 if b1.has_bird_face else cx0
+                wide_ratio = 0.66
+                lo, hi = 0.16 + wide_ratio / 2.0, 0.84 - wide_ratio / 2.0
+                plans[s_idx] = ShotFramingPlan(
+                    mode="ambient_fit",
+                    crop_w_ratio=wide_ratio,
+                    x_center_start=round(max(lo, min(hi, cx0)), 4),
+                    x_center_end=round(max(lo, min(hi, cx1)), 4),
+                    has_bird_face=True,
+                )
+            else:
+                plans[s_idx] = compute_shot_framing_plan(
+                    b0,
+                    b1,
+                    source_aspect=src_ar,
+                    target_aspect=9.0 / 16.0,
+                    allow_single_keyframe_anchor=True,
+                )
         return plans
 
     async def scrub_downloaded_clips(
@@ -2931,10 +3124,16 @@ class VisionJudge:
             global_static: dict[int, str] = {}
             v_static_pairs: dict[str, int] = {}
             v_total_pairs: dict[str, int] = {}
+            from app.themes import get_theme_profile as _get_tp_scrub
+
+            scrub_motion_mode = _get_tp_scrub(species).motion_mode
             for c_idx, entries in clip_frame_meta:
                 vid = downloaded_clips[c_idx].video_id
                 seq_paths = [all_frame_paths[g_idx] for _, g_idx in entries]
-                local_reasons, st_pairs, tot_pairs = detect_static_frames_in_sequence(seq_paths)
+                local_reasons, st_pairs, tot_pairs = detect_static_frames_in_sequence(
+                    seq_paths,
+                    motion_mode=scrub_motion_mode,
+                )
                 v_static_pairs[vid] = v_static_pairs.get(vid, 0) + st_pairs
                 v_total_pairs[vid] = v_total_pairs.get(vid, 0) + tot_pairs
                 for local_k, reason in local_reasons.items():
@@ -3317,10 +3516,16 @@ class VisionJudge:
 
         # Local zero-cost Final Shot Gate motion guard: reject any frozen still photo or Ken Burns shot BEFORE Vision
         def _detect_static_rendered_shots() -> tuple[dict[int, str], dict[int, str]]:
+            from app.themes import get_theme_profile as _get_tp_gate
+
+            gate_motion_mode = _get_tp_gate(species).motion_mode
             static_shots: dict[int, str] = {}
             pre_rej_frames: dict[int, str] = {}
             for s_idx, idxs in shot_frame_ranges:
-                is_st, st_reason = is_rendered_shot_static([all_frames[i] for i in idxs])
+                is_st, st_reason = is_rendered_shot_static(
+                    [all_frames[i] for i in idxs],
+                    motion_mode=gate_motion_mode,
+                )
                 if is_st:
                     static_shots[s_idx] = st_reason
                     for f_i in idxs:

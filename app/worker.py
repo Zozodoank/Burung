@@ -43,6 +43,7 @@ from app.youtube_scout import (
     YouTubeScout,
     is_network_error_text,
 )
+from app.themes import THEME_BIRDS, get_theme_profile, resolve_theme_id
 from data.seed_species import is_excluded_owl
 
 STATE_IDLE = "IDLE"
@@ -306,7 +307,7 @@ class StudioWorker:
             "SYSTEM",
             f"FORCE STOP executed: killed {killed} active subprocess(es) and cleaned active workspace.",
         )
-        self._emit("kpi_update", self.db.get_kpis())
+        self._emit("kpi_update", self.db.get_kpis(theme=self.quota_guard.active_theme))
         return {"ok": True, "killed_processes": killed, "state": self.state}
 
     async def _wait_for_network_recovery(self, reason: str) -> None:
@@ -386,7 +387,7 @@ class StudioWorker:
                                 cancel_event=self._cancel_event,
                             )
                             auto_added = int((exp_res or {}).get("added") or 0)
-                            self._emit("kpi_update", self.db.get_kpis())
+                            self._emit("kpi_update", self.db.get_kpis(theme=self.quota_guard.active_theme))
                             if auto_added > 0:
                                 species = self.species_manager.pick_next_species()
                                 if species is not None:
@@ -434,7 +435,7 @@ class StudioWorker:
                         break
 
                 self._current_species = species
-                self._emit("kpi_update", self.db.get_kpis())
+                self._emit("kpi_update", self.db.get_kpis(theme=self.quota_guard.active_theme))
 
                 produced_output = False
                 try:
@@ -531,7 +532,7 @@ class StudioWorker:
                         self.inspector["latest_grid_url"] = None
                         self._emit("inspector_update", self.inspector)
                     self._current_species = None
-                    self._emit("kpi_update", self.db.get_kpis())
+                    self._emit("kpi_update", self.db.get_kpis(theme=self.quota_guard.active_theme))
                     self._emit("outputs_update", {"outputs": self.db.get_recent_outputs(20)})
 
                 if self._stop_after_current_flag:
@@ -606,8 +607,10 @@ class StudioWorker:
         )
 
         # 1 & 2. Iterative Multi-Video Scout -> Partial HD Download -> Zero-Leak Scrub Loop
-        # Guard: never process excluded owls/burung hantu even if legacy DB still had one queued
-        if is_excluded_owl(
+        # Guard: never process excluded owls/burung hantu when running the wild birds theme
+        sp_theme = resolve_theme_id(species)
+        theme_prof = get_theme_profile(sp_theme)
+        if sp_theme == THEME_BIRDS and is_excluded_owl(
             str(species.get("common_name") or ""),
             str(species.get("scientific_name") or ""),
             str(species.get("category") or ""),
@@ -773,11 +776,17 @@ class StudioWorker:
         target_distinct_scenes = int(getattr(self.vision_judge, "target_distinct_scenes", 6))
         max_single_scene_sec = float(getattr(self.vision_judge, "max_single_scene_sec", 12.0))
         target_behaviors = int(getattr(self.vision_judge, "target_distinct_behaviors", 5))
-        min_behaviors = int(getattr(self.vision_judge, "min_distinct_behaviors", 2))
+        min_behaviors = min(
+            int(getattr(self.vision_judge, "min_distinct_behaviors", 2)),
+            int(theme_prof.min_distinct_behaviors),
+        )
         behavior_coverage: dict[str, float] = {}
         distinct_behaviors = 0
         active_behavior_sec = 0.0
-        min_active_behavior_sec = round(max(18.0, min_output_sec * 0.35), 1)
+        min_active_behavior_sec = round(
+            max(10.0 if min_behaviors <= 1 else 18.0, min_output_sec * (0.20 if min_behaviors <= 1 else 0.35)),
+            1,
+        )
 
         for round_num in range(1, max_footage_rounds + 1):
             is_topup = round_num > 1
@@ -1277,13 +1286,14 @@ class StudioWorker:
             tts_engine_used=narration.tts_engine_used,
             encoder_used=render_out.encoder_used,
             api_cost_summary=api_cost_summary,
+            theme=sp_theme,
         )
         self.db.mark_species_completed(species["id"], render_out.output_dir)
         tariff_idr = int(self.quota_guard.settings.get("commercial_tariff_idr_per_job", 1500))
         self.db.add_log(
             "INFO",
             "SYSTEM",
-            f"DELIVERED [{name}] -> {render_out.mp4_path.name} "
+            f"DELIVERED [{sp_theme.upper()}] [{name}] -> {render_out.mp4_path.name} "
             f"(Vision: {vision_models_str} | Script: {script.script_model_used} | TTS: {narration.tts_engine_used} | "
             f"Tarif: Rp {tariff_idr:,}).",
         )

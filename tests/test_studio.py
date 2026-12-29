@@ -4722,4 +4722,179 @@ def test_stop_after_current_waits_for_completed_output_before_halting(tmp_path: 
     assert "rescue_dur >= 6.0" in worker_src
 
 
+def test_multi_theme_profiles_seeding_routing_filters_prompts_and_api(tmp_path: Path) -> None:
+    """Verify all 7 nature/wildlife themes + Auto-Mix end-to-end across DB, Scout, Vision, Audio, Script, and FastAPI."""
+    from fastapi.testclient import TestClient
+
+    from app.clipper_director import build_behavior_queries
+    from app.main import app
+    from app.script_tts_engine import ScriptTTSEngine, is_courtship_dancing_species
+    from app.themes import (
+        CONCRETE_THEMES,
+        THEME_ALL,
+        THEME_BIRDS,
+        THEME_EARTH_WONDERS,
+        THEME_FLORA_FUNGI,
+        THEME_INSECTS,
+        THEME_MAMMALS,
+        THEME_MARINE,
+        THEME_REPTILES,
+        THEME_PROFILES,
+        build_theme_expansion_prompt,
+        list_theme_metadata,
+        sanitize_theme_expansion_batch,
+    )
+    from app.vision_judge import is_frame_pair_static_or_ken_burns
+    from app.vocalization_engine import _build_audio_purity_prompt, is_vocal_showcase_eligible_species
+
+    # 1. Registry & seed uniqueness across all 7 themes + 'all'
+    meta = list_theme_metadata()
+    assert len(CONCRETE_THEMES) == 7
+    assert len(meta) == 8 and meta[-1]["id"] == THEME_ALL
+    all_common: set[str] = set()
+    all_sci: set[str] = set()
+    for tid in CONCRETE_THEMES:
+        if tid == THEME_BIRDS:
+            continue
+        prof = THEME_PROFILES[tid]
+        assert len(prof.seed_subjects) >= 25, f"Theme {tid} has too few curated seeds"
+        for common, sci, cat in prof.seed_subjects:
+            assert cat in prof.categories
+            assert common.lower() not in all_common, f"Duplicate seed common_name: {common}"
+            assert sci.lower() not in all_sci, f"Duplicate seed scientific_name: {sci}"
+            all_common.add(common.lower())
+            all_sci.add(sci.lower())
+
+    # 2. DB seeding, migration isolation, per-theme claiming, and 'all' theme rotation
+    db = DatabaseManager(tmp_path / "multitheme.db")
+    db.initialize()
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    sm = SpeciesManager(db, qg)
+    sm.ensure_seeded()
+    counts = db.get_theme_counts()
+    for tid in CONCRETE_THEMES:
+        assert counts[tid]["pending"] >= 25, f"Expected >= 25 pending for {tid}, got {counts[tid]}"
+
+    qg.set_active_theme(THEME_MARINE)
+    m1 = sm.pick_next_species()
+    m2 = sm.pick_next_species()
+    assert m1 is not None and m2 is not None
+    assert m1["theme"] == THEME_MARINE and m2["theme"] == THEME_MARINE
+    assert m1["category"] != m2["category"]
+
+    qg.set_active_theme(THEME_FLORA_FUNGI)
+    f1 = sm.pick_next_species()
+    assert f1 is not None and f1["theme"] == THEME_FLORA_FUNGI
+
+    qg.set_active_theme(THEME_ALL)
+    mix1 = sm.pick_next_species()
+    mix2 = sm.pick_next_species()
+    assert mix1 is not None and mix2 is not None
+    assert mix1["theme"] != mix2["theme"]
+
+    # Theme expansion prompt & sanitizer
+    exp_prompt = build_theme_expansion_prompt(THEME_FLORA_FUNGI, ["Venus Flytrap"], batch_size=10)
+    assert "TIME-LAPSE" in exp_prompt
+    san = sanitize_theme_expansion_batch(
+        THEME_MARINE,
+        [
+            {"common_name": "Whale Shark", "scientific_name": "Rhincodon typus", "category": "reef_predator"},
+            {"common_name": "Whale Shark", "scientific_name": "Rhincodon typus", "category": "reef_predator"},
+            {"common_name": "Blue Whale", "scientific_name": "Balaenoptera musculus", "category": "bad_cat"},
+        ],
+    )
+    assert len(san) == 2 and san[1][2] == THEME_PROFILES[THEME_MARINE].categories[0]
+
+    # 3. YouTubeScout theme-aware title filters, relevance & queries
+    shark = {"common_name": "Great White Shark", "scientific_name": "Carcharodon carcharias", "category": "reef_predator", "theme": THEME_MARINE}
+    spider = {"common_name": "Peacock Jumping Spider", "scientific_name": "Maratus volans", "category": "spider_arachnid", "theme": THEME_INSECTS}
+    flytrap = {"common_name": "Venus Flytrap", "scientific_name": "Dionaea muscipula", "category": "carnivorous_plant", "theme": THEME_FLORA_FUNGI}
+    lava = {"common_name": "Kilauea Active Lava Flow", "scientific_name": "Hawaii Volcanoes", "category": "volcano_lava", "theme": THEME_EARTH_WONDERS}
+
+    assert YouTubeScout.is_title_allowed("Great White Shark Breaching 4K", theme=THEME_MARINE) is True
+    assert YouTubeScout.is_title_allowed("Great White Shark in Giant Aquarium Tank", theme=THEME_MARINE) is False
+    assert YouTubeScout.is_title_allowed("Snow Leopard at City Zoo", theme=THEME_MAMMALS) is False
+    assert YouTubeScout.is_title_allowed("Panther Chameleon Terrarium Setup", theme=THEME_REPTILES) is False
+    assert YouTubeScout.is_title_allowed("Venus Flytrap Houseplant Repotting Guide", theme=THEME_FLORA_FUNGI) is False
+    assert YouTubeScout.is_title_allowed("Kilauea Hawaii Travel Vlog My Trip", theme=THEME_EARTH_WONDERS) is False
+
+    assert YouTubeScout.is_title_species_relevant("Great White Shark Hunting Seals 4K", shark) is True
+    assert YouTubeScout.is_title_species_relevant("Peacock Jumping Spider Courtship 4K", spider) is True
+    assert YouTubeScout.is_title_species_relevant("Venus Flytrap Time Lapse Trapping Fly", flytrap) is True
+    assert any("underwater" in q.lower() for q in YouTubeScout.build_queries(shark))
+    assert any("time lapse" in q.lower() for q in YouTubeScout.build_queries(flytrap))
+    assert any("macro" in q.lower() for q in YouTubeScout.build_queries(spider))
+    assert any("4k" in q.lower() for q in build_behavior_queries(flytrap, ["hunting_foraging", "unique_behavior"]))
+
+    # 4. VisionJudge theme-adapted prompts & timelapse_friendly static detector
+    judge = VisionJudge(db=db, quota_guard=qg)
+    p_marine = judge._build_vision_prompt(shark, "Great White Shark 4K", 200.0, [10.0, 20.0])
+    assert "Aquarium glass tanks" in p_marine
+    p_flora_tile = judge._build_tile_audit_prompt(flytrap, 4)
+    assert "carnivorous trap" in p_flora_tile
+
+    # Frozen photo still blocked in timelapse_friendly, while subtle blooming change passes timelapse_friendly
+    img_a = Image.new("RGB", (240, 240), (30, 80, 40))
+    ImageDraw.Draw(img_a).ellipse([(90, 90), (150, 150)], fill=(180, 40, 60))
+    img_b = Image.new("RGB", (240, 240), (30, 80, 40))
+    ImageDraw.Draw(img_b).ellipse([(86, 86), (154, 154)], fill=(188, 46, 66))
+    pa, pb, pa2 = tmp_path / "fl_a.jpg", tmp_path / "fl_b.jpg", tmp_path / "fl_a2.jpg"
+    img_a.save(pa, quality=95)
+    img_a.save(pa2, quality=95)
+    img_b.save(pb, quality=95)
+    assert is_frame_pair_static_or_ken_burns(pa, pa2, motion_mode="timelapse_friendly")[0] is True
+    assert is_frame_pair_static_or_ken_burns(pa, pb, motion_mode="timelapse_friendly")[0] is False
+
+    # 5. Vocalization gate & Scriptwriter theme adaptation
+    whale = {"common_name": "Humpback Whale", "scientific_name": "Megaptera novaeangliae", "category": "marine_mammal", "theme": THEME_MARINE}
+    octopus = {"common_name": "Mimic Octopus", "scientific_name": "Thaumoctopus mimicus", "category": "cephalopod", "theme": THEME_MARINE}
+    wolf = {"common_name": "Gray Wolf", "scientific_name": "Canis lupus", "category": "canid", "theme": THEME_MAMMALS}
+    frog = {"common_name": "Red-eyed Tree Frog", "scientific_name": "Agalychnis callidryas", "category": "frog_amphibian", "theme": THEME_REPTILES}
+    chameleon = {"common_name": "Panther Chameleon", "scientific_name": "Furcifer pardalis", "category": "lizard_chameleon", "theme": THEME_REPTILES}
+
+    assert is_vocal_showcase_eligible_species(flytrap) is False
+    assert is_vocal_showcase_eligible_species(octopus) is False
+    assert is_vocal_showcase_eligible_species(chameleon) is False
+    assert is_vocal_showcase_eligible_species(whale) is True
+    assert is_vocal_showcase_eligible_species(wolf) is True
+    assert is_vocal_showcase_eligible_species(frog) is True
+    assert is_vocal_showcase_eligible_species(lava) is True
+    assert "geological/environmental sound" in _build_audio_purity_prompt(lava)
+
+    assert is_courtship_dancing_species(spider) is True
+    assert is_courtship_dancing_species(shark) is False
+    assert is_courtship_dancing_species(flytrap) is False
+    assert is_courtship_dancing_species(lava) is False
+
+    script_eng = ScriptTTSEngine(db=db, quota_guard=qg)
+    p_script_lava = script_eng._build_script_prompt(
+        lava,
+        hook_archetype=("shocking_stat", "Open strong."),
+        cta_angle=("nature_marvel", "Like & subscribe."),
+        target_duration_sec=60.0,
+    )
+    assert "geologist" in p_script_lava.lower()
+    assert "#EarthWonders" in p_script_lava
+
+    # 6. FastAPI /api/themes & /api/theme & dashboard HTML selector (restoring original active_theme cleanly!)
+    with TestClient(app) as client:
+        res_t = client.get("/api/themes")
+        assert res_t.status_code == 200
+        t_data = res_t.json()
+        orig_theme = t_data["active_theme"]
+        assert len(t_data["themes"]) == 8
+        assert client.post("/api/theme", json={"theme": "invalid_xyz"}).status_code == 400
+        try:
+            res_set = client.post("/api/theme", json={"theme": THEME_MARINE})
+            assert res_set.status_code == 200
+            assert res_set.json()["active_theme"] == THEME_MARINE
+            assert "api_cost" not in json.dumps(res_set.json())
+            html = client.get("/").text
+            assert 'id="themeSelector"' in html
+            assert "Biota Laut" in html and "Flora &amp; Jamur" in html and "Fenomena Alam" in html
+        finally:
+            client.post("/api/theme", json={"theme": orig_theme})
+
+
+
 

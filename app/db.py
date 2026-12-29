@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 from app import DB_PATH, OUTPUT_DIR, TEMP_DIR, local_today_str, safe_cleanup, utc_now_iso
+from app.themes import CONCRETE_THEMES, THEME_ALL, THEME_BIRDS, THEME_PROFILES, normalize_selected_theme
 from data.seed_species import (
     SEED_SPECIES,
     insert_species_rows,
@@ -58,6 +59,7 @@ class DatabaseManager:
                         common_name TEXT NOT NULL UNIQUE,
                         scientific_name TEXT NOT NULL UNIQUE,
                         category TEXT NOT NULL,
+                        theme TEXT NOT NULL DEFAULT 'birds',
                         status TEXT NOT NULL DEFAULT 'pending',
                         attempts INTEGER NOT NULL DEFAULT 0,
                         last_attempt_at TEXT,
@@ -94,6 +96,7 @@ class DatabaseManager:
                         api_tokens_in INTEGER DEFAULT 0,
                         api_tokens_out INTEGER DEFAULT 0,
                         api_cost_breakdown_json TEXT,
+                        theme TEXT NOT NULL DEFAULT 'birds',
                         created_at TEXT NOT NULL,
                         FOREIGN KEY (species_id) REFERENCES species(id) ON DELETE SET NULL
                     );
@@ -124,6 +127,7 @@ class DatabaseManager:
         """Ensure newer columns exist if upgrading an older studio.db file."""
         migrations: dict[str, list[tuple[str, str]]] = {
             "species": [
+                ("theme", "TEXT NOT NULL DEFAULT 'birds'"),
                 ("attempts", "INTEGER NOT NULL DEFAULT 0"),
                 ("last_attempt_at", "TEXT"),
                 ("output_dir", "TEXT"),
@@ -139,6 +143,7 @@ class DatabaseManager:
                 ("api_tokens_in", "INTEGER DEFAULT 0"),
                 ("api_tokens_out", "INTEGER DEFAULT 0"),
                 ("api_cost_breakdown_json", "TEXT"),
+                ("theme", "TEXT NOT NULL DEFAULT 'birds'"),
             ],
         }
         for table, cols in migrations.items():
@@ -149,6 +154,9 @@ class DatabaseManager:
             for col_name, col_def in cols:
                 if col_name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_species_theme_status_cat ON species(theme, status, category, id);"
+        )
 
     def seed_initial_species(self) -> int:
         """Seed 160 initial authentic wild bird species if the species table is empty."""
@@ -172,7 +180,7 @@ class DatabaseManager:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 rows = conn.execute(
-                    "SELECT id, common_name, scientific_name, category, status FROM species"
+                    "SELECT id, common_name, scientific_name, category, status FROM species WHERE theme = 'birds'"
                 ).fetchall()
                 for row in rows:
                     sid = int(row["id"])
@@ -240,12 +248,71 @@ class DatabaseManager:
             "added_wild_birds": added_count,
         }
 
-    def add_species_batch(self, rows: Sequence[tuple[str, str, str]]) -> int:
-        """Insert additional species via INSERT OR IGNORE and return inserted count."""
+    def seed_all_theme_subjects(self) -> dict[str, int]:
+        """Seed curated non-bird theme subjects (marine, mammals, insects, reptiles, flora_fungi, earth_wonders)."""
+        added_by_theme: dict[str, int] = {}
         with self._lock:
             conn = self._connect()
             try:
-                return insert_species_rows(conn, rows)
+                conn.execute("BEGIN IMMEDIATE")
+                for tid in CONCRETE_THEMES:
+                    if tid == THEME_BIRDS:
+                        continue
+                    prof = THEME_PROFILES[tid]
+                    inserted = 0
+                    for common, sci, cat in prof.seed_subjects:
+                        cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO species (common_name, scientific_name, category, theme, status)
+                            VALUES (?, ?, ?, ?, 'pending')
+                            """,
+                            (common.strip(), sci.strip(), cat.strip().lower(), tid),
+                        )
+                        if cur.rowcount and cur.rowcount > 0:
+                            inserted += 1
+                    added_by_theme[tid] = inserted
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return added_by_theme
+
+    def add_species_batch(
+        self,
+        rows: Sequence[tuple[str, str, str]],
+        *,
+        theme: str = THEME_BIRDS,
+    ) -> int:
+        """Insert additional species/subjects via INSERT OR IGNORE and return inserted count."""
+        norm_theme = normalize_selected_theme(theme)
+        if norm_theme == THEME_ALL:
+            norm_theme = THEME_BIRDS
+        with self._lock:
+            conn = self._connect()
+            try:
+                if norm_theme == THEME_BIRDS:
+                    return insert_species_rows(conn, rows)
+                inserted = 0
+                conn.execute("BEGIN IMMEDIATE")
+                for common, sci, cat in rows:
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO species (common_name, scientific_name, category, theme, status)
+                        VALUES (?, ?, ?, ?, 'pending')
+                        """,
+                        (str(common).strip(), str(sci).strip(), str(cat).strip().lower(), norm_theme),
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        inserted += 1
+                conn.execute("COMMIT")
+                return inserted
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
             finally:
                 conn.close()
 
@@ -315,43 +382,91 @@ class DatabaseManager:
             )
         return {"recovered_species": recovered_rows, "cleaned_temp_items": cleaned_dirs}
 
-    def get_last_processed_category(self) -> Optional[str]:
-        """Return category of the most recently attempted/completed species."""
+    def get_last_processed_category(self, theme: Optional[str] = None) -> Optional[str]:
+        """Return category of the most recently attempted/completed species (optionally scoped by theme)."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                if theme and theme != THEME_ALL:
+                    row = conn.execute(
+                        """
+                        SELECT category
+                        FROM species
+                        WHERE last_attempt_at IS NOT NULL AND theme = ?
+                        ORDER BY last_attempt_at DESC, id DESC
+                        LIMIT 1
+                        """,
+                        (theme,),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT category
+                        FROM species
+                        WHERE last_attempt_at IS NOT NULL
+                        ORDER BY last_attempt_at DESC, id DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                return str(row["category"]) if row else None
+            finally:
+                conn.close()
+
+    def get_last_processed_theme(self) -> Optional[str]:
+        """Return theme of the most recently attempted/completed subject (for 'all' theme rotation)."""
         with self._lock:
             conn = self._connect()
             try:
                 row = conn.execute(
                     """
-                    SELECT category
+                    SELECT theme
                     FROM species
                     WHERE last_attempt_at IS NOT NULL
                     ORDER BY last_attempt_at DESC, id DESC
                     LIMIT 1
                     """
                 ).fetchone()
-                return str(row["category"]) if row else None
+                return str(row["theme"]) if row else None
             finally:
                 conn.close()
 
-    def claim_next_species(self, category_order: Sequence[str]) -> Optional[dict[str, Any]]:
-        """Atomically claim the next pending species respecting category rotation."""
+    def claim_next_species(
+        self,
+        category_order: Sequence[str],
+        *,
+        theme: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Atomically claim the next pending species respecting category (and optional theme) rotation."""
+        norm_theme = normalize_selected_theme(theme) if theme is not None else None
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 chosen = None
                 for cat in category_order:
-                    candidates = conn.execute(
-                        """
-                        SELECT * FROM species
-                        WHERE status = 'pending' AND category = ?
-                        ORDER BY attempts ASC, id ASC
-                        LIMIT 20
-                        """,
-                        (cat,),
-                    ).fetchall()
+                    if norm_theme and norm_theme != THEME_ALL:
+                        candidates = conn.execute(
+                            """
+                            SELECT * FROM species
+                            WHERE status = 'pending' AND theme = ? AND category = ?
+                            ORDER BY attempts ASC, id ASC
+                            LIMIT 20
+                            """,
+                            (norm_theme, cat),
+                        ).fetchall()
+                    else:
+                        candidates = conn.execute(
+                            """
+                            SELECT * FROM species
+                            WHERE status = 'pending' AND category = ?
+                            ORDER BY attempts ASC, id ASC
+                            LIMIT 20
+                            """,
+                            (cat,),
+                        ).fetchall()
                     for row in candidates:
-                        if not is_terrestrial_ground_fowl(
+                        row_theme = str(row["theme"] or THEME_BIRDS)
+                        if row_theme != THEME_BIRDS or not is_terrestrial_ground_fowl(
                             str(row["common_name"] or ""),
                             str(row["scientific_name"] or ""),
                             str(row["category"] or ""),
@@ -362,16 +477,28 @@ class DatabaseManager:
                         break
 
                 if chosen is None:
-                    candidates = conn.execute(
-                        """
-                        SELECT * FROM species
-                        WHERE status = 'pending'
-                        ORDER BY attempts ASC, id ASC
-                        LIMIT 50
-                        """
-                    ).fetchall()
+                    if norm_theme and norm_theme != THEME_ALL:
+                        candidates = conn.execute(
+                            """
+                            SELECT * FROM species
+                            WHERE status = 'pending' AND theme = ?
+                            ORDER BY attempts ASC, id ASC
+                            LIMIT 50
+                            """,
+                            (norm_theme,),
+                        ).fetchall()
+                    else:
+                        candidates = conn.execute(
+                            """
+                            SELECT * FROM species
+                            WHERE status = 'pending'
+                            ORDER BY attempts ASC, id ASC
+                            LIMIT 50
+                            """
+                        ).fetchall()
                     for row in candidates:
-                        if not is_terrestrial_ground_fowl(
+                        row_theme = str(row["theme"] or THEME_BIRDS)
+                        if row_theme != THEME_BIRDS or not is_terrestrial_ground_fowl(
                             str(row["common_name"] or ""),
                             str(row["scientific_name"] or ""),
                             str(row["category"] or ""),
@@ -474,22 +601,64 @@ class DatabaseManager:
             finally:
                 conn.close()
 
-    def get_all_species_names(self) -> list[str]:
+    def get_all_species_names(self, theme: Optional[str] = None) -> list[str]:
         with self._lock:
             conn = self._connect()
             try:
-                rows = conn.execute("SELECT common_name FROM species ORDER BY id ASC").fetchall()
+                if theme and theme != THEME_ALL:
+                    rows = conn.execute(
+                        "SELECT common_name FROM species WHERE theme = ? ORDER BY id ASC",
+                        (theme,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute("SELECT common_name FROM species ORDER BY id ASC").fetchall()
                 return [str(r["common_name"]) for r in rows]
             finally:
                 conn.close()
 
-    def get_species_count(self) -> int:
+    def get_species_count(self, theme: Optional[str] = None) -> int:
         with self._lock:
             conn = self._connect()
             try:
+                if theme and theme != THEME_ALL:
+                    return int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM species WHERE theme = ?", (theme,)
+                        ).fetchone()[0]
+                    )
                 return int(conn.execute("SELECT COUNT(*) FROM species").fetchone()[0])
             finally:
                 conn.close()
+
+    def get_theme_counts(self) -> dict[str, dict[str, int]]:
+        """Return {theme_id: {pending, completed, total}} for all concrete themes plus 'all'."""
+        summary: dict[str, dict[str, int]] = {
+            tid: {"pending": 0, "completed": 0, "total": 0} for tid in CONCRETE_THEMES
+        }
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT theme, status, COUNT(*) AS cnt FROM species GROUP BY theme, status"
+                ).fetchall()
+                for r in rows:
+                    tid = str(r["theme"] or THEME_BIRDS)
+                    st = str(r["status"] or "")
+                    cnt = int(r["cnt"] or 0)
+                    bucket = summary.setdefault(tid, {"pending": 0, "completed": 0, "total": 0})
+                    bucket["total"] += cnt
+                    if st == "pending":
+                        bucket["pending"] += cnt
+                    elif st == "completed":
+                        bucket["completed"] += cnt
+            finally:
+                conn.close()
+        summary[THEME_ALL] = {
+            "pending": sum(v["pending"] for v in summary.values()),
+            "completed": sum(v["completed"] for v in summary.values()),
+            "total": sum(v["total"] for v in summary.values()),
+        }
+        return summary
 
     def is_video_processed(self, video_id: str) -> bool:
         with self._lock:
@@ -549,6 +718,7 @@ class DatabaseManager:
         tts_engine_used: str,
         encoder_used: str,
         api_cost_summary: Optional[dict[str, Any]] = None,
+        theme: str = THEME_BIRDS,
     ) -> int:
         cost_usd = float((api_cost_summary or {}).get("total_cost_usd", 0.0) or 0.0)
         cost_idr = float((api_cost_summary or {}).get("total_cost_idr", 0.0) or 0.0)
@@ -559,6 +729,9 @@ class DatabaseManager:
             if isinstance(api_cost_summary, dict)
             else None
         )
+        norm_theme = normalize_selected_theme(theme)
+        if norm_theme == THEME_ALL:
+            norm_theme = THEME_BIRDS
         with self._lock:
             conn = self._connect()
             try:
@@ -570,8 +743,8 @@ class DatabaseManager:
                         vision_model_used, script_model_used, tts_engine_used,
                         encoder_used, api_cost_usd, api_cost_idr,
                         api_tokens_in, api_tokens_out, api_cost_breakdown_json,
-                        created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        theme, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         species_id,
@@ -590,6 +763,7 @@ class DatabaseManager:
                         tokens_in,
                         tokens_out,
                         breakdown_json,
+                        norm_theme,
                         utc_now_iso(),
                     ),
                 )
@@ -683,7 +857,8 @@ class DatabaseManager:
             try:
                 rows = conn.execute(
                     """
-                    SELECT rh.*, s.common_name, s.scientific_name, s.category
+                    SELECT rh.*, s.common_name, s.scientific_name, s.category,
+                           COALESCE(NULLIF(rh.theme, ''), s.theme, 'birds') AS theme
                     FROM render_history rh
                     LEFT JOIN species s ON s.id = rh.species_id
                     ORDER BY rh.id DESC
@@ -771,15 +946,23 @@ class DatabaseManager:
             finally:
                 conn.close()
 
-    def get_kpis(self) -> dict[str, Any]:
+    def get_kpis(self, theme: Optional[str] = None) -> dict[str, Any]:
         """Compute dashboard KPI metrics and per-job API cost aggregates aligned to local calendar day."""
         today_prefix_local = local_today_str()
+        norm_theme = normalize_selected_theme(theme) if theme is not None else None
+        theme_counts = self.get_theme_counts()
         with self._lock:
             conn = self._connect()
             try:
-                counts_rows = conn.execute(
-                    "SELECT status, COUNT(*) AS cnt FROM species GROUP BY status"
-                ).fetchall()
+                if norm_theme and norm_theme != THEME_ALL:
+                    counts_rows = conn.execute(
+                        "SELECT status, COUNT(*) AS cnt FROM species WHERE theme = ? GROUP BY status",
+                        (norm_theme,),
+                    ).fetchall()
+                else:
+                    counts_rows = conn.execute(
+                        "SELECT status, COUNT(*) AS cnt FROM species GROUP BY status"
+                    ).fetchall()
                 status_map = {str(r["status"]): int(r["cnt"]) for r in counts_rows}
 
                 today_row = conn.execute(
@@ -821,6 +1004,8 @@ class DatabaseManager:
                     "processing_species": status_map.get("processing", 0),
                     "failed_species": status_map.get("failed", 0),
                     "total_species": total_species,
+                    "active_theme": norm_theme or THEME_ALL,
+                    "theme_counts": theme_counts,
                     "api_cost_today_usd": round(cost_today_usd, 6),
                     "api_cost_today_idr": round(cost_today_idr, 2),
                     "api_cost_total_usd": round(cost_total_usd, 6),

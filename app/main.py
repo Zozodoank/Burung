@@ -38,6 +38,7 @@ from app.quota_guard import FALLBACK_AUTO_LOCAL, FALLBACK_LOCAL_ONLY, FALLBACK_S
 from app.script_tts_engine import ScriptTTSEngine
 from app.species_manager import SpeciesManager
 from app.subtitle_engine import SubtitleEngine
+from app.themes import VALID_THEMES, list_theme_metadata
 from app.video_renderer import VideoRenderer, format_caption_text
 from app.vision_judge import VisionJudge
 from app.worker import StudioWorker
@@ -138,8 +139,13 @@ class TTSModeRequest(BaseModel):
     mode: str = Field(..., description="'auto_local' or 'strict_gemini'")
 
 
+class ThemeSelectRequest(BaseModel):
+    theme: str = Field(..., description="Active documentary theme id (e.g. 'birds', 'marine', 'mammals', 'insects', 'reptiles', 'flora_fungi', 'earth_wonders', 'all')")
+
+
 class ExpandSpeciesRequest(BaseModel):
     count: int = Field(default=200, ge=10, le=500)
+    theme: Optional[str] = Field(default=None, description="Optional theme to expand; defaults to active_theme")
 
 
 class LiveConnectionManager:
@@ -371,6 +377,15 @@ class StudioContainer:
             }
         return info
 
+    def build_themes_payload(self) -> dict[str, Any]:
+        active = self.quota_guard.active_theme if self.quota_guard else "birds"
+        counts = self.db.get_theme_counts()
+        themes = []
+        for item in list_theme_metadata():
+            c = counts.get(item["id"], {"pending": 0, "completed": 0, "total": 0})
+            themes.append({**item, **c})
+        return {"active_theme": active, "themes": themes}
+
     def build_full_snapshot(self) -> dict[str, Any]:
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         api_key_ready = bool(api_key and api_key != "your_gemini_api_key_here")
@@ -380,16 +395,20 @@ class StudioContainer:
             for entry in raw_logs
             if (cleaned := self.sanitize_log_for_client(entry)) is not None
         ][-120:]
+        active_theme = self.quota_guard.active_theme if self.quota_guard else "birds"
+        themes_payload = self.build_themes_payload()
         return {
             "api_key_configured": api_key_ready,
             "network_urls": get_lan_urls(),
             "system": self.build_system_health(),
+            "active_theme": active_theme,
+            "themes": themes_payload["themes"],
             "worker": (
                 self.sanitize_worker_for_client(self.worker.get_worker_snapshot())
                 if self.worker
                 else {}
             ),
-            "kpis": self.sanitize_kpis_for_client(self.db.get_kpis()),
+            "kpis": self.sanitize_kpis_for_client(self.db.get_kpis(theme=active_theme)),
             "quota": self.quota_guard.get_snapshot() if self.quota_guard else {},
             "outputs": [self.sanitize_output_for_client(o) for o in self.db.get_recent_outputs(20)],
             "logs": pub_logs,
@@ -488,6 +507,32 @@ async def update_tts_mode(req: TTSModeRequest) -> dict[str, Any]:
     }
 
 
+@app.get("/api/themes")
+async def get_themes() -> dict[str, Any]:
+    return studio.build_themes_payload()
+
+
+@app.post("/api/theme")
+async def update_active_theme(req: ThemeSelectRequest) -> dict[str, Any]:
+    if studio.quota_guard is None:
+        raise HTTPException(status_code=503, detail="QuotaGuard not initialized")
+    theme_id = req.theme.strip().lower()
+    if theme_id not in VALID_THEMES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported theme '{theme_id}'. Valid options: {', '.join(VALID_THEMES)}",
+        )
+    applied = studio.quota_guard.set_active_theme(theme_id)
+    snap = studio.build_full_snapshot()
+    await studio.ws_manager.broadcast("snapshot", snap)
+    return {
+        "ok": True,
+        "active_theme": applied,
+        "themes": snap["themes"],
+        "kpis": snap["kpis"],
+    }
+
+
 @app.post("/api/species/expand")
 async def expand_species(
     req: Optional[ExpandSpeciesRequest] = Body(default=None),
@@ -495,10 +540,15 @@ async def expand_species(
     if studio.species_manager is None:
         raise HTTPException(status_code=503, detail="SpeciesManager not initialized")
     count = req.count if req is not None else 200
+    target_theme = req.theme if (req is not None and req.theme) else None
     try:
-        result = await studio.species_manager.expand_species_pool(batch_size=count)
-        pub_kpis = studio.sanitize_kpis_for_client(studio.db.get_kpis())
-        await studio.ws_manager.broadcast("kpi_update", pub_kpis)
+        result = await studio.species_manager.expand_species_pool(
+            batch_size=count,
+            theme=target_theme,
+        )
+        active_t = studio.quota_guard.active_theme if studio.quota_guard else "birds"
+        pub_kpis = studio.sanitize_kpis_for_client(studio.db.get_kpis(theme=active_t))
+        await studio.ws_manager.broadcast("snapshot", studio.build_full_snapshot())
         return {"ok": True, **result, "kpis": pub_kpis}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -662,7 +712,8 @@ async def delete_output(render_id: int) -> dict[str, Any]:
     )
 
     outputs = [studio.sanitize_output_for_client(o) for o in studio.db.get_recent_outputs(20)]
-    kpis = studio.sanitize_kpis_for_client(studio.db.get_kpis())
+    active_t = studio.quota_guard.active_theme if studio.quota_guard else "birds"
+    kpis = studio.sanitize_kpis_for_client(studio.db.get_kpis(theme=active_t))
     await studio.ws_manager.broadcast("outputs_update", {"outputs": outputs})
     await studio.ws_manager.broadcast("kpi_update", kpis)
     return {
@@ -708,7 +759,8 @@ async def delete_all_outputs() -> dict[str, Any]:
         f"Cleared all completed outputs ({deleted_records} record(s), {removed_folders} folder(s) removed).",
     )
     outputs = [studio.sanitize_output_for_client(o) for o in studio.db.get_recent_outputs(20)]
-    kpis = studio.sanitize_kpis_for_client(studio.db.get_kpis())
+    active_t = studio.quota_guard.active_theme if studio.quota_guard else "birds"
+    kpis = studio.sanitize_kpis_for_client(studio.db.get_kpis(theme=active_t))
     await studio.ws_manager.broadcast("outputs_update", {"outputs": outputs})
     await studio.ws_manager.broadcast("kpi_update", kpis)
     return {

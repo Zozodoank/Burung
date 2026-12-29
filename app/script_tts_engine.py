@@ -146,12 +146,22 @@ _COURTSHIP_DANCING_GENUS_RE = re.compile(
 )
 
 
+_NON_BIRD_DANCING_RE = re.compile(
+    r"\b(peacock\s+jumping\s+spider|peacock\s+spider|maratus|dancing\s+telegraph\s+plant|codariocalyx)\b",
+    re.IGNORECASE,
+)
+
+
 def is_courtship_dancing_species(species: Optional[dict[str, Any]]) -> bool:
-    """Return True ONLY for wild bird species that biologically perform real courtship dances."""
+    """Return True ONLY for species that biologically perform real courtship/rhythmic dances."""
     if not isinstance(species, dict):
         return False
+    from app.themes import THEME_BIRDS, resolve_theme_id
+
     common = str(species.get("common_name") or "").strip()
     sci = str(species.get("scientific_name") or "").strip()
+    if resolve_theme_id(species) != THEME_BIRDS:
+        return bool(_NON_BIRD_DANCING_RE.search(f"{common} {sci}"))
     if common and _COURTSHIP_DANCING_NAME_RE.search(common):
         return True
     if sci and _COURTSHIP_DANCING_GENUS_RE.search(sci):
@@ -384,6 +394,10 @@ class ScriptTTSEngine:
         story_angle: Optional[tuple[str, str]] = None,
         visual_scene_brief: str = "",
     ) -> str:
+        from app.themes import THEME_BIRDS, THEME_EARTH_WONDERS, THEME_FLORA_FUNGI, get_theme_profile, resolve_theme_id
+
+        theme_id = resolve_theme_id(species)
+        theme_prof = get_theme_profile(theme_id)
         hook_name, hook_guide = hook_archetype
         cta_name, cta_guide = cta_angle
         angle_name, angle_guide = story_angle or STORY_ANGLES[0]
@@ -391,14 +405,24 @@ class ScriptTTSEngine:
         min_words, max_words, min_seg_words, max_seg_words = compute_script_word_budget(dur)
         dur_low = max(42, int(round(dur - 4.0)))
         dur_high = min(90, int(round(dur + 4.0)))
-        vocal_ending_note = (
-            f"- NATURAL BIRD-CALL SHOWCASE ENDING: Just before the final Like & Subscribe CTA sentence in beat 6, "
-            f"write a short evocative lead-in sentence inviting viewers to listen to the real wild call of {species['common_name']} "
-            f"(e.g., 'Now pause and listen closely to its unmistakable voice in the wild.'), followed by a period and then the separate final Like & Subscribe CTA sentence. "
-            f"(Our editor will insert pure natural bird song audio between those two sentences with zero voice-over!)\n"
-            if has_vocalization_showcase
-            else ""
-        )
+        if has_vocalization_showcase:
+            if theme_id == THEME_BIRDS:
+                vocal_ending_note = (
+                    f"- NATURAL BIRD-CALL SHOWCASE ENDING: Just before the final Like & Subscribe CTA sentence in beat 6, "
+                    f"write a short evocative lead-in sentence inviting viewers to listen to the real wild call of {species['common_name']} "
+                    f"(e.g., 'Now pause and listen closely to its unmistakable voice in the wild.'), followed by a period and then the separate final Like & Subscribe CTA sentence. "
+                    f"(Our editor will insert pure natural bird song audio between those two sentences with zero voice-over!)\n"
+                )
+            else:
+                sound_label = "real natural sound" if theme_id == THEME_EARTH_WONDERS else "real wild voice"
+                vocal_ending_note = (
+                    f"- NATURAL AUDIO SHOWCASE ENDING: Just before the final Like & Subscribe CTA sentence in beat 6, "
+                    f"write a short evocative lead-in sentence inviting viewers to listen to the {sound_label} of {species['common_name']} "
+                    f"(e.g., 'Now pause and listen closely to its raw sound in nature.'), followed by a period and then the separate final Like & Subscribe CTA sentence. "
+                    f"(Our editor will insert pure natural audio between those two sentences with zero voice-over!)\n"
+                )
+        else:
+            vocal_ending_note = ""
         behavior_plain = {
             "singing_calling": ("singing / calling", "sings, calls"),
             "hunting_foraging": ("hunting / foraging for food", "hunts, dives, probes, forages"),
@@ -424,10 +448,11 @@ class ScriptTTSEngine:
         shown_verbs = ", ".join(behavior_plain[b][1] for b in norm_avail)
 
         if not can_dance_species:
+            subject_word = "bird species" if theme_id == THEME_BIRDS else theme_prof.subject_noun
             dance_rule = (
-                f"- STRICT SPECIES RULE: {species['common_name']} is NOT a courtship-dancing bird species. "
+                f"- STRICT SPECIES RULE: {species['common_name']} is NOT a courtship-dancing {subject_word}. "
                 "NEVER use the words 'dance', 'dances', 'dancing', or 'courtship dance' anywhere in the narration! "
-                "Only describe real behaviors natural to this species and visible on screen.\n"
+                "Only describe real behaviors or natural dynamics authentic to this subject and visible on screen.\n"
             )
         elif has_dance_visual:
             dance_rule = (
@@ -466,37 +491,50 @@ class ScriptTTSEngine:
                 f"{dance_rule}\n"
             )
 
+        hashtag_hint = " ".join(theme_prof.default_hashtags[:5])
+        subject_label = "Species" if theme_id != THEME_EARTH_WONDERS else "Natural Phenomenon"
+        science_domain = (
+            "geology, physics, atmosphere, oceanography, or earth science"
+            if theme_id == THEME_EARTH_WONDERS
+            else (
+                "botany, biomechanics, chemical defense, symbiosis, or mycology"
+                if theme_id == THEME_FLORA_FUNGI
+                else "anatomy, biomechanics, sensory biology, diet science, habitat ecology, or evolution"
+            )
+        )
+        beat1_subject = "the bird's" if theme_id == THEME_BIRDS else f"{species['common_name']}'s"
+
         return (
-            f"You are an engaging, sharp wildlife educator and BBC Earth / Cornell Lab style storyteller crafting a warm, "
+            f"You are an engaging, sharp {theme_prof.narrator_persona} crafting a warm, "
             f"natural English voice-over for a 9:16 vertical mini-documentary.\n"
-            f"Species: {species['common_name']} ({species['scientific_name']}, category: {species['category']}).\n\n"
+            f"{subject_label}: {species['common_name']} ({species['scientific_name']}, theme: {theme_prof.label_en}, category: {species['category']}).\n\n"
             f"EDUCATIONAL STORYTELLING LENS (angle: {angle_name}):\n"
             f"- {angle_guide}\n"
             f"- Write in a flexible, natural, conversational documentary flow — like ONE cohesive mini-story rather than "
             f"6 rigid textbook cards. Vary sentence length and transitions smoothly between beats.\n"
-            f"- Teach viewers 3-4 genuinely memorable, biologically accurate facts (how its body or behavior works and WHY it evolved that way).\n\n"
+            f"- Teach viewers 3-4 genuinely memorable, scientifically accurate facts ({science_domain}).\n\n"
             f"DYNAMIC HOOK DIRECTION (style: {hook_name}):\n"
             f"- {hook_guide}\n"
             f"- Make Beat 1 instantly intriguing and specific to {species['common_name']} "
             f"(avoid generic openings like 'High above the canopy', 'Deep within', or 'Meet the...').\n\n"
             f"{footage_match_note}"
             f"FLEXIBLE 6-BEAT ARC (adapt topics freely to the actual footage — NEVER force rigid topics):\n"
-            f"- Beat 1: Gripping opening hook anchored in the bird's most striking visible action or real biological trait.\n"
+            f"- Beat 1: Gripping opening hook anchored in {beat1_subject} most striking visible action or real natural trait.\n"
             f"- Beats 2-5: Flow freely across what viewers actually see + fascinating educational insights "
-            f"(habitat context, clever physical engineering, real visible behaviors, foraging/survival science, social or ecological insight). "
+            f"({science_domain}, habitat context, real visible action). "
             f"Each beat should add a distinct angle with zero repetition.\n"
             f"- Beat 6: Memorable closing reflection + a warm, tailored Like & Subscribe CTA sentence.\n\n"
             f"STYLE & ANTI-CLICHÉ RULES:\n"
             f"- AVOID overused robotic AI clichés: 'surgical precision', 'deep within', 'eternal bond', 'lifelong bond', "
             f"'stunning plumage', 'breathtaking aerial mastery', 'masterpiece of nature', 'secret wonders', 'shimmering', "
-            f"'a testament to', 'tapestry', 'symphony'. Use fresh, concrete, vivid everyday wildlife language instead.\n\n"
+            f"'a testament to', 'tapestry', 'symphony'. Use fresh, concrete, vivid everyday nature language instead.\n\n"
             f"DYNAMIC LIKE & SUBSCRIBE CTA DIRECTION (style: {cta_name}):\n"
             f"- {cta_guide}\n"
             f"- Make the final sentence of Beat 6 a clean, self-contained, warm Like & Subscribe CTA sentence "
             f"tailored specifically to {species['common_name']}.\n"
             f"{vocal_ending_note}\n"
             f"REQUIREMENTS:\n"
-            f"- Language: English, crisp, warm, educational, biologically accurate.\n"
+            f"- Language: English, crisp, warm, educational, scientifically accurate.\n"
             f"- Total word count across all 6 beats MUST be strictly between {min_words} and {max_words} words "
             f"(~{dur_low} to {dur_high} seconds spoken at 95-105 words per minute; DO NOT exceed {max_words} words so video scenes never repeat).\n"
             f"- Exactly 6 ordered beats (beat 1 to beat 6), each {min_seg_words} to {max_seg_words} words.\n"
@@ -506,7 +544,7 @@ class ScriptTTSEngine:
             f"  * thumbnail_hook: a simple, punchy 3 to 6 word curiosity hook placed below the thumbnail title, directly matching the key fact in this script (under 42 chars)\n"
             f"  * video_hook: a crisp 3 to 6 word on-screen opening hook banner for the first 3 seconds of the video (under 42 chars, matching Beat 1)\n"
             f"  * cta_overlay: a short, dynamic 4 to 7 word Like & Subscribe on-screen banner tailored to {species['common_name']} (under 46 chars, MUST include both 'Like' and 'Subscribe')\n"
-            f"  * description: 2-3 vivid educational sentences + a short dynamic Like & Subscribe line + exactly 5 relevant hashtags\n\n"
+            f"  * description: 2-3 vivid educational sentences + a short dynamic Like & Subscribe line + exactly 5 relevant hashtags (e.g. {hashtag_hint})\n\n"
             f"Return STRICT JSON with exact keys:\n"
             f'{{\n'
             f'  "title": "...",\n'

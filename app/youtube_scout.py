@@ -741,19 +741,29 @@ class YouTubeScout:
         self._last_search_ts = time.monotonic()
 
     @staticmethod
-    def is_title_allowed(title: str) -> bool:
+    def is_title_allowed(title: str, *, theme: str = "birds") -> bool:
+        from app.themes import THEME_BIRDS, get_theme_profile, resolve_theme_id
+
         lower = (title or "").lower()
         if any(word in lower for word in FORBIDDEN_TITLE_KEYWORDS):
             return False
         if detect_ai_title_reason(title):
             return False
-        if detect_owl_multilingual_signal(title):
+        tid = resolve_theme_id(theme)
+        if tid == THEME_BIRDS and detect_owl_multilingual_signal(title):
+            return False
+        prof = get_theme_profile(tid)
+        if prof.forbidden_title_keywords and any(
+            kw in lower for kw in prof.forbidden_title_keywords
+        ):
             return False
         return True
 
     @staticmethod
     def is_title_species_relevant(title: str, species: dict[str, Any]) -> bool:
-        """Fast $0 relevance gate so off-topic YouTube recommendations (spiders, cockatiels, wrong species) never get downloaded."""
+        """Fast $0 relevance gate so off-topic YouTube recommendations never get downloaded."""
+        from app.themes import THEME_BIRDS, resolve_theme_id
+
         raw_title = (title or "").strip()
         if not raw_title:
             return False
@@ -767,6 +777,28 @@ class YouTubeScout:
         norm_sci = re.sub(r"[^a-z0-9]+", " ", sci.lower()).strip()
         if not norm_common:
             return True
+
+        theme = resolve_theme_id(species)
+        if theme != THEME_BIRDS:
+            if norm_common in norm_title or (norm_sci and norm_sci in norm_title):
+                return True
+            stop_words = {
+                "the", "and", "of", "in", "wild", "common", "giant", "great", "little", "red",
+                "blue", "green", "black", "white", "golden", "spotted", "african", "asian",
+                "american", "european", "australian", "pacific", "atlantic", "tropical", "reef",
+                "sea", "ocean", "mountain", "forest", "river", "island", "flower", "plant",
+                "mushroom", "fungus", "fungi", "tree", "active", "flow", "waves", "storm",
+                "falls", "cave", "caves", "lights", "northern", "southern", "bioluminescent",
+            }
+            tokens = [
+                t for t in (norm_common.split() + norm_sci.split())
+                if len(t) >= 4 and t not in stop_words
+            ]
+            if not tokens:
+                tokens = [t for t in norm_common.split() if len(t) >= 3]
+            return any(
+                re.search(rf"\b{re.escape(t)}(?:s|es)?\b", norm_title) for t in tokens
+            )
 
         # Reject obvious non-bird animals / captive pets unless part of target name (e.g. Victoria Crowned Pigeon)
         unrelated_animals = (
@@ -966,10 +998,97 @@ class YouTubeScout:
     @staticmethod
     def build_queries(species: dict[str, Any], *, include_extended: bool = False) -> list[str]:
         from app.script_tts_engine import is_courtship_dancing_species
+        from app.themes import (
+            THEME_BIRDS,
+            THEME_EARTH_WONDERS,
+            THEME_FLORA_FUNGI,
+            THEME_INSECTS,
+            THEME_MAMMALS,
+            THEME_MARINE,
+            THEME_REPTILES,
+            resolve_theme_id,
+        )
 
         common = str(species["common_name"]).strip()
         scientific = str(species["scientific_name"]).strip()
         cat = str(species.get("category") or "").strip().lower()
+        theme = resolve_theme_id(species)
+
+        if theme != THEME_BIRDS:
+            if theme == THEME_MARINE:
+                base = [
+                    f"{common} underwater wildlife documentary 4k",
+                    f"{common} ocean reef wild behavior 4k",
+                    f"{scientific} underwater wild",
+                ]
+                ext = [
+                    f"{common} BBC Blue Planet National Geographic 4k",
+                    f"{common} hunting swimming reef underwater 4k",
+                ]
+            elif theme == THEME_MAMMALS:
+                base = [
+                    f"{common} wildlife documentary 4k",
+                    f"{common} hunting behavior family wild 4k",
+                    f"{scientific} in the wild",
+                ]
+                ext = [
+                    f"{common} BBC Planet Earth National Geographic wild",
+                    f"{common} foraging territory cubs wild 4k",
+                ]
+            elif theme == THEME_INSECTS:
+                base = [
+                    f"{common} macro wildlife documentary 4k",
+                    f"{common} hunting behavior slow motion macro 4k",
+                    f"{scientific} macro nature",
+                ]
+                ext = [
+                    f"{common} BBC Earth National Geographic macro",
+                    f"{common} close up wild behavior 4k",
+                ]
+            elif theme == THEME_REPTILES:
+                base = [
+                    f"{common} wildlife documentary 4k",
+                    f"{common} hunting camouflage wild habitat 4k",
+                    f"{scientific} in the wild",
+                ]
+                ext = [
+                    f"{common} BBC Earth National Geographic wild",
+                    f"{common} catching prey behavior wild 4k",
+                ]
+            elif theme == THEME_FLORA_FUNGI:
+                base = [
+                    f"{common} time lapse 4k nature documentary",
+                    f"{common} blooming trapping growing time lapse 4k",
+                    f"{scientific} time lapse wild",
+                ]
+                ext = [
+                    f"{common} BBC Green Planet time lapse 4k",
+                    f"{common} macro growing spores blooming 4k",
+                ]
+            elif theme == THEME_EARTH_WONDERS:
+                base = [
+                    f"{common} 4k nature documentary real footage",
+                    f"{common} dramatic time lapse real 4k",
+                    f"{common} {scientific} 4k footage",
+                ]
+                ext = [
+                    f"{common} BBC Earth National Geographic 4k",
+                    f"{common} raw natural sound real footage 4k",
+                ]
+            else:
+                base = [
+                    f"{common} wildlife documentary 4k",
+                    f"{common} wild behavior nature 4k",
+                    f"{scientific} in the wild",
+                ]
+                ext = [
+                    f"{common} BBC Earth National Geographic wild",
+                    f"{common} wild footage 4k",
+                ]
+            if include_extended:
+                base.extend(ext)
+            return base
+
         can_dance = is_courtship_dancing_species(species)
         if cat == "raptor":
             behavior_q = f"{common} catching prey flight nesting chicks wild"
@@ -1452,14 +1571,24 @@ class YouTubeScout:
         disable_scene_cap: bool = False,
     ) -> AccumulationResult:
         """Stage 1: Search YouTube, sample 9:16 grids, phash dedup, and accumulate candidates (supports multi-round top-up)."""
+        from app.themes import THEME_BIRDS, get_theme_profile, resolve_theme_id
+
+        theme = resolve_theme_id(species)
+        theme_profile = get_theme_profile(theme)
         all_queries = list(self.build_queries(species, include_extended=include_extended_queries))
         if include_extended_queries:
             common_q = str(species.get("common_name") or "").strip()
             sci_q = str(species.get("scientific_name") or "").strip()
-            extra_fallbacks = [
-                f"{common_q} bird wildlife footage 4k",
-                f"{sci_q} wild bird footage" if sci_q else f"{common_q} natural habitat footage",
-            ]
+            if theme == THEME_BIRDS:
+                extra_fallbacks = [
+                    f"{common_q} bird wildlife footage 4k",
+                    f"{sci_q} wild bird footage" if sci_q else f"{common_q} natural habitat footage",
+                ]
+            else:
+                extra_fallbacks = [
+                    f"{common_q} 4k real nature footage",
+                    f"{sci_q} 4k wild footage" if sci_q else f"{common_q} natural habitat 4k",
+                ]
             for eq in extra_fallbacks:
                 if eq and eq not in all_queries:
                     all_queries.append(eq)
@@ -1534,14 +1663,17 @@ class YouTubeScout:
 
                 if self.db.is_video_processed(vid):
                     continue
-                if not self.is_title_allowed(title):
+                if not self.is_title_allowed(title, theme=theme):
                     continue
                 if not self.is_title_species_relevant(title, species):
                     continue
                 lead_chan = " ".join(
                     str(item.get(k) or "") for k in ("channel", "uploader", "uploader_id")
                 ).strip()
-                if lead_chan and (AI_CHANNEL_REGEX.search(lead_chan) or detect_owl_multilingual_signal(lead_chan)):
+                if lead_chan and (
+                    AI_CHANNEL_REGEX.search(lead_chan)
+                    or (theme == THEME_BIRDS and detect_owl_multilingual_signal(lead_chan))
+                ):
                     continue
                 if duration is not None:
                     if not self.is_source_duration_allowed(
@@ -1702,6 +1834,7 @@ class YouTubeScout:
             is_static_vid, st_pairs, tot_pairs, st_reason = await asyncio.to_thread(
                 detect_stage1_static_slideshow,
                 [fp for _, fp in frames],
+                motion_mode=theme_profile.motion_mode,
             )
             if is_static_vid:
                 safe_cleanup(job_dir / f"frames_{cand.video_id}")

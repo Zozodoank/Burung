@@ -85,15 +85,66 @@ _NON_SINGING_BIRD_GENUS_RE = re.compile(
 )
 
 
+_VOCAL_MARINE_RE = re.compile(
+    r"\b(humpback|orca|killer\s+whale|sperm\s+whale|beluga|narwhal|dolphin|whale|snapping\s+shrimp)\b",
+    re.IGNORECASE,
+)
+_VOCAL_MAMMAL_RE = re.compile(
+    r"\b(wolf|wolves|lion|tiger|gibbon|howler|macaque|elk|otter|sea\s+lion|seal|elephant|coyote|hyena|chimpanzee|gorilla|lemur)\b",
+    re.IGNORECASE,
+)
+_VOCAL_INSECT_RE = re.compile(
+    r"\b(cicada|cricket|katydid|honeybee|bumblebee|bee)\b",
+    re.IGNORECASE,
+)
+_VOCAL_REPTILE_RE = re.compile(
+    r"\b(frog|toad|bullfrog|tokay|gecko|crocodile|alligator)\b",
+    re.IGNORECASE,
+)
+_AUDIBLE_EARTH_RE = re.compile(
+    r"\b(volcano|lava|eruption|geyser|glacier|waterfall|falls|lightning|storm|waves)\b",
+    re.IGNORECASE,
+)
+
+
 def is_vocal_showcase_eligible_species(species: Optional[dict[str, Any]]) -> bool:
-    """Return True ONLY for wild bird species that genuinely sing/call (excludes ducks, storks, seabirds, raptors, etc.)."""
+    """Return True ONLY for species/subjects that naturally produce authentic vocalizations or iconic natural sound."""
     if not isinstance(species, dict):
         return False
+    from app.themes import (
+        THEME_BIRDS,
+        THEME_EARTH_WONDERS,
+        THEME_FLORA_FUNGI,
+        THEME_INSECTS,
+        THEME_MAMMALS,
+        THEME_MARINE,
+        THEME_REPTILES,
+        resolve_theme_id,
+    )
+
+    theme = resolve_theme_id(species)
+    common = str(species.get("common_name") or "").strip()
+    sci = str(species.get("scientific_name") or "").strip()
+    blob = f"{common} {sci}"
+
+    if theme != THEME_BIRDS:
+        if theme == THEME_FLORA_FUNGI:
+            return False
+        if theme == THEME_MARINE:
+            return bool(_VOCAL_MARINE_RE.search(blob))
+        if theme == THEME_MAMMALS:
+            return bool(_VOCAL_MAMMAL_RE.search(blob))
+        if theme == THEME_INSECTS:
+            return bool(_VOCAL_INSECT_RE.search(blob))
+        if theme == THEME_REPTILES:
+            return bool(_VOCAL_REPTILE_RE.search(blob))
+        if theme == THEME_EARTH_WONDERS:
+            return bool(_AUDIBLE_EARTH_RE.search(blob))
+        return False
+
     cat = str(species.get("category") or "").strip().lower().replace(" ", "_")
     if cat in VOCAL_SHOWCASE_EXCLUDED_CATEGORIES:
         return False
-    common = str(species.get("common_name") or "").strip()
-    sci = str(species.get("scientific_name") or "").strip()
     if common and _NON_SINGING_BIRD_NAME_RE.search(common):
         return False
     if sci and _NON_SINGING_BIRD_GENUS_RE.search(sci):
@@ -104,9 +155,13 @@ def is_vocal_showcase_eligible_species(species: Optional[dict[str, Any]]) -> boo
 
 
 def species_requires_visible_singing(species: Optional[dict[str, Any]]) -> bool:
-    """True for parrot/exotic (must be visibly calling on screen); False only for true songbirds (Passeriformes)."""
+    """True for parrot/exotic (must be visibly calling on screen); False for songbirds & non-bird audio themes."""
     if not isinstance(species, dict):
         return True
+    from app.themes import THEME_BIRDS, resolve_theme_id
+
+    if resolve_theme_id(species) != THEME_BIRDS:
+        return False
     cat = str(species.get("category") or "").strip().lower().replace(" ", "_")
     return cat != "songbird"
 
@@ -432,10 +487,35 @@ def detect_human_speech_in_wav(
 
 
 def _build_audio_purity_prompt(species: dict[str, Any]) -> str:
+    from app.themes import THEME_BIRDS, THEME_EARTH_WONDERS, get_theme_profile, resolve_theme_id
+
     common = str(species.get("common_name") or "Wild Bird").strip()
     sci = str(species.get("scientific_name") or "").strip()
     cat = str(species.get("category") or "songbird").strip()
     species_desc = f"{common} ({sci}, category: {cat})" if sci else f"{common} (category: {cat})"
+    theme = resolve_theme_id(species)
+    if theme != THEME_BIRDS:
+        prof = get_theme_profile(theme)
+        sound_kind = (
+            f"authentic natural geological/environmental sound of {common} (lava crackle, glacier crack, geyser jet, waterfall roar, or thunder)"
+            if theme == THEME_EARTH_WONDERS
+            else f"authentic natural wild vocalization/call of {common} ({prof.subject_noun})"
+        )
+        return (
+            f"You are an ULTRA-STRICT BBC Earth natural audio purity auditor.\n"
+            f"Target subject on screen: {species_desc} (theme: {prof.label_en}).\n"
+            f"Listen carefully to this ~4-second audio clip. ACCEPT (pure_bird_vocalization = true) ONLY if EVERY SINGLE rule holds:\n"
+            f"1. Clear, prominent, {sound_kind} is clearly audible.\n"
+            f"2. ZERO background music or musical instruments of ANY kind (NO piano, strings, synth, ambient pad, drums, soundtrack).\n"
+            f"3. ZERO human voices in ANY language (NO narrator, talking, whispering, chatter, laughter).\n"
+            f"4. ZERO distracting artificial/man-made noise (NO camera shutter clicks, mic handling thumps, engines, traffic, sirens).\n"
+            f"5. The sound genuinely matches {common}.\n"
+            f"When in doubt, ALWAYS REJECT (pure_bird_vocalization = false).\n"
+            f"Return STRICT JSON ONLY with exact keys:\n"
+            f'{{"pure_bird_vocalization": bool, "has_music": bool, "has_human_speech": bool, '
+            f'"has_non_bird_noise": bool, "matches_target_species_plausibly": bool, '
+            f'"confidence": 0.0, "what_you_hear": "short factual description"}}'
+        )
     return (
         f"You are an ULTRA-STRICT BBC Earth wildlife bioacoustics purity auditor.\n"
         f"Target wild bird on screen: {species_desc}.\n"

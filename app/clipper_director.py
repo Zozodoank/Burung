@@ -55,8 +55,9 @@ BEHAVIOR_TEXT_PATTERNS: dict[str, re.Pattern[str]] = {
     "unique_behavior": re.compile(r"\b(mimic\w*|tool|tools|camouflage\w*|unique|extraordinary|strange|remarkable|secret|trick\w*|clever|intelligen\w*)\b", re.I),
 }
 
-# What a professional film about each bird category should try to cover (ordered by priority)
+# What a professional film about each bird / wildlife / nature category should try to cover (ordered by priority)
 CATEGORY_BEHAVIOR_PRIORITY: dict[str, tuple[str, ...]] = {
+    # Birds
     "raptor": ("hunting_foraging", "flight_soaring", "feeding_chicks", "nest_eggs", "territorial_chase", "nest_building", "bathing_preening"),
     "seabird": ("colony_flocking", "hunting_foraging", "flight_soaring", "feeding_chicks", "nest_eggs", "courtship_dance", "territorial_chase", "nest_building"),
     "wader": ("hunting_foraging", "flight_soaring", "nest_building", "feeding_chicks", "courtship_dance", "territorial_chase", "colony_flocking"),
@@ -64,6 +65,45 @@ CATEGORY_BEHAVIOR_PRIORITY: dict[str, tuple[str, ...]] = {
     "songbird": ("singing_calling", "courtship_dance", "nest_building", "feeding_chicks", "hunting_foraging", "bathing_preening", "territorial_chase", "flight_soaring"),
     "parrot": ("colony_flocking", "feeding_chicks", "hunting_foraging", "flight_soaring", "nest_eggs", "singing_calling", "courtship_dance", "bathing_preening"),
     "exotic": ("courtship_dance", "singing_calling", "feeding_chicks", "hunting_foraging", "nest_building", "flight_soaring", "territorial_chase"),
+    # Marine
+    "cephalopod": ("unique_behavior", "hunting_foraging", "flight_soaring", "territorial_chase", "nest_eggs"),
+    "reef_predator": ("hunting_foraging", "flight_soaring", "colony_flocking", "territorial_chase", "unique_behavior"),
+    "sea_turtle_ray": ("flight_soaring", "hunting_foraging", "colony_flocking", "bathing_preening", "nest_eggs"),
+    "marine_mammal": ("colony_flocking", "hunting_foraging", "singing_calling", "flight_soaring", "feeding_chicks"),
+    "reef_fish": ("colony_flocking", "hunting_foraging", "unique_behavior", "territorial_chase", "bathing_preening"),
+    "deep_jelly": ("flight_soaring", "unique_behavior", "colony_flocking", "hunting_foraging"),
+    # Mammals
+    "big_cat": ("hunting_foraging", "territorial_chase", "feeding_chicks", "bathing_preening", "unique_behavior"),
+    "canid": ("colony_flocking", "hunting_foraging", "singing_calling", "feeding_chicks", "territorial_chase"),
+    "primate": ("colony_flocking", "hunting_foraging", "feeding_chicks", "bathing_preening", "singing_calling", "unique_behavior"),
+    "aquatic_mammal": ("hunting_foraging", "bathing_preening", "nest_building", "feeding_chicks", "colony_flocking"),
+    "marsupial_exotic": ("hunting_foraging", "feeding_chicks", "colony_flocking", "territorial_chase", "unique_behavior"),
+    "ungulate_bear": ("hunting_foraging", "colony_flocking", "territorial_chase", "feeding_chicks", "bathing_preening"),
+    # Insects & Macro
+    "mantis_predator": ("hunting_foraging", "unique_behavior", "flight_soaring", "territorial_chase"),
+    "spider_arachnid": ("courtship_dance", "hunting_foraging", "nest_building", "unique_behavior"),
+    "social_colony": ("colony_flocking", "nest_building", "hunting_foraging", "territorial_chase"),
+    "beetle_armored": ("territorial_chase", "hunting_foraging", "flight_soaring", "unique_behavior"),
+    "pollinator_butterfly": ("flight_soaring", "hunting_foraging", "colony_flocking", "unique_behavior"),
+    "acoustic_insect": ("singing_calling", "unique_behavior", "flight_soaring", "hunting_foraging"),
+    # Reptiles & Amphibians
+    "lizard_chameleon": ("hunting_foraging", "unique_behavior", "territorial_chase", "bathing_preening"),
+    "frog_amphibian": ("singing_calling", "hunting_foraging", "nest_eggs", "unique_behavior"),
+    "salamander_newt": ("hunting_foraging", "unique_behavior", "nest_eggs", "bathing_preening"),
+    "snake_serpent": ("hunting_foraging", "unique_behavior", "territorial_chase", "flight_soaring"),
+    "crocodilian_turtle": ("hunting_foraging", "bathing_preening", "nest_eggs", "territorial_chase"),
+    # Flora & Fungi
+    "carnivorous_plant": ("hunting_foraging", "unique_behavior"),
+    "moving_explosive_plant": ("unique_behavior", "hunting_foraging"),
+    "giant_rare_bloom": ("unique_behavior", "colony_flocking"),
+    "bioluminescent_fungi": ("unique_behavior", "colony_flocking"),
+    "spore_parasitic_fungi": ("unique_behavior", "hunting_foraging"),
+    # Earth Wonders
+    "volcano_lava": ("unique_behavior", "territorial_chase"),
+    "aurora_sky": ("unique_behavior", "flight_soaring"),
+    "ice_glacier": ("unique_behavior", "territorial_chase"),
+    "ocean_water_wonder": ("unique_behavior", "flight_soaring"),
+    "geothermal_cave": ("unique_behavior", "singing_calling"),
 }
 DEFAULT_BEHAVIOR_PRIORITY: tuple[str, ...] = (
     "hunting_foraging", "flight_soaring", "singing_calling", "nest_building", "feeding_chicks",
@@ -147,16 +187,98 @@ def build_behavior_queries(
     *,
     limit: int = 3,
 ) -> list[str]:
-    """Targeted YouTube queries aimed at footage of the behaviors the pool is missing."""
+    """Targeted YouTube queries aimed at footage of the behaviors/dynamics the pool is missing."""
+    from app.themes import (
+        THEME_BIRDS,
+        THEME_EARTH_WONDERS,
+        THEME_FLORA_FUNGI,
+        THEME_INSECTS,
+        THEME_MAMMALS,
+        THEME_MARINE,
+        THEME_REPTILES,
+        resolve_theme_id,
+    )
+
     common = str(species.get("common_name") or "").strip()
     if not common:
         return []
+    theme = resolve_theme_id(species)
+    if theme == THEME_BIRDS:
+        phrases = BEHAVIOR_QUERY_PHRASES
+        suffix = "wild"
+    elif theme == THEME_MARINE:
+        phrases = {
+            "hunting_foraging": "hunting feeding underwater",
+            "flight_soaring": "swimming gliding underwater 4k",
+            "colony_flocking": "school pod ocean",
+            "unique_behavior": "camouflage behavior underwater",
+            "territorial_chase": "defense chase reef",
+            "singing_calling": "whale song underwater",
+            "feeding_chicks": "mother calf ocean",
+            "nest_eggs": "nesting eggs reef",
+            "bathing_preening": "cleaning station reef",
+        }
+        suffix = "4k"
+    elif theme == THEME_MAMMALS:
+        phrases = {
+            "hunting_foraging": "hunting foraging",
+            "colony_flocking": "pack herd family",
+            "feeding_chicks": "mother cubs babies",
+            "singing_calling": "howl roar call",
+            "territorial_chase": "fight chase territory",
+            "bathing_preening": "grooming swimming",
+            "nest_building": "building den dam",
+            "unique_behavior": "wildlife behavior 4k",
+        }
+        suffix = "wild"
+    elif theme == THEME_INSECTS:
+        phrases = {
+            "hunting_foraging": "hunting catching prey macro",
+            "unique_behavior": "macro timelapse behavior",
+            "flight_soaring": "slow motion flying macro",
+            "colony_flocking": "colony workers macro",
+            "nest_building": "building nest web macro",
+            "courtship_dance": "courtship display macro",
+            "territorial_chase": "fight rivalry macro",
+            "singing_calling": "calling sound macro",
+        }
+        suffix = "4k"
+    elif theme == THEME_REPTILES:
+        phrases = {
+            "hunting_foraging": "hunting striking prey",
+            "unique_behavior": "camouflage shedding wild",
+            "singing_calling": "calling chorus night",
+            "territorial_chase": "defense display wild",
+            "nest_eggs": "nesting eggs wild",
+            "bathing_preening": "swimming basking wild",
+            "flight_soaring": "gliding jumping wild",
+        }
+        suffix = "4k"
+    elif theme == THEME_FLORA_FUNGI:
+        phrases = {
+            "hunting_foraging": "catching trapping insect timelapse",
+            "unique_behavior": "blooming growing time lapse",
+            "colony_flocking": "forest spores glowing time lapse",
+        }
+        suffix = "4k"
+    elif theme == THEME_EARTH_WONDERS:
+        phrases = {
+            "unique_behavior": "real footage nature documentary",
+            "territorial_chase": "eruption calving action real",
+            "flight_soaring": "time lapse dramatic sky water",
+            "singing_calling": "real natural sound no music",
+        }
+        suffix = "4k"
+    else:
+        phrases = BEHAVIOR_QUERY_PHRASES
+        suffix = "wild"
+
     queries: list[str] = []
     for beh in missing:
-        phrase = BEHAVIOR_QUERY_PHRASES.get(beh)
+        phrase = phrases.get(beh)
         if not phrase:
             continue
-        q = f"{common} {phrase} wild"
+        q = f"{common} {phrase} {suffix}".strip()
         if q not in queries:
             queries.append(q)
         if len(queries) >= max(0, int(limit)):

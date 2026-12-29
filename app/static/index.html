@@ -160,8 +160,28 @@
         </div>
       </div>
 
-      <!-- TTS Toggle Switch + Control Buttons -->
+      <!-- Theme Selector + TTS Toggle Switch + Control Buttons -->
       <div class="flex flex-wrap items-center gap-2.5">
+        <!-- Multi-Theme Documentary Selector -->
+        <div class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#06080D] border border-[#A78BFA]/45">
+          <span class="text-[11px] font-mono uppercase tracking-wider text-[#A78BFA]">TEMA</span>
+          <select
+            id="themeSelector"
+            onchange="changeTheme(this.value)"
+            title="Pilih tema dokumenter 9:16 (berlaku untuk job berikutnya & ekspansi antrean)"
+            class="bg-[#0D121F] text-[#F1F5F9] font-mono text-xs font-semibold px-2 py-1 rounded border border-[#A78BFA]/50 focus:outline-none focus:border-[#00F5D4] cursor-pointer"
+          >
+            <option value="birds">🦅 Burung Liar</option>
+            <option value="marine">🐙 Biota Laut</option>
+            <option value="mammals">🦊 Mamalia Liar</option>
+            <option value="insects">🪲 Serangga &amp; Makro</option>
+            <option value="reptiles">🦎 Reptil &amp; Amfibi</option>
+            <option value="flora_fungi">🌿 Flora &amp; Jamur</option>
+            <option value="earth_wonders">🌋 Fenomena Alam</option>
+            <option value="all">🌍 Semua Tema (Mix)</option>
+          </select>
+        </div>
+
         <!-- Toggle Switch TTS Mode -->
         <div class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#06080D] border border-[#00F5D4]/30">
           <span class="text-[11px] font-mono uppercase tracking-wider text-[#8B9BB4]">TTS MODE</span>
@@ -669,6 +689,9 @@
         lanBadge.classList.remove('hidden');
         lanBadge.classList.add('inline-flex');
       }
+      if (Array.isArray(snap.themes) || snap.active_theme) {
+        renderThemes(snap.themes || [], snap.active_theme || 'birds');
+      }
       if (snap.worker) renderWorkerState(snap.worker);
       if (snap.kpis) renderKpis(snap.kpis);
       if (snap.quota) renderQuotaMatrix(snap.quota);
@@ -724,8 +747,60 @@
       return `Rp ${Math.round(Number(val ?? 0)).toLocaleString('id-ID')}`;
     }
 
+    const THEME_META_MAP = {
+      birds: { icon: '🦅', label: 'Burung Liar' },
+      marine: { icon: '🐙', label: 'Biota Laut' },
+      mammals: { icon: '🦊', label: 'Mamalia Liar' },
+      insects: { icon: '🪲', label: 'Serangga & Makro' },
+      reptiles: { icon: '🦎', label: 'Reptil & Amfibi' },
+      flora_fungi: { icon: '🌿', label: 'Flora & Jamur' },
+      earth_wonders: { icon: '🌋', label: 'Fenomena Alam' },
+      all: { icon: '🌍', label: 'Semua Tema (Mix)' },
+    };
+
+    function renderThemes(themes, activeTheme) {
+      const sel = document.getElementById('themeSelector');
+      if (!sel) return;
+      state.activeTheme = activeTheme || 'birds';
+      if (Array.isArray(themes) && themes.length > 0) {
+        sel.innerHTML = themes.map(t => {
+          const pending = Number(t.pending ?? 0);
+          return `<option value="${escapeHtml(t.id)}">${escapeHtml(t.icon || '')} ${escapeHtml(t.label)} (${pending})</option>`;
+        }).join('');
+      }
+      sel.value = state.activeTheme;
+    }
+
+    async function changeTheme(themeId) {
+      const sel = document.getElementById('themeSelector');
+      if (sel) sel.disabled = true;
+      try {
+        const res = await apiPost('/api/theme', { theme: themeId });
+        if (res.themes) renderThemes(res.themes, res.active_theme);
+        if (res.kpis) renderKpis(res.kpis);
+        const meta = THEME_META_MAP[res.active_theme] || { icon: '🎬', label: res.active_theme };
+        showToast(`${meta.icon} Tema aktif: ${meta.label}`);
+      } catch (err) {
+        alert(`Gagal mengganti tema: ${err.message}`);
+      } finally {
+        if (sel) sel.disabled = false;
+      }
+    }
+
     function renderKpis(kpis) {
       if (!kpis) return;
+      if (kpis.theme_counts && state.activeTheme) {
+        const sel = document.getElementById('themeSelector');
+        if (sel) {
+          Array.from(sel.options).forEach(opt => {
+            const c = kpis.theme_counts[opt.value];
+            const meta = THEME_META_MAP[opt.value];
+            if (c && meta) {
+              opt.textContent = `${meta.icon} ${meta.label} (${Number(c.pending ?? 0)})`;
+            }
+          });
+        }
+      }
       document.getElementById('kpiCompletedToday').textContent = kpis.completed_today ?? 0;
       document.getElementById('kpiTotalCompleted').textContent = kpis.total_completed ?? 0;
       document.getElementById('kpiSkipped').textContent = kpis.skipped_low_footage ?? 0;
@@ -1142,8 +1217,10 @@
           ? `<a href="${escapeHtml(previewImg)}" target="_blank" class="shrink-0" title="Tap to view full-res thumbnail"><img src="${escapeHtml(previewImg)}" alt="Thumbnail" class="w-16 h-28 object-cover rounded-lg border border-[#00F5D4]/35" /></a>`
           : `<div class="w-16 h-28 rounded-lg bg-[#06080D] border border-white/10 flex items-center justify-center font-mono text-[10px] text-[#8B9BB4] shrink-0">9:16</div>`;
 
-        const displayTitle = o.title || o.common_name || 'Wild Bird Short';
+        const displayTitle = o.title || o.common_name || 'Nature Short';
         const jobTariff = Number(o.job_tariff_idr ?? 1500);
+        const tMeta = THEME_META_MAP[o.theme || 'birds'] || { icon: '🦅', label: o.theme || 'Burung Liar' };
+        const themeBadge = `<span class="px-1.5 py-0.5 rounded bg-[#A78BFA]/15 text-[#A78BFA] border border-[#A78BFA]/45">${escapeHtml(tMeta.icon)} ${escapeHtml(tMeta.label)}</span>`;
         const tariffBadge = `<span class="px-1.5 py-0.5 rounded bg-[#39FF14]/15 text-[#39FF14] border border-[#39FF14]/45" title="Tarif per job selesai">✓ ${formatIdr(jobTariff)}</span>`;
         const hookLine = o.thumbnail_hook
           ? `<div class="text-[11px] text-[#FFB800] font-mono">Hook: "${escapeHtml(o.thumbnail_hook)}"${o.hook_style ? ` <span class="text-[#8B9BB4]">(${escapeHtml(o.hook_style)})</span>` : ''}</div>`
@@ -1167,6 +1244,7 @@
                 <div class="text-[11px] text-[#8B9BB4]">${escapeHtml(o.common_name || '')} <span class="italic">(${escapeHtml(o.scientific_name || '')})</span></div>
                 ${hookLine}
                 <div class="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                  ${themeBadge}
                   <span class="px-1.5 py-0.5 rounded bg-[#00F5D4]/12 text-[#00F5D4] border border-[#00F5D4]/30">Vision: ${escapeHtml(o.vision_model_used || '-')}</span>
                   <span class="px-1.5 py-0.5 rounded bg-[#A78BFA]/15 text-[#A78BFA] border border-[#A78BFA]/35">Script: ${escapeHtml(o.script_model_used || '-')}</span>
                   <span class="px-1.5 py-0.5 rounded border" style="color:${ttsColor};border-color:${ttsColor};background:${ttsColor}18">TTS: ${escapeHtml(o.tts_engine_used || '-')}</span>

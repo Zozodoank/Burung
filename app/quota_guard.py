@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional, TypeVar
 from app import CONFIG_PATH, local_today_str
 from app.aivene_client import DEFAULT_AIVENE_BASE_URL, is_aivene_configured
 from app.db import DatabaseManager
+from app.themes import THEME_BIRDS, VALID_THEMES, normalize_selected_theme
 
 T = TypeVar("T")
 
@@ -157,6 +158,22 @@ class QuotaGuard:
     @property
     def cooldown_seconds(self) -> float:
         return float(self.settings.get("cooldown_seconds", 65))
+
+    @property
+    def active_theme(self) -> str:
+        return normalize_selected_theme(self.settings.get("active_theme", THEME_BIRDS))
+
+    def set_active_theme(self, theme_id: str) -> str:
+        """Switch active documentary theme ('birds', 'marine', ..., 'all') and persist to settings.json."""
+        normalized = str(theme_id or "").strip().lower()
+        if normalized not in VALID_THEMES:
+            raise ValueError(f"Unsupported theme: {theme_id}. Must be one of {VALID_THEMES}")
+        with self._lock:
+            self.settings["active_theme"] = normalized
+            self._persist_settings_locked()
+        self.db.add_log("INFO", "SYSTEM", f"Active documentary theme switched to '{normalized}'.")
+        self._notify()
+        return normalized
 
     @property
     def tts_fallback_mode(self) -> str:
