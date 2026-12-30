@@ -55,6 +55,83 @@ STATE_FORCE_STOPPED = "FORCE_STOPPED"
 STATE_ERROR = "ERROR"
 
 
+def evaluate_end_of_round_footage_gate(
+    *,
+    downloaded_total: float,
+    effective_supply: float,
+    diverse_supply: float,
+    distinct_scenes: int,
+    distinct_behaviors: int,
+    active_behavior_sec: float,
+    contributing_video_count: int,
+    has_clustered_metadata: bool,
+    min_verified_clean_sec: float,
+    min_packable_required: float,
+    min_distinct_scenes: int,
+    min_behaviors: int,
+    min_active_behavior_sec: float,
+) -> tuple[bool, str, int, float]:
+    """Evaluate final accumulated footage after scouting rounds with smart high-richness rescue.
+
+    Returns (accepted, smart_note, effective_min_scenes, min_diverse_required).
+    Never bypasses minimum clean/packable duration, never permits monotonous <=2-scene videos,
+    and never permits passive 0-active-behavior footage when behavior labels are present.
+    """
+    effective_min_scenes = (
+        min_distinct_scenes if contributing_video_count >= 2 else max(5, min_distinct_scenes)
+    )
+    min_diverse_required = round(min_packable_required * 0.75, 1)
+
+    if downloaded_total < min_verified_clean_sec or effective_supply < min_packable_required:
+        return False, "", effective_min_scenes, min_diverse_required
+
+    if not has_clustered_metadata:
+        return True, "", effective_min_scenes, min_diverse_required
+
+    scenes_ok = distinct_scenes >= effective_min_scenes and diverse_supply >= min_diverse_required
+    behaviors_ok = (
+        distinct_behaviors >= min_behaviors
+        and active_behavior_sec >= min_active_behavior_sec
+    )
+    if scenes_ok and behaviors_ok:
+        return True, "", effective_min_scenes, min_diverse_required
+
+    # Smart Rescue Case A: Rich multi-scene footage (>=4-5 scenes & sufficient diverse duration)
+    # with strong dominant active behavior (e.g. King Bird-of-Paradise 62s / 6 scenes / 26s active dance).
+    if (
+        scenes_ok
+        and distinct_behaviors >= 1
+        and active_behavior_sec >= max(18.0, min_active_behavior_sec)
+    ):
+        return (
+            True,
+            f"rich multi-scene footage ({distinct_scenes} distinct scenes, {diverse_supply:.1f}s diverse) "
+            f"with strong active behavior ({active_behavior_sec:.0f}s active across {distinct_behaviors} category)",
+            effective_min_scenes,
+            min_diverse_required,
+        )
+
+    # Smart Rescue Case B: Abundant multi-video active footage (>=75s clean, >=2 videos, >=3 scenes,
+    # >=30s active motion — e.g. Bateleur Eagle 140.8s clean / 2 videos / 96s active hunting).
+    if (
+        downloaded_total >= max(min_verified_clean_sec * 1.5, 75.0)
+        and contributing_video_count >= 2
+        and distinct_scenes >= max(3, min_distinct_scenes - 1)
+        and diverse_supply >= min_diverse_required
+        and distinct_behaviors >= 1
+        and active_behavior_sec >= max(30.0, min_active_behavior_sec * 1.5)
+    ):
+        return (
+            True,
+            f"abundant multi-video active footage ({downloaded_total:.1f}s clean across "
+            f"{contributing_video_count} videos & {distinct_scenes} scenes, {active_behavior_sec:.0f}s active)",
+            effective_min_scenes,
+            min_diverse_required,
+        )
+
+    return False, "", effective_min_scenes, min_diverse_required
+
+
 class StudioWorker:
     """Autonomous background production loop orchestrating the full 1440p documentary pipeline."""
 
@@ -886,15 +963,29 @@ class StudioWorker:
                 distinct_behaviors >= max(min_behaviors, 3 if not is_topup else min_behaviors)
                 and active_behavior_sec >= min_active_behavior_sec
             )
-            if (
-                downloaded_clips
-                and downloaded_total >= min_verified_clean_sec
+            topup_multi_video_ready = (
+                is_topup
+                and downloaded_total >= max(min_verified_clean_sec + 15.0, 65.0)
                 and effective_supply >= min_packable_required
                 and diverse_supply >= min_packable_required
-                and distinct_scenes >= effective_target_scenes
+                and len(contributing_candidates) >= 2
+                and distinct_scenes >= min_distinct_scenes
+                and behaviors_ready
+            )
+            if (
+                downloaded_clips
                 and (
-                    (distinct_behaviors >= target_behaviors and active_behavior_sec >= min_active_behavior_sec)
-                    or (is_topup and behaviors_ready)
+                    topup_multi_video_ready
+                    or (
+                        downloaded_total >= min_verified_clean_sec
+                        and effective_supply >= min_packable_required
+                        and diverse_supply >= min_packable_required
+                        and distinct_scenes >= effective_target_scenes
+                        and (
+                            (distinct_behaviors >= target_behaviors and active_behavior_sec >= min_active_behavior_sec)
+                            or (is_topup and behaviors_ready)
+                        )
+                    )
                 )
             ):
                 break
@@ -947,21 +1038,24 @@ class StudioWorker:
         has_clustered_metadata = any(
             int(getattr(c, "scene_cluster_id", -1)) >= 0 for c in downloaded_clips
         )
-        effective_min_scenes = min_distinct_scenes if len(contributing_candidates) >= 2 else max(5, min_distinct_scenes)
-        min_diverse_required = round(min_packable_required * 0.75, 1)
-        failed_scene_diversity = has_clustered_metadata and (
-            distinct_scenes < effective_min_scenes or diverse_supply < min_diverse_required
+        gate_passed, smart_gate_note, effective_min_scenes, min_diverse_required = (
+            evaluate_end_of_round_footage_gate(
+                downloaded_total=downloaded_total,
+                effective_supply=effective_supply,
+                diverse_supply=diverse_supply,
+                distinct_scenes=distinct_scenes,
+                distinct_behaviors=distinct_behaviors,
+                active_behavior_sec=active_behavior_sec,
+                contributing_video_count=len(contributing_candidates),
+                has_clustered_metadata=has_clustered_metadata,
+                min_verified_clean_sec=min_verified_clean_sec,
+                min_packable_required=min_packable_required,
+                min_distinct_scenes=min_distinct_scenes,
+                min_behaviors=min_behaviors,
+                min_active_behavior_sec=min_active_behavior_sec,
+            )
         )
-        failed_behavior_dynamism = has_clustered_metadata and (
-            distinct_behaviors < min_behaviors or active_behavior_sec < min_active_behavior_sec
-        )
-        if (
-            not downloaded_clips
-            or downloaded_total < min_verified_clean_sec
-            or effective_supply < min_packable_required
-            or failed_scene_diversity
-            or failed_behavior_dynamism
-        ):
+        if not downloaded_clips or not gate_passed:
             reason = (
                 last_stage1_reason
                 if downloaded_total <= 0.0 and not contributing_candidates
@@ -977,6 +1071,12 @@ class StudioWorker:
             self.db.mark_species_skipped(species["id"], reason)
             self.db.add_log("WARNING", "VISION", f"Skipped [{name}]: {reason}")
             return False
+        if smart_gate_note:
+            self.db.add_log(
+                "INFO",
+                "DIRECTOR",
+                f"Smart quality gate accepted [{name}]: {smart_gate_note}.",
+            )
 
         # Compute weighted cleanliness across all contributing source videos
         if contributing_candidates:

@@ -642,6 +642,7 @@ async def audit_vocalization_audio_with_ai(
                 temperature=0.0,
                 response_mime_type="application/json",
                 max_output_tokens=256,
+                thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
             )
             try:
                 resp = client.models.generate_content(
@@ -650,11 +651,16 @@ async def audit_vocalization_audio_with_ai(
                     config=cfg,
                 )
             except Exception as exc:
-                if "400" in str(exc):
+                err_low = str(exc).lower()
+                if "400" in err_low or "invalid_argument" in err_low or "thinking" in err_low:
                     resp = client.models.generate_content(
                         model=model_id,
                         contents=[audio_part, prompt],
-                        config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=256),
+                        config=types.GenerateContentConfig(
+                            temperature=0.0,
+                            response_mime_type="application/json",
+                            max_output_tokens=256,
+                        ),
                     )
                 else:
                     raise

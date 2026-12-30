@@ -4896,5 +4896,442 @@ def test_multi_theme_profiles_seeding_routing_filters_prompts_and_api(tmp_path: 
             client.post("/api/theme", json={"theme": orig_theme})
 
 
+def test_token_leak_guards_thinking_sparse_json_downscale_and_failover_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify all 6 token-leak defenses: thinking clamps, failover <=4x cap, sparse clean tiles, JPEG downscale & batched retries."""
+    import inspect
+    import io
+
+    import app.aivene_client as aiv_mod
+    import app.script_tts_engine as script_mod
+    import app.species_manager as sm_mod
+    import app.vision_judge as vj_mod
+    import app.vocalization_engine as voc_mod
+    from app.quota_guard import AiveneFallbackRequired
+    from app.script_tts_engine import SCRIPT_THINKING_BUDGET
+    from app.vision_judge import _encode_vision_jpeg
+
+    # 1. All 4 thinking-token leak sites explicitly disable/minimize thinking
+    assert '"gemma-4"' in inspect.getsource(aiv_mod.call_aivene_json_sync)
+    assert SCRIPT_THINKING_BUDGET == 0
+    assert 'thinking_level="MINIMAL"' in inspect.getsource(script_mod.ScriptTTSEngine.generate_script)
+    assert 'thinking_level="MINIMAL"' in inspect.getsource(sm_mod.SpeciesManager.expand_species_pool)
+    assert 'thinking_level="MINIMAL"' in inspect.getsource(voc_mod.audit_vocalization_audio_with_ai)
+
+    # 2. QuotaGuard transient failover capped at <= 4 Gemini calls (primary 2x + 2 backups 1x) instead of 12x!
+    db = DatabaseManager(tmp_path / "tok_cap.db")
+    db.initialize()
+    monkeypatch.setenv("AIVENE_API_KEY", "fake-aivene-key")
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+
+    async def _fast_sleep(_sec: float, _ev: Any = None) -> None:
+        return None
+
+    monkeypatch.setattr(qg, "_interruptible_sleep", _fast_sleep)
+    tried_calls: list[str] = []
+
+    def _always_bad_json(model_id: str) -> Any:
+        tried_calls.append(model_id)
+        raise ValueError("truncated JSON")
+
+    with pytest.raises(AiveneFallbackRequired):
+        asyncio.run(qg.execute_with_routing("vision", _always_bad_json))
+    assert len(tried_calls) == 4  # 2 tries on primary + 1 each on 2 backups (capped, never 12!)
+    assert len(set(tried_calls)) == 3
+
+    # 3. _encode_vision_jpeg downscales 1080x1920 contact sheet to <=800x1424 while preserving 1080x1920 on disk
+    big_sheet = tmp_path / "sheet.jpg"
+    Image.new("RGB", (1080, 1920), (40, 110, 80)).save(big_sheet, format="JPEG", quality=92)
+    encoded = _encode_vision_jpeg(big_sheet, max_size=(800, 1424), quality=82)
+    with Image.open(io.BytesIO(encoded)) as scaled:
+        assert scaled.size[0] <= 800 and scaled.size[1] <= 1424
+    with Image.open(big_sheet) as orig:
+        assert orig.size == (1080, 1920)
+
+    # 4. Sparse clean-tile parser saves output tokens while remaining 100% fail-closed on defects & missing tiles
+    verdicts = VisionJudge.parse_tile_audit_payload(
+        {
+            "tiles": [
+                {"tile": 1, "clean": True, "behavior": "hunting_foraging"},
+                {"tile": 2, "clean": True, "has_human": True},
+                {"tile": 3, "clean": True, "has_bird": False},
+                {"tile": 4, "clean": False},
+            ]
+        },
+        tile_count=5,
+    )
+    assert verdicts[0].clean is True and verdicts[0].has_bird is True and verdicts[0].has_bird_face is True
+    assert verdicts[0].behavior == "hunting_foraging"
+    assert verdicts[1].clean is False and verdicts[1].has_human is True
+    assert verdicts[2].clean is False and verdicts[2].has_bird is False
+    assert verdicts[3].clean is False and verdicts[3].has_bird is False and verdicts[3].has_bird_face is False
+    assert verdicts[4].clean is False and verdicts[4].reason == "unverified_missing_tile"
+
+    # Sparse rejected tile with ONLY face_cropped=true MUST preserve has_bird=True & has_bird_face=True
+    # so Smart Zoom-Out Rescue (ambient_fit) is NOT blocked by fake no_wild_bird/no_bird_face tags!
+    crop_verdicts = VisionJudge.parse_tile_audit_payload(
+        {
+            "tiles": [
+                {"tile": 1, "clean": False, "face_cropped": True, "reason": "head cut at edge"},
+                {"tile": 2, "clean": False, "face_cropped": True, "has_bird_face": False, "reason": "no head"},
+            ]
+        },
+        tile_count=2,
+    )
+    assert crop_verdicts[0].clean is False and crop_verdicts[0].face_cropped is True
+    assert crop_verdicts[0].has_bird is True and crop_verdicts[0].has_bird_face is True
+    assert crop_verdicts[1].clean is False and crop_verdicts[1].has_bird_face is False
+
+    # 6. Prolonged/repeated 503 cooldown on sole remaining Gemini model routes single call to Aivene immediately
+    #    instead of stalling 90s+ (while keeping Gemini model in COOLDOWN, NOT permanently EXHAUSTED!)
+    qg503 = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    for v_e in qg503.pools["vision"]:
+        if v_e.model_id != "gemini-3.5-flash-lite":
+            qg503.record_failure("vision", v_e.model_id, FakeAPIError(429, "Daily quota per day"))
+    # Trigger escalated 2nd consecutive 503 (90s cooldown) on sole remaining model
+    qg503.record_failure("vision", "gemini-3.5-flash-lite", FakeAPIError(503, "Overloaded #1"))
+    qg503.model_states["gemini-3.5-flash-lite"].status = STATUS_ACTIVE
+    qg503.record_failure("vision", "gemini-3.5-flash-lite", FakeAPIError(503, "Overloaded #2"))
+    t0 = time.monotonic()
+    with pytest.raises(AiveneFallbackRequired):
+        asyncio.run(qg503.execute_with_routing("vision", lambda _m: "unused"))
+    assert (time.monotonic() - t0) < 2.0  # Immediate bypass, zero 90s stall!
+    assert qg503.model_states["gemini-3.5-flash-lite"].status == STATUS_COOLDOWN
+    assert qg503.aivene_fallback_pools["vision"] is False
+
+    # 5. Framing retries are batched in 4-frame grids (retry_b01) rather than 1 call per shot,
+    #    and triage_thumbnails_for_ai_and_relevance executes cleanly without undefined frame_aspect NameError!
+    assert "retry_b{r_batch_num:02d}" in inspect.getsource(vj_mod.VisionJudge.analyze_shots_framing)
+    assert "frame_aspect" not in inspect.getsource(vj_mod.VisionJudge.triage_thumbnails_for_ai_and_relevance)
+    assert "frame_aspect" not in inspect.getsource(vj_mod.VisionJudge.analyze_shots_framing)
+
+    judge_t = VisionJudge(db=db, quota_guard=qg)
+    thumb_p = tmp_path / "t1.jpg"
+    Image.new("RGB", (160, 90), (60, 120, 60)).save(thumb_p, format="JPEG", quality=85)
+
+    async def _fake_exec_vision(**_kw: Any) -> tuple[Any, Any, str]:
+        return {"videos": [{"video": 1, "pass": True, "reason": "real wild bird"}]}, None, "gemini-3.1-flash-lite"
+
+    monkeypatch.setattr(judge_t, "_execute_vision_json", _fake_exec_vision)
+    t_verdicts = asyncio.run(
+        judge_t.triage_thumbnails_for_ai_and_relevance(
+            species={"common_name": "Bean Goose", "scientific_name": "Anser fabalis", "category": "waterfowl"},
+            candidates=[("vid1", "Bean Goose 4K", [thumb_p])],
+            work_dir=tmp_path / "triage_ok",
+        )
+    )
+    assert t_verdicts["vid1"].passed is True
+
+
+def test_720p_pixel_density_quality_gate_and_cfr_30fps_lanczos_output(tmp_path: Path) -> None:
+    """Verify >=720p pixel-density/FPS/bitrate candidate acceptance and zero-drop Lanczos 30fps CFR output."""
+    import subprocess
+    from app.video_renderer import (
+        CPU_FALLBACK_ENCODER,
+        build_final_ffmpeg_cmd,
+        build_shot_ffmpeg_cmd,
+        probe_rendered_video_quality,
+    )
+    from app.vision_judge import ShotFramingPlan
+    from app.youtube_scout import evaluate_stream_quality, pick_best_hd_stream_format
+
+    # 1. Pixel-density >= 720p HD gate accepts standard 720p, vertical 720x1280, 4:3 960x720,
+    #    cinematic ultrawide 1280x540 & 1920x804, while rejecting SD (<720p), low-FPS (<23fps), and blocky low-bitrate 720p!
+    assert evaluate_stream_quality({"width": 1280, "height": 720, "vcodec": "avc1.64001f", "fps": 30, "tbr": 1800})[0] is True
+    assert evaluate_stream_quality({"width": 720, "height": 1280, "vcodec": "avc1.64001f", "fps": 30, "tbr": 1900})[0] is True
+    assert evaluate_stream_quality({"width": 1920, "height": 804, "vcodec": "avc1.640028", "fps": 24, "tbr": 2600})[0] is True
+    assert evaluate_stream_quality({"width": 1280, "height": 540, "vcodec": "vp9", "fps": 25, "tbr": 900})[0] is True
+    assert evaluate_stream_quality({"width": 960, "height": 720, "vcodec": "avc1.64001f", "fps": 30, "tbr": 1200})[0] is True
+
+    # Reject SD (480p / 360p / 576p), choppy 15fps 720p, and severely over-compressed 300kbps H.264 720p
+    assert evaluate_stream_quality({"width": 854, "height": 480, "vcodec": "avc1", "fps": 30, "tbr": 1200})[0] is False
+    assert evaluate_stream_quality({"width": 1024, "height": 576, "vcodec": "avc1", "fps": 30, "tbr": 1200})[0] is False
+    ok_fps, _, _, _, r_fps = evaluate_stream_quality({"width": 1280, "height": 720, "vcodec": "avc1", "fps": 15, "tbr": 1800})
+    assert ok_fps is False and "low_fps" in r_fps
+    ok_br, _, _, _, r_br = evaluate_stream_quality({"width": 1280, "height": 720, "vcodec": "avc1", "fps": 30, "tbr": 320})
+    assert ok_br is False and "low_bitrate" in r_br
+
+    # 2. Stream picker still prefers 1080p over 720p when both exist, and falls back smoothly to sharp 30fps 720p!
+    mixed_fmts = [
+        {"width": 1280, "height": 720, "vcodec": "avc1", "ext": "mp4", "protocol": "https", "fps": 24, "tbr": 1800, "url": "https://cdn/720_24.mp4"},
+        {"width": 1280, "height": 720, "vcodec": "avc1", "ext": "mp4", "protocol": "https", "fps": 30, "tbr": 1750, "url": "https://cdn/720_30.mp4"},
+        {"width": 1920, "height": 1080, "vcodec": "avc1", "ext": "mp4", "protocol": "https", "fps": 30, "tbr": 3500, "url": "https://cdn/1080_30.mp4"},
+    ]
+    assert pick_best_hd_stream_format(mixed_fmts, max_height=1080)[0] == "https://cdn/1080_30.mp4"  # type: ignore[index]
+    # Without 1080p, selects crisp 30fps 720p over 24fps 720p
+    assert pick_best_hd_stream_format(mixed_fmts[:2], max_height=1080)[0] == "https://cdn/720_30.mp4"  # type: ignore[index]
+
+    # 3. Renderer enforces Lanczos upscaling, subtle unsharp, uniform 30000 timescale, and strict CFR fps=30
+    shot_cmd = build_shot_ffmpeg_cmd(
+        encoder=CPU_FALLBACK_ENCODER,
+        clip_path=tmp_path / "in.mp4",
+        trim_start=0.0,
+        duration=2.0,
+        loop_input=False,
+        width=1080,
+        height=1920,
+        fps=30,
+        output_path=tmp_path / "s.mp4",
+        framing=ShotFramingPlan(mode="full_bleed"),
+    )
+    vf = shot_cmd[shot_cmd.index("-vf") + 1]
+    assert "flags=lanczos" in vf and "unsharp=" in vf and "fps=30" in vf
+    assert "-video_track_timescale" in shot_cmd
+
+    final_cmd = build_final_ffmpeg_cmd(
+        encoder=CPU_FALLBACK_ENCODER,
+        concat_list_path=tmp_path / "c.txt",
+        master_wav_path=tmp_path / "n.wav",
+        ambience_path=tmp_path / "a.wav",
+        music_path=None,
+        local_ass_name="subtitles.ass",
+        duration_sec=3.0,
+        fps=30,
+        mp4_path=tmp_path / "out.mp4",
+    )
+    fc = final_cmd[final_cmd.index("-filter_complex") + 1]
+    assert "[0:v]fps=30,setpts=PTS-STARTPTS,ass=filename='subtitles.ass'" in fc
+    assert "-video_track_timescale" in final_cmd
+
+    # 4. Real FFmpeg end-to-end render from 720p 24fps source -> verified exact 30.00fps CFR output via ffprobe!
+    src_720 = tmp_path / "src720_24fps.mp4"
+    shot_out = tmp_path / "shot_cfr.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=1.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src_720)],
+        check=True,
+        capture_output=True,
+    )
+    real_shot_cmd = build_shot_ffmpeg_cmd(
+        encoder=CPU_FALLBACK_ENCODER,
+        clip_path=src_720,
+        trim_start=0.0,
+        duration=1.2,
+        loop_input=False,
+        width=540,
+        height=960,
+        fps=30,
+        output_path=shot_out,
+        framing=ShotFramingPlan(mode="full_bleed"),
+    )
+    subprocess.run(real_shot_cmd, check=True, capture_output=True)
+    info = probe_rendered_video_quality(shot_out)
+    assert info["width"] == 540 and info["height"] == 960
+    assert info["avg_fps"] >= 29.5
+
+
+def test_gemini_pacific_time_quota_rollover(tmp_path: Path, monkeypatch):
+    """Gemini Free Tier RPD resets at 00:00 America/Los_Angeles (15:00 WIB PST / 14:00 WIB PDT)."""
+    from datetime import datetime, timezone
+    import app.quota_guard as qg_mod
+    from app.quota_guard import STATUS_ACTIVE, STATUS_EXHAUSTED, gemini_quota_day_str
+
+    # Winter PST (UTC-8): 07:59 UTC (14:59 WIB) is still previous PT day; 08:01 UTC (15:01 WIB) rolls over!
+    assert gemini_quota_day_str(datetime(2026, 12, 30, 7, 59, tzinfo=timezone.utc)) == "2026-12-29"
+    assert gemini_quota_day_str(datetime(2026, 12, 30, 8, 1, tzinfo=timezone.utc)) == "2026-12-30"
+    # Summer PDT (UTC-7): 06:59 UTC (13:59 WIB) vs 07:01 UTC (14:01 WIB)
+    assert gemini_quota_day_str(datetime(2026, 7, 15, 6, 59, tzinfo=timezone.utc)) == "2026-07-14"
+    assert gemini_quota_day_str(datetime(2026, 7, 15, 7, 1, tzinfo=timezone.utc)) == "2026-07-15"
+
+    # Simulate QuotaGuard exhausting models before 00:00 PT, then crossing midnight PT -> auto-recovers to ACTIVE!
+    fake_pt_day = {"d": "2026-12-29"}
+    monkeypatch.setattr(qg_mod, "gemini_quota_day_str", lambda now=None: fake_pt_day["d"])
+
+    db = DatabaseManager(tmp_path / "pt_quota.db")
+    db.initialize()
+    cfg_path = _copy_settings(tmp_path)
+    guard = QuotaGuard(db, config_path=cfg_path)
+    assert guard.get_snapshot()["quota_timezone"] == "America/Los_Angeles"
+    assert guard.get_snapshot()["date"] == "2026-12-29"
+
+    for mid, st in guard.model_states.items():
+        st.status = STATUS_EXHAUSTED
+        st.calls_today = 42
+        st.consecutive_503s = 5
+        st.exhausted_reason = "Daily quota (RPD) reached"
+    guard.aivene_fallback_pools["vision"] = True
+
+    # Still same PT day -> remains EXHAUSTED
+    snap_before = guard.get_snapshot()
+    assert all(m["status"] == STATUS_EXHAUSTED for m in snap_before["pools"]["vision"])
+
+    # Cross 00:00 PT (15:00 WIB) -> all pools automatically reset to ACTIVE!
+    fake_pt_day["d"] = "2026-12-30"
+    snap_after = guard.get_snapshot()
+    assert snap_after["date"] == "2026-12-30"
+    assert all(m["status"] == STATUS_ACTIVE and m["calls_today"] == 0 for m in snap_after["pools"]["vision"])
+    assert all(st.consecutive_503s == 0 for st in guard.model_states.values())
+    assert snap_after["aivene_fallback"]["active_pools"]["vision"] is False
+
+
+def test_wide_pan_stage1_contact_sheet_and_watermark_prompt(tmp_path: Path):
+    """Stage 1 wide full-frame contact sheet exposes corner watermarks & Rule-of-Thirds subjects with external [MM:SS] header."""
+    # Create a 16:9 frame with a red corner watermark on far top-right (outside 9:16 center strip!)
+    # and a vivid green subject on the far left third.
+    src_frame = tmp_path / "frame16x9.jpg"
+    im = Image.new("RGB", (640, 360), color=(25, 35, 50))
+    draw = ImageDraw.Draw(im)
+    draw.rectangle([20, 80, 140, 260], fill=(40, 230, 80))       # left-third bird
+    draw.rectangle([540, 10, 630, 70], fill=(245, 30, 30))       # far top-right corner logo
+    im.save(src_frame, format="JPEG", quality=95)
+
+    frames_25 = [(float(i * 5), src_frame) for i in range(25)]
+
+    # 1. Default wide_pan_view=False keeps exact 1080x1920 backward-compatible layout
+    narrow_path, narrow_hashes = build_contact_sheet_9x16(frames_25, tmp_path / "narrow.jpg")
+    with Image.open(narrow_path) as n_im:
+        assert n_im.size == (1080, 1920)
+    assert len(narrow_hashes) == 25
+
+    # 2. wide_pan_view=True produces landscape 1440x920 (5x5) with external 22px dark header strip
+    #    and preserves BOTH left-third bird (green) and far top-right corner watermark (red)!
+    wide_path, wide_hashes = build_contact_sheet_9x16(frames_25, tmp_path / "wide.jpg", wide_pan_view=True)
+    with Image.open(wide_path) as w_im:
+        assert w_im.size == (1440, 920)
+        assert w_im.width > w_im.height
+        # Header strip at y=2..20 in tile (0,0) is dark header background (not red/green video pixels)
+        hdr_px = w_im.getpixel((200, 10))
+        assert hdr_px[0] < 35 and hdr_px[1] < 40 and hdr_px[2] < 55
+        # Far top-right corner logo inside tile (0,0) is at x~260, y~22+16=38 -> visibly RED!
+        logo_px = w_im.getpixel((265, 38))
+        assert logo_px[0] > 180 and logo_px[1] < 80
+        # Left-third green bird inside tile (0,0) is at x~36, y~22+80=102 -> visibly GREEN!
+        bird_px = w_im.getpixel((36, 102))
+        assert bird_px[1] > 170 and bird_px[0] < 90
+    assert len(wide_hashes) == 25
+
+    # 3. Vision prompt reflects external header strip & corner-watermark zero tolerance for both birds & non-bird themes
+    db = DatabaseManager(tmp_path / "wide_prompt.db")
+    cfg_path = _copy_settings(tmp_path)
+    guard = QuotaGuard(db, config_path=cfg_path)
+    vj = VisionJudge(db, guard)
+    sp_bird = {"common_name": "Monk Parakeet", "scientific_name": "Myiopsitta monachus", "category": "parrot", "theme": "birds"}
+    p_wide = vj._build_vision_prompt(sp_bird, "Wild Monk Parakeet", 120.0, [5.0, 20.0], wide_pan_view=True)
+    assert "FULL-FRAME" in p_wide
+    assert "separate dark header strip ABOVE the video image" in p_wide
+    assert "ALL 4 CORNERS" in p_wide
+    assert "left, center, or right side" in p_wide
+
+    sp_marine = {"common_name": "Manta Ray", "scientific_name": "Mobula birostris", "category": "pelagic", "theme": "marine"}
+    p_marine = vj._build_vision_prompt(sp_marine, "Wild Manta Ray", 120.0, [5.0, 20.0], wide_pan_view=True)
+    assert "FULL-FRAME" in p_marine and "ALL 4 CORNERS" in p_marine
+
+    # 4. Stage 0.5 Pre-Download Triage prompt explicitly catches persistent corner watermarks/logos/banners in Columns 2-4
+    captured_prompt = {}
+
+    async def _fake_exec_json(**kwargs):
+        captured_prompt["prompt"] = kwargs["prompt"]
+        return {"videos": [{"video": 1, "pass": False, "is_ai_or_cgi": False, "is_wrong_species_or_owl": False, "is_static_or_text_heavy": True, "reason": "persistent corner logo"}]}, None, "mock-vision"
+
+    vj._execute_vision_json = _fake_exec_json  # type: ignore[method-assign]
+    verdicts = asyncio.run(
+        vj.triage_thumbnails_for_ai_and_relevance(
+            species=sp_bird,
+            candidates=[("wmVid01", "Monk Parakeet with logo", [src_frame, src_frame, src_frame, src_frame])],
+            work_dir=tmp_path / "triage_work",
+        )
+    )
+    assert "persistent corner watermarks, channel logos, website URLs/banners" in captured_prompt["prompt"]
+    assert verdicts["wmVid01"].passed is False
+
+
+def test_smart_end_of_round_footage_gate_prevents_wasteful_skips():
+    """Smart quality gate saves rich multi-scene or abundant multi-video active footage while still blocking monotonous/short clips."""
+    from app.worker import evaluate_end_of_round_footage_gate
+
+    # 1. Case A: King Bird-of-Paradise (62s clean, 51s diverse across 6 scenes & 2 videos, 1 active behavior / 26s active) -> PASS!
+    ok_a, note_a, _, _ = evaluate_end_of_round_footage_gate(
+        downloaded_total=62.0,
+        effective_supply=58.9,
+        diverse_supply=51.0,
+        distinct_scenes=6,
+        distinct_behaviors=1,
+        active_behavior_sec=26.0,
+        contributing_video_count=2,
+        has_clustered_metadata=True,
+        min_verified_clean_sec=50.0,
+        min_packable_required=39.0,
+        min_distinct_scenes=4,
+        min_behaviors=2,
+        min_active_behavior_sec=18.0,
+    )
+    assert ok_a is True and "rich multi-scene" in note_a
+
+    # 2. Case B: Bateleur Eagle (140.8s clean, 46.2s diverse across 3 scenes & 2 videos, 1 active behavior / 96s active) -> PASS!
+    ok_b, note_b, _, _ = evaluate_end_of_round_footage_gate(
+        downloaded_total=140.8,
+        effective_supply=136.9,
+        diverse_supply=46.2,
+        distinct_scenes=3,
+        distinct_behaviors=1,
+        active_behavior_sec=96.0,
+        contributing_video_count=2,
+        has_clustered_metadata=True,
+        min_verified_clean_sec=50.0,
+        min_packable_required=39.0,
+        min_distinct_scenes=4,
+        min_behaviors=2,
+        min_active_behavior_sec=18.0,
+    )
+    assert ok_b is True and "abundant multi-video" in note_b
+
+    # 3. Monotonous 2-scene footage (Yellow-crowned Amazon: 51.3s, 2 scenes, 1 video) -> STILL REJECTED!
+    ok_mono, _, _, _ = evaluate_end_of_round_footage_gate(
+        downloaded_total=51.3,
+        effective_supply=49.9,
+        diverse_supply=32.0,
+        distinct_scenes=2,
+        distinct_behaviors=1,
+        active_behavior_sec=24.0,
+        contributing_video_count=1,
+        has_clustered_metadata=True,
+        min_verified_clean_sec=50.0,
+        min_packable_required=39.0,
+        min_distinct_scenes=4,
+        min_behaviors=2,
+        min_active_behavior_sec=18.0,
+    )
+    assert ok_mono is False
+
+    # 4. Passive motionless footage (0 active behaviors / 0s active) -> STILL REJECTED!
+    ok_passive, _, _, _ = evaluate_end_of_round_footage_gate(
+        downloaded_total=95.0,
+        effective_supply=88.0,
+        diverse_supply=60.0,
+        distinct_scenes=6,
+        distinct_behaviors=0,
+        active_behavior_sec=0.0,
+        contributing_video_count=2,
+        has_clustered_metadata=True,
+        min_verified_clean_sec=50.0,
+        min_packable_required=39.0,
+        min_distinct_scenes=4,
+        min_behaviors=2,
+        min_active_behavior_sec=18.0,
+    )
+    assert ok_passive is False
+
+    # 5. Short footage (<50s clean) -> STILL REJECTED!
+    ok_short, _, _, _ = evaluate_end_of_round_footage_gate(
+        downloaded_total=45.0,
+        effective_supply=43.0,
+        diverse_supply=42.0,
+        distinct_scenes=6,
+        distinct_behaviors=3,
+        active_behavior_sec=35.0,
+        contributing_video_count=3,
+        has_clustered_metadata=True,
+        min_verified_clean_sec=50.0,
+        min_packable_required=39.0,
+        min_distinct_scenes=4,
+        min_behaviors=2,
+        min_active_behavior_sec=18.0,
+    )
+    assert ok_short is False
+
+
+
+
+
 
 

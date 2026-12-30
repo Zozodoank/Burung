@@ -9,15 +9,30 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
+from zoneinfo import ZoneInfo
 
-from app import CONFIG_PATH, local_today_str
+from app import CONFIG_PATH
 from app.aivene_client import DEFAULT_AIVENE_BASE_URL, is_aivene_configured
 from app.db import DatabaseManager
 from app.themes import THEME_BIRDS, VALID_THEMES, normalize_selected_theme
 
 T = TypeVar("T")
+
+try:
+    _GEMINI_QUOTA_TZ = ZoneInfo("America/Los_Angeles")
+except Exception:  # pragma: no cover - fallback only if tzdata unavailable
+    _GEMINI_QUOTA_TZ = timezone(timedelta(hours=-8))
+
+
+def gemini_quota_day_str(now: Optional[datetime] = None) -> str:
+    """Return YYYY-MM-DD in Pacific Time (America/Los_Angeles), matching Google Gemini Free Tier RPD reset."""
+    dt = now if now is not None else datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_GEMINI_QUOTA_TZ).strftime("%Y-%m-%d")
 
 STATUS_ACTIVE = "ACTIVE"
 STATUS_COOLDOWN = "COOLDOWN"
@@ -93,7 +108,7 @@ class QuotaGuard:
         self.config_path = Path(config_path)
         self._on_state_change = on_state_change
         self._lock = threading.RLock()
-        self._tracking_date: str = local_today_str()
+        self._tracking_date: str = gemini_quota_day_str()
 
         self.settings: dict[str, Any] = {}
         self.pools: dict[str, list[PoolModelConfig]] = {}
@@ -242,12 +257,13 @@ class QuotaGuard:
     def reset_daily_quotas(self, reason: str = "Manual reset") -> None:
         """Reset all model states back to ACTIVE and clear daily call counters."""
         with self._lock:
-            self._tracking_date = local_today_str()
+            self._tracking_date = gemini_quota_day_str()
             for state in self.model_states.values():
                 state.status = STATUS_ACTIVE
                 state.cooldown_until = 0.0
                 state.was_in_cooldown = False
                 state.calls_today = 0
+                state.consecutive_503s = 0
                 state.last_error = ""
                 state.exhausted_reason = ""
             self.local_tts_fallback_active = self.tts_fallback_mode == FALLBACK_LOCAL_ONLY
@@ -258,7 +274,7 @@ class QuotaGuard:
         self._notify()
 
     def _check_day_rollover_locked(self) -> None:
-        today = local_today_str()
+        today = gemini_quota_day_str()
         if today != self._tracking_date:
             self._tracking_date = today
             for state in self.model_states.values():
@@ -266,13 +282,18 @@ class QuotaGuard:
                 state.cooldown_until = 0.0
                 state.was_in_cooldown = False
                 state.calls_today = 0
+                state.consecutive_503s = 0
                 state.last_error = ""
                 state.exhausted_reason = ""
             self.local_tts_fallback_active = self.tts_fallback_mode == FALLBACK_LOCAL_ONLY
             self.aivene_fallback_pools = {"vision": False, "script": False}
             self.aivene_calls_today = {}
             self.auto_stop_reason = None
-            self.db.add_log("INFO", "QUOTA", f"New calendar day ({today}): daily RPD counters reset.")
+            self.db.add_log(
+                "INFO",
+                "QUOTA",
+                f"New Gemini quota day ({today} PT / 00:00 America/Los_Angeles): all daily RPD pools reset to ACTIVE.",
+            )
 
     def _refresh_cooldowns_locked(self, now: Optional[float] = None) -> None:
         now_ts = time.monotonic() if now is None else now
@@ -523,16 +544,21 @@ class QuotaGuard:
         non_quota_retries: dict[str, int] = {}
         failed_models_this_call: set[str] = set()
         last_transient_exc: Optional[Exception] = None
+        cooldown_waits_this_call = 0
+        max_transient_failover_models = 3  # Primary (2 tries) + at most 2 backup Gemini models (1 try each) -> caps worst-case token multiplier at 4x instead of 12x!
 
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Cancelled while routing Gemini request")
 
-            with self._lock:
-                entry, wait_sec = self._select_candidate_locked(
-                    pool_name,
-                    exclude_models=failed_models_this_call,
-                )
+            if len(failed_models_this_call) >= max_transient_failover_models and last_transient_exc is not None:
+                entry, wait_sec = None, -1.0
+            else:
+                with self._lock:
+                    entry, wait_sec = self._select_candidate_locked(
+                        pool_name,
+                        exclude_models=failed_models_this_call,
+                    )
 
             if entry is None:
                 if wait_sec < 0:
@@ -593,26 +619,28 @@ class QuotaGuard:
                     self._notify()
                     raise GlobalAutoStopError(reason)
 
-                # If we already failed transiently on another model and remaining models have long cooldowns,
-                # route this single call to Aivene immediately instead of blocking for 65+ seconds.
+                # If Aivene fallback is configured and ALL remaining Gemini models are stuck in a prolonged
+                # cooldown (> 25s, e.g. escalated 90s 503 overload or 65s 429 RPM wait) OR we already waited
+                # through a cooldown on this exact call and hit 503/429 again, route THIS SINGLE CALL to Aivene
+                # immediately instead of stalling the pipeline for 90-110s!
+                # (Gemini Free Tier stays untouched so subsequent calls automatically use Gemini once cooled down.)
                 if (
-                    failed_models_this_call
-                    and last_transient_exc is not None
-                    and wait_sec > 25.0
-                    and pool_name in ("vision", "script")
+                    pool_name in ("vision", "script")
                     and self.is_aivene_fallback_available()
+                    and (wait_sec > 25.0 or cooldown_waits_this_call >= 1)
                 ):
                     self.db.add_log(
                         "WARNING",
                         "QUOTA",
-                        f"[{pool_name.upper()}] Remaining Gemini models cooling down ({int(wait_sec)}s) after transient error "
-                        f"-> routing single call to Aivene fallback.",
+                        f"[{pool_name.upper()}] Remaining Gemini models in COOLDOWN ({int(wait_sec)}s, "
+                        f"waits={cooldown_waits_this_call}) -> routing single call to Aivene fallback instead of stalling.",
                     )
                     raise AiveneFallbackRequired(
-                        f"Gemini {pool_name} transient failure with long cooldown; routing to Aivene fallback."
+                        f"Gemini {pool_name} pool in prolonged/repeated cooldown ({int(wait_sec)}s); routing single call to Aivene."
                     ) from last_transient_exc
 
-                # All non-exhausted models in pool are currently in COOLDOWN; wait cleanly with live ticks
+                # All non-exhausted models in pool are currently in short COOLDOWN (<= 25s); wait cleanly once
+                cooldown_waits_this_call += 1
                 self.db.add_log(
                     "WARNING",
                     "QUOTA",
@@ -686,14 +714,16 @@ class QuotaGuard:
                     continue
 
                 # Transient non-quota error (e.g., network hiccup / malformed or truncated JSON retry)
+                # Primary model gets 2 attempts; backup models after a failover get 1 attempt to prevent token multiplication!
+                max_attempts_this_model = 2 if not failed_models_this_call else 1
                 retries = non_quota_retries.get(entry.model_id, 0) + 1
                 non_quota_retries[entry.model_id] = retries
                 self.db.add_log(
                     "WARNING",
                     "QUOTA",
-                    f"[{pool_name.upper()}] {entry.model_id} transient error (attempt {retries}/2): {info['message'][:160]}",
+                    f"[{pool_name.upper()}] {entry.model_id} transient error (attempt {retries}/{max_attempts_this_model}): {info['message'][:160]}",
                 )
-                if retries < 2:
+                if retries < max_attempts_this_model:
                     await self._interruptible_sleep(2.0, cancel_event)
                     continue
 
@@ -761,6 +791,7 @@ class QuotaGuard:
 
             return {
                 "date": self._tracking_date,
+                "quota_timezone": "America/Los_Angeles",
                 "pools": pools_payload,
                 "tts_fallback_mode": self.tts_fallback_mode,
                 "local_tts_fallback_active": self.local_tts_fallback_active,

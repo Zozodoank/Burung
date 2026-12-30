@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import random
 import re
@@ -16,7 +17,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import imagehash
 
-from app import PROJECT_ROOT, resolve_binary, resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
+from app import CONFIG_PATH, PROJECT_ROOT, resolve_binary, resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
 from app.cost_tracker import JobCostTracker
 from app.db import DatabaseManager
 from app.vision_judge import (
@@ -358,37 +359,125 @@ class ScoutCandidateMeta:
     hd_user_agent: Optional[str] = None
 
 
+MIN_HD_PIXEL_AREA = 691_200  # True 720p HD pixel-density floor (960x720, 1280x540 ultrawide, 1280x720=921k, 720x1280=921k, 1920x804=1.54M)
+MIN_HD_SHORT_EDGE = 540      # Protects sharp cinematic 2.35:1 720p (1280x540) while rejecting 480p/360p
+MIN_HD_FPS = 23.0            # Prevents choppy <23fps sources from causing output motion drop
+MIN_720P_EFF_BITRATE_KBPS = 650.0  # Codec-adjusted H.264 equivalent floor blocking pixelated/blocky 720p streams
+
+
+def evaluate_stream_quality(
+    fmt: dict[str, Any],
+    *,
+    min_pixel_area: int = MIN_HD_PIXEL_AREA,
+    min_short_edge: int = MIN_HD_SHORT_EDGE,
+    min_fps: float = MIN_HD_FPS,
+    min_720p_bitrate_kbps: float = MIN_720P_EFF_BITRATE_KBPS,
+) -> tuple[bool, int, int, float, str]:
+    """Evaluate a yt-dlp format by true pixel density (total pixels & short edge), FPS, and bitrate quality.
+
+    Returns (ok, equiv_16x9_p, pixel_area, fps, reason).
+    Accepts sharp 720p (1280x720, 720x1280 vertical, 960x720 4:3, 1280x540 ultrawide) and all >=1080p streams,
+    while rejecting SD (<720p density), choppy (<23fps), and severely over-compressed blocky 720p streams.
+    """
+    vcodec = str(fmt.get("vcodec") or "").lower()
+    if not vcodec or vcodec == "none":
+        return False, 0, 0, 0.0, "no_video"
+
+    width = int(fmt.get("width") or 0)
+    height = int(fmt.get("height") or 0)
+    if width <= 0 and height > 0:
+        width = int(round(height * 16.0 / 9.0))
+    elif height <= 0 and width > 0:
+        height = int(round(width * 9.0 / 16.0))
+    if width <= 0 or height <= 0:
+        return False, 0, 0, 0.0, "missing_dimensions"
+
+    pixel_area = width * height
+    short_edge = min(width, height)
+    equiv_16x9_p = int(round(math.sqrt(pixel_area * 9.0 / 16.0)))
+    fps = float(fmt.get("fps") or 0.0)
+
+    if pixel_area < int(min_pixel_area) or short_edge < int(min_short_edge):
+        return False, equiv_16x9_p, pixel_area, fps, f"low_pixel_density:{width}x{height}(~{equiv_16x9_p}p)"
+
+    if fps > 0.0 and fps < float(min_fps):
+        return False, equiv_16x9_p, pixel_area, fps, f"low_fps:{fps:.1f}fps"
+
+    # Quality guard on 720p-tier streams (< ~1080p pixel density): reject blocky low-bitrate re-encodes
+    raw_kbps = float(fmt.get("vbr") or fmt.get("tbr") or 0.0)
+    if pixel_area < 1_500_000 and raw_kbps > 0.0:
+        if vcodec.startswith(("av01", "hev1", "hvc1")):
+            codec_mult = 1.45
+        elif vcodec.startswith(("vp9", "vp09")):
+            codec_mult = 1.35
+        else:
+            codec_mult = 1.0
+        eff_h264_kbps = raw_kbps * codec_mult
+        if eff_h264_kbps < float(min_720p_bitrate_kbps):
+            return False, equiv_16x9_p, pixel_area, fps, f"low_bitrate:{raw_kbps:.0f}kbps"
+
+    return True, equiv_16x9_p, pixel_area, fps, "ok"
+
+
+def _load_stream_quality_floors() -> tuple[int, int, float, float]:
+    """Load configurable >=720p pixel-density / FPS / bitrate quality floors from config/settings.json."""
+    try:
+        if CONFIG_PATH.exists():
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            return (
+                int(data.get("min_source_pixel_area", MIN_HD_PIXEL_AREA)),
+                int(data.get("min_source_short_edge", MIN_HD_SHORT_EDGE)),
+                float(data.get("min_source_fps", MIN_HD_FPS)),
+                float(data.get("min_source_720p_bitrate_kbps", MIN_720P_EFF_BITRATE_KBPS)),
+            )
+    except Exception:
+        pass
+    return (MIN_HD_PIXEL_AREA, MIN_HD_SHORT_EDGE, MIN_HD_FPS, MIN_720P_EFF_BITRATE_KBPS)
+
+
 def pick_best_hd_stream_format(
     formats: Sequence[dict[str, Any]],
     *,
     max_height: int = 1080,
 ) -> Optional[tuple[str, str, Optional[str]]]:
-    """Select the fastest direct HTTPS 1080p (or <=1440p) stream URL, preferring H.264 mp4 over heavy 4K AV1/VP9."""
+    """Select the sharpest direct HTTPS HD stream (preferring 1080p/<=1440p, accepting crisp >=720p pixel-density)."""
     cap = max(1080, min(1440, int(max_height)))
-    best_key: Optional[tuple[int, int, int, float]] = None
+    min_px, min_se, min_fps, min_br = _load_stream_quality_floors()
+    best_key: Optional[tuple[int, int, int, int, int, float]] = None
     best_result: Optional[tuple[str, str, Optional[str]]] = None
 
     for fmt in formats:
-        vcodec = str(fmt.get("vcodec") or "").lower()
-        if not vcodec or vcodec == "none":
-            continue
         url = fmt.get("url")
         if not url:
             continue
         proto = str(fmt.get("protocol") or "").lower()
         if proto not in ("https", "http"):
             continue
-        height = int(fmt.get("height") or 0)
-        if height < 1080 or height > max(cap, 1440):
+        ok, equiv_p, pixel_area, fps, _ = evaluate_stream_quality(
+            fmt,
+            min_pixel_area=min_px,
+            min_short_edge=min_se,
+            min_fps=min_fps,
+            min_720p_bitrate_kbps=min_br,
+        )
+        if not ok:
+            continue
+        height = int(fmt.get("height") or equiv_p)
+        if equiv_p > max(cap, 1440) and height > max(cap, 1440):
             continue
 
+        vcodec = str(fmt.get("vcodec") or "").lower()
         ext = str(fmt.get("ext") or "mp4").lower()
         is_h264_mp4 = vcodec.startswith("avc1") and ext == "mp4"
-        within_target = height <= cap
-        tbr = float(fmt.get("tbr") or fmt.get("vbr") or 0.0)
-        # Prefer: target-height (1080p) -> H.264 MP4 (fast decode & range seek) -> MP4 container -> clean bitrate
+        is_full_hd_tier = 1 if (equiv_p >= 920 or pixel_area >= 1_500_000) else 0
+        within_target = 1 if equiv_p <= cap else 0
+        smooth_fps = 1 if (fps >= 29.0 or fps <= 0.0) else 0
+        tbr = float(fmt.get("vbr") or fmt.get("tbr") or 0.0)
+        # Prefer: >=1080p tier over 720p -> <=1080p over heavier 1440p -> smooth 30/60fps -> H.264 MP4 -> clean bitrate
         rank_key = (
-            1 if within_target else 0,
+            is_full_hd_tier,
+            within_target,
+            smooth_fps,
             2 if is_h264_mp4 else (1 if ext == "mp4" else 0),
             1 if height == 1080 else 0,
             tbr if tbr <= 12000 else (12000.0 - (tbr - 12000.0) * 0.01),
@@ -1287,7 +1376,10 @@ class YouTubeScout:
             return None
 
         formats = info.get("formats") or []
-        max_height = 0
+        min_px, min_se, min_fps, min_br = _load_stream_quality_floors()
+        max_qualified_equiv_p = 0
+        best_raw_equiv_p = 0
+        best_reject_reason = "no_hd_stream"
         best_lowres_url: Optional[str] = None
         best_lowres_height = 0
 
@@ -1296,8 +1388,19 @@ class YouTubeScout:
             if not vcodec or vcodec == "none":
                 continue
             height = int(fmt.get("height") or 0)
-            if height > max_height:
-                max_height = height
+            ok_hd, equiv_p, _, _, qual_reason = evaluate_stream_quality(
+                fmt,
+                min_pixel_area=min_px,
+                min_short_edge=min_se,
+                min_fps=min_fps,
+                min_720p_bitrate_kbps=min_br,
+            )
+            if ok_hd and equiv_p > max_qualified_equiv_p:
+                max_qualified_equiv_p = equiv_p
+            if equiv_p >= best_raw_equiv_p:
+                best_raw_equiv_p = equiv_p
+                if not ok_hd:
+                    best_reject_reason = qual_reason
 
             proto = str(fmt.get("protocol") or "")
             fmt_url = fmt.get("url")
@@ -1311,11 +1414,11 @@ class YouTubeScout:
                 best_lowres_height = height
                 best_lowres_url = str(fmt_url)
 
-        if max_height < 1080:
+        if max_qualified_equiv_p <= 0:
             self.db.add_log(
                 "INFO",
                 "SCOUT",
-                f"Rejected {video_id}: max resolution {max_height}p (< 1080p).",
+                f"Rejected {video_id}: quality/pixel-density below 720p HD floor ({best_reject_reason}).",
             )
             return None
 
@@ -1331,7 +1434,7 @@ class YouTubeScout:
             url=url,
             title=title,
             duration_sec=duration,
-            max_height=max_height,
+            max_height=max_qualified_equiv_p,
             lowres_stream_url=best_lowres_url,
             hd_stream_url=hd_info[0] if hd_info else None,
             hd_stream_ext=hd_info[1] if hd_info else "mp4",
@@ -1641,56 +1744,22 @@ class YouTubeScout:
             else vision_judge.target_clean_duration_sec
         )
 
-        for q_idx, query in enumerate(queries, start=1):
-            if prior_queries is not None:
-                prior_queries.add(query)
-            self.db.add_log(
-                "INFO",
-                "SCOUT",
-                f"Query {q_idx}/{len(queries)} for {species['common_name']} "
-                f"(source >= {int(min_source_dur)}s): \"{query}\"",
-            )
-            results = await self._search_flat_metadata(query, cancel_event=cancel_event)
-            query_leads: list[dict[str, Any]] = []
-            for item in results:
-                vid = str(item.get("id") or "").strip()
-                title = str(item.get("title") or "").strip()
-                duration = item.get("duration")
+        pending_triage_leads: list[dict[str, Any]] = []
+        triage_batch_seq = 0
+        pretriage_rejected_count = 0
+        stream_probed_count = 0
 
-                if not vid or vid in seen_ids:
-                    continue
-                seen_ids.add(vid)
-
-                if self.db.is_video_processed(vid):
-                    continue
-                if not self.is_title_allowed(title, theme=theme):
-                    continue
-                if not self.is_title_species_relevant(title, species):
-                    continue
-                lead_chan = " ".join(
-                    str(item.get(k) or "") for k in ("channel", "uploader", "uploader_id")
-                ).strip()
-                if lead_chan and (
-                    AI_CHANNEL_REGEX.search(lead_chan)
-                    or (theme == THEME_BIRDS and detect_owl_multilingual_signal(lead_chan))
-                ):
-                    continue
-                if duration is not None:
-                    if not self.is_source_duration_allowed(
-                        duration,
-                        min_duration_sec=min_source_dur,
-                        max_duration_sec=max_source_dur,
-                    ):
-                        continue
-
-                query_leads.append(item)
-                raw_candidates.append(item)
-
+        async def _flush_triage_and_probe(leads_batch: list[dict[str, Any]]) -> None:
+            nonlocal triage_batch_seq, pretriage_rejected_count, stream_probed_count
+            if not leads_batch:
+                return
+            work_leads = list(leads_batch)
             # Stage 0.5: Gemini Early Pre-Download AI & Relevance Triage on instant YouTube preview thumbnails
-            # Runs BEFORE _inspect_video_streams & BEFORE 25-frame sampling / ANY video download!
-            if query_leads and hasattr(vision_judge, "triage_thumbnails_for_ai_and_relevance"):
-                triage_dir = job_dir / f"pretriage_q{q_idx}"
-                to_screen = query_leads[:6]
+            # Batched across queries (up to 6 videos/call) so 1-2v queries don't repeat full prompt overhead!
+            if hasattr(vision_judge, "triage_thumbnails_for_ai_and_relevance"):
+                triage_batch_seq += 1
+                triage_dir = job_dir / f"pretriage_b{triage_batch_seq}"
+                to_screen = work_leads[:6]
                 thumb_tasks = [
                     asyncio.to_thread(
                         self._fetch_preview_thumbnails_sync,
@@ -1714,11 +1783,12 @@ class YouTubeScout:
                         cost_tracker=cost_tracker,
                     )
                     filtered_leads: list[dict[str, Any]] = []
-                    for ld in query_leads:
+                    for ld in work_leads:
                         l_vid = str(ld["id"])
                         l_title = str(ld.get("title") or "")
                         v = verdicts.get(l_vid)
                         if v is not None and not v.passed:
+                            pretriage_rejected_count += 1
                             if v.is_ai_or_cgi:
                                 self.db.add_log(
                                     "WARNING",
@@ -1750,14 +1820,15 @@ class YouTubeScout:
                                 )
                             continue
                         filtered_leads.append(ld)
-                    query_leads = filtered_leads
+                    work_leads = filtered_leads
                 safe_cleanup(triage_dir)
 
-            for lead_idx, lead in enumerate(query_leads):
+            for lead_idx, lead in enumerate(work_leads):
                 if len(hd_candidates) >= target_hd_pool:
                     break
                 if lead_idx > 0:
                     await asyncio.sleep(random.uniform(0.4, 0.9))
+                stream_probed_count += 1
                 meta = await self._inspect_video_streams(
                     str(lead["id"]),
                     cancel_event=cancel_event,
@@ -1768,6 +1839,64 @@ class YouTubeScout:
                     hd_candidates.append(meta)
                 else:
                     unusable_ids.add(str(lead["id"]))
+
+        for q_idx, query in enumerate(queries, start=1):
+            if prior_queries is not None:
+                prior_queries.add(query)
+            self.db.add_log(
+                "INFO",
+                "SCOUT",
+                f"Query {q_idx}/{len(queries)} for {species['common_name']} "
+                f"(source >= {int(min_source_dur)}s): \"{query}\"",
+            )
+            results = await self._search_flat_metadata(query, cancel_event=cancel_event)
+            for item in results:
+                vid = str(item.get("id") or "").strip()
+                title = str(item.get("title") or "").strip()
+                duration = item.get("duration")
+
+                if not vid or vid in seen_ids:
+                    continue
+                seen_ids.add(vid)
+
+                if self.db.is_video_processed(vid):
+                    continue
+                if not self.is_title_allowed(title, theme=theme):
+                    continue
+                if not self.is_title_species_relevant(title, species):
+                    continue
+                lead_chan = " ".join(
+                    str(item.get(k) or "") for k in ("channel", "uploader", "uploader_id")
+                ).strip()
+                if lead_chan and (
+                    AI_CHANNEL_REGEX.search(lead_chan)
+                    or (theme == THEME_BIRDS and detect_owl_multilingual_signal(lead_chan))
+                ):
+                    continue
+                if duration is not None:
+                    if not self.is_source_duration_allowed(
+                        duration,
+                        min_duration_sec=min_source_dur,
+                        max_duration_sec=max_source_dur,
+                    ):
+                        continue
+
+                pending_triage_leads.append(item)
+                raw_candidates.append(item)
+
+            # Flush pre-triage in packed batches (5-6 videos/call, or >=3 on Query 1, or all remaining on last query)
+            should_flush = (
+                len(pending_triage_leads) >= 5
+                or (q_idx == 1 and len(pending_triage_leads) >= 3)
+                or (q_idx == len(queries) and bool(pending_triage_leads))
+            )
+            while should_flush and pending_triage_leads and len(hd_candidates) < target_hd_pool:
+                chunk = pending_triage_leads[:6]
+                del pending_triage_leads[:6]
+                await _flush_triage_and_probe(chunk)
+                # Stop flushing extra chunks early if not on final query and <5 remain
+                if q_idx < len(queries) and len(pending_triage_leads) < 5:
+                    break
 
             if len(hd_candidates) >= target_hd_pool:
                 break
@@ -1785,15 +1914,21 @@ class YouTubeScout:
                 summary_reason=f"No eligible YouTube videos (>= {int(min_source_dur)}s) passed metadata filters.",
             )
 
-        # Prefer clean >=1080p/1440p sources with richer duration (capped at 480s) for maximum unique shot variety
+        # Prefer clean >=1080p/1440p sources first, then sharp >=720p pixel-density HD sources, with richer duration
         hd_candidates.sort(key=lambda c: (min(c.max_height, 1440), min(c.duration_sec, 480.0)), reverse=True)
 
         if not hd_candidates:
+            no_hd_reason = (
+                f"All {pretriage_rejected_count} candidate video(s) were filtered out by pre-download screening "
+                f"(wrong species/watermark/text/human/AI)."
+                if pretriage_rejected_count > 0 and stream_probed_count == 0
+                else "No candidates offered >=720p HD (pixel density/FPS/bitrate) video streams."
+            )
             return AccumulationResult(
                 passed=False,
                 weighted_clean_percent=0.0,
                 total_usable_seconds=0.0,
-                summary_reason="No candidates offered >=1080p video streams.",
+                summary_reason=no_hd_reason,
             )
 
         evaluated: list[EvaluatedCandidate] = []
@@ -1867,6 +2002,7 @@ class YouTubeScout:
                 build_contact_sheet_9x16,
                 frames,
                 grid_path,
+                wide_pan_view=True,
             )
             # Clean raw single-frame JPEGs immediately; contact sheet is preserved for preview
             safe_cleanup(job_dir / f"frames_{cand.video_id}")
@@ -2159,7 +2295,11 @@ class YouTubeScout:
             f"bestvideo[height>=1080][height<={max(1080, min(1440, max_height))}][ext=mp4]/"
             f"bestvideo[height=1080]/"
             f"bestvideo[height>=1080][height<=1440]/"
-            f"bestvideo[height>=1080]"
+            f"bestvideo[height>=720][height<=1440][vcodec^=avc1][ext=mp4]/"
+            f"bestvideo[height>=720][height<=1440][ext=mp4]/"
+            f"bestvideo[height>=720][height<=1440]/"
+            f"bestvideo[width>=1200][height>=540]/"
+            f"bestvideo[height>=720]"
         )
 
         # Decide which selected clips should keep synced original YouTube audio for end-of-video natural bird-call showcase:
@@ -2230,7 +2370,7 @@ class YouTubeScout:
                         "INFO",
                         "SCOUT",
                         f"Fast HD cut [{idx + 1}/{len(selected_clips)}] {clip.video_id} "
-                        f"({section_arg}, {section_dur:.1f}s, direct 1080p stream-copy{audio_note}, tag={clip.action_tag})...",
+                        f"({section_arg}, {section_dur:.1f}s, direct HD stream-copy{audio_note}, tag={clip.action_tag})...",
                     )
                     clip_file, has_audio = await self._download_clip_direct_ffmpeg(
                         stream_url=stream_info[0],

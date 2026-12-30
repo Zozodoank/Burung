@@ -217,7 +217,7 @@ def call_aivene_json_sync(
             want_json_obj = not expect_json_array
             want_no_reason = bool(disable_reasoning) and any(
                 tok in candidate_model.lower()
-                for tok in ("qwen3", "nemotron", "gemini-3", "gemini-2.5", "gpt-5", "glm")
+                for tok in ("qwen3", "nemotron", "gemini-3", "gemini-2.5", "gemma-4", "gemma4", "gpt-5", "glm")
             )
             variants.append((want_json_obj, want_no_reason))
             if want_no_reason:

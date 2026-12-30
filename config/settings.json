@@ -143,6 +143,10 @@
   "max_output_duration_sec": 84.0,
   "unique_footage_reserve_ratio": 0.78,
   "max_candidates_per_species": 4,
+  "min_source_pixel_area": 691200,
+  "min_source_short_edge": 540,
+  "min_source_fps": 23.0,
+  "min_source_720p_bitrate_kbps": 650,
   "max_download_height": 1080,
   "whisper_model": "base.en",
   "target_resolution": [

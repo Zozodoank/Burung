@@ -324,7 +324,7 @@ def _ensure_closing_has_cta(closing_text: str, species: dict[str, Any]) -> str:
 
 
 SCRIPT_MAX_OUTPUT_TOKENS = 2048
-SCRIPT_THINKING_BUDGET = 512
+SCRIPT_THINKING_BUDGET = 0
 
 
 def compute_script_word_budget(target_duration_sec: float = 80.0) -> tuple[int, int, int, int]:
@@ -618,7 +618,7 @@ class ScriptTTSEngine:
                         "response_mime_type": "application/json",
                         "temperature": 0.80,
                         "max_output_tokens": eff_tokens,
-                        "thinking_config": types.ThinkingConfig(thinking_budget=SCRIPT_THINKING_BUDGET),
+                        "thinking_config": types.ThinkingConfig(thinking_level="MINIMAL"),
                     }
                     try:
                         response = client.models.generate_content(
@@ -636,12 +636,20 @@ class ScriptTTSEngine:
                             or "invalid argument" in err_low
                             or "thinking" in err_low
                         ):
-                            cfg_kwargs.pop("thinking_config", None)
-                            response = client.models.generate_content(
-                                model=model_id,
-                                contents=active_prompt,
-                                config=types.GenerateContentConfig(**cfg_kwargs),
-                            )
+                            try:
+                                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                                response = client.models.generate_content(
+                                    model=model_id,
+                                    contents=active_prompt,
+                                    config=types.GenerateContentConfig(**cfg_kwargs),
+                                )
+                            except Exception:
+                                cfg_kwargs.pop("thinking_config", None)
+                                response = client.models.generate_content(
+                                    model=model_id,
+                                    contents=active_prompt,
+                                    config=types.GenerateContentConfig(**cfg_kwargs),
+                                )
                         else:
                             raise
                     raw_text = (response.text or "").strip()

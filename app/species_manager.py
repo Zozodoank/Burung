@@ -167,15 +167,29 @@ class SpeciesManager:
             )
 
             def _call(model_id: str) -> dict[str, Any]:
-                response = client.models.generate_content(
-                    model=model_id,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.85,
-                        max_output_tokens=8192,
-                    ),
-                )
+                cfg_kwargs: dict[str, Any] = {
+                    "response_mime_type": "application/json",
+                    "temperature": 0.85,
+                    "max_output_tokens": 6144,
+                    "thinking_config": types.ThinkingConfig(thinking_level="MINIMAL"),
+                }
+                try:
+                    response = client.models.generate_content(
+                        model=model_id,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
+                    )
+                except Exception as exc:
+                    err_low = str(exc).lower()
+                    if "400" in err_low or "invalid_argument" in err_low or "thinking" in err_low:
+                        cfg_kwargs.pop("thinking_config", None)
+                        response = client.models.generate_content(
+                            model=model_id,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(**cfg_kwargs),
+                        )
+                    else:
+                        raise
                 raw_text = (response.text or "").strip()
                 if not raw_text:
                     raise ValueError("Empty JSON response from Gemini species expander")

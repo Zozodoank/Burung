@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import io
 import json
 import math
 import os
@@ -16,7 +17,7 @@ import imagehash
 import numpy as np
 from google import genai
 from google.genai import types
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from app import resolve_binary_or_name, run_tracked_subprocess, safe_cleanup
 from app.aivene_client import (
@@ -803,10 +804,73 @@ def build_contact_sheet_9x16(
     frames: Sequence[tuple[float, Path]],
     output_path: Path,
     tile_size: Optional[tuple[int, int]] = None,
+    wide_pan_view: bool = False,
 ) -> tuple[Path, list[imagehash.ImageHash]]:
-    """Center-crop 16 (4x4) or 25 (5x5) frames to 9:16 (1080x1920), draw [MM:SS] tags, and compute phashes."""
+    """Compose 16 (4x4) or 25 (5x5) contact sheet with [MM:SS] tags and phashes.
+
+    When wide_pan_view=True (Stage 1 scouting), preserves the FULL frame width/height inside
+    each tile with an external dark [MM:SS] header strip ABOVE the image so corner watermarks,
+    website banners, and Rule-of-Thirds birds are 100% visible before any HD download.
+    When wide_pan_view=False (default), keeps strict 9:16 center-cropped 1080x1920 layout.
+    """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+    hashes: list[imagehash.ImageHash] = []
+
+    if wide_pan_view:
+        if len(frames) > 16:
+            cols, rows = 5, 5
+            img_w, img_h = tile_size if tile_size is not None else (288, 162)
+            header_h = 22
+            badge_font_size = 14
+        else:
+            cols, rows = 4, 4
+            img_w, img_h = tile_size if tile_size is not None else (320, 180)
+            header_h = 24
+            badge_font_size = 16
+
+        cell_w = img_w
+        cell_h = img_h + header_h
+        sheet = Image.new("RGB", (cell_w * cols, cell_h * rows), color=(6, 8, 13))
+        font = _load_badge_font(size=badge_font_size)
+
+        for idx in range(cols * rows):
+            col = idx % cols
+            row = idx // cols
+            x0 = col * cell_w
+            y0 = row * cell_h
+            cell = Image.new("RGB", (cell_w, cell_h), color=(6, 8, 13))
+            draw = ImageDraw.Draw(cell)
+            draw.rectangle([(0, 0), (cell_w - 1, header_h - 1)], fill=(10, 16, 29))
+
+            if idx < len(frames) and frames[idx][1].exists():
+                ts_sec, frame_path = frames[idx]
+                try:
+                    with Image.open(frame_path) as img:
+                        rgb = img.convert("RGB")
+                        hashes.append(imagehash.phash(rgb))
+                        fitted = ImageOps.contain(rgb, (img_w, img_h), method=resampling)
+                        paste_x = (img_w - fitted.width) // 2
+                        paste_y = header_h + (img_h - fitted.height) // 2
+                        cell.paste(fitted, (paste_x, paste_y))
+                except Exception:
+                    ts_sec = frames[idx][0]
+
+                label = f"[{format_mmss(ts_sec)}]"
+                bbox = draw.textbbox((0, 0), label, font=font)
+                text_h = bbox[3] - bbox[1]
+                ty = max(1, (header_h - text_h) // 2 - 1)
+                draw.text((6, ty), label, fill=(0, 245, 212), font=font)
+            else:
+                draw.rectangle([(0, header_h), (cell_w - 1, cell_h - 1)], fill=(10, 14, 24))
+
+            draw.line([(0, header_h - 1), (cell_w - 1, header_h - 1)], fill=(24, 38, 56), width=1)
+            draw.rectangle([(0, 0), (cell_w - 1, cell_h - 1)], outline=(24, 38, 56), width=1)
+            sheet.paste(cell, (x0, y0))
+
+        sheet.save(output_path, format="JPEG", quality=88, optimize=True)
+        return output_path, hashes
 
     if len(frames) > 16:
         cols, rows = 5, 5
@@ -819,8 +883,6 @@ def build_contact_sheet_9x16(
 
     sheet = Image.new("RGB", (tw * cols, th * rows), color=(6, 8, 13))
     font = _load_badge_font(size=badge_font_size)
-    hashes: list[imagehash.ImageHash] = []
-    resampling = getattr(Image, "Resampling", Image).LANCZOS
 
     for idx in range(cols * rows):
         col = idx % cols
@@ -862,6 +924,32 @@ def build_contact_sheet_9x16(
 
     sheet.save(output_path, format="JPEG", quality=88, optimize=True)
     return output_path, hashes
+
+
+def _encode_vision_jpeg(
+    image_path: Path,
+    *,
+    max_size: tuple[int, int] = (800, 1424),
+    quality: int = 82,
+) -> bytes:
+    """Downscale oversized grid JPEGs for API vision calls (cuts Qwen/Gemini image tokens ~45%) while keeping disk preview full-res."""
+    try:
+        with Image.open(image_path) as img:
+            w, h = img.size
+            max_w, max_h = max_size
+            if w <= max_w and h <= max_h:
+                return image_path.read_bytes()
+            rgb = img.convert("RGB")
+            resampling = getattr(Image, "Resampling", Image).LANCZOS
+            rgb.thumbnail((max_w, max_h), resampling)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            if len(data) > 512:
+                return data
+    except Exception:
+        pass
+    return image_path.read_bytes()
 
 
 def build_audit_sheet_9x16(
@@ -1920,7 +2008,7 @@ class VisionJudge:
             sheet_path = work_dir / f"pretriage_batch_{batch_i:02d}.jpg"
 
             def _compose_sheet() -> Path:
-                tw, th, gap = 240, 135, 8
+                tw, th, gap = 300, 169, 8
                 cols = 4
                 rows = len(chunk)
                 sheet_w = cols * tw + (cols + 1) * gap
@@ -1943,11 +2031,16 @@ class VisionJudge:
                     tag = f"V{r_idx + 1}"
                     draw.rectangle([(gap + 2, y0 + 2), (gap + 44, y0 + 28)], fill=(6, 8, 13), outline=(0, 245, 212), width=2)
                     draw.text((gap + 8, y0 + 5), tag, fill=(241, 245, 249), font=font)
-                canvas.save(sheet_path, format="JPEG", quality=85, optimize=True)
+                canvas.save(sheet_path, format="JPEG", quality=86, optimize=True)
                 return sheet_path
 
             await asyncio.to_thread(_compose_sheet)
-            image_bytes = sheet_path.read_bytes()
+            image_bytes = await asyncio.to_thread(
+                _encode_vision_jpeg,
+                sheet_path,
+                max_size=(1120, 1120),
+                quality=84,
+            )
             titles_spec = "\n".join(
                 f"  V{i}: {title[:110]}" for i, (_, title, _) in enumerate(chunk, start=1)
             )
@@ -1979,8 +2072,9 @@ class VisionJudge:
                 f"CGI, 3D render, video game, cartoon, illustration, plastic/waxy airbrushed textures, artificial HDR glow, or synthetic imagery. "
                 f"ZERO TOLERANCE for AI/CGI!\n"
                 f"{wrong_subject_rule}"
-                f"- is_static_or_text_heavy = true ONLY if the IN-VIDEO frames (Columns 2, 3, 4 — IGNORE title text on Column 1 cover!) are "
-                f"mostly static photo slideshows, talking human hosts/presenters, heavy permanent text/subtitles, or audio waveforms.\n"
+                f"- is_static_or_text_heavy = true if the IN-VIDEO frames (Columns 2, 3, 4 — IGNORE title text on Column 1 cover!) show: "
+                f"(a) mostly static photo slideshows, talking human hosts/presenters, or audio waveforms, OR "
+                f"(b) persistent corner watermarks, channel logos, website URLs/banners, lower-third bars, or hardcoded subtitles appearing in >= 2 of the 3 in-video frames (Columns 2-4).\n"
                 f"- pass = true ONLY if is_ai_or_cgi=false AND is_wrong_species_or_owl=false AND is_static_or_text_heavy=false "
                 f"(at least 1 in-video frame in Columns 2-4 looks like {authentic_noun}).\n\n"
                 f'Return STRICT JSON ONLY: {{"videos": [{{"video": 1, "pass": true, "is_ai_or_cgi": false, '
@@ -2029,6 +2123,8 @@ class VisionJudge:
         video_title: str,
         video_duration: float,
         sampled_timestamps: Sequence[float],
+        *,
+        wide_pan_view: bool = False,
     ) -> str:
         from app.themes import THEME_BIRDS, get_theme_profile, resolve_theme_id
         from app.vocalization_engine import is_vocal_showcase_eligible_species
@@ -2039,6 +2135,38 @@ class VisionJudge:
         t_id = resolve_theme_id(species)
         t_prof = get_theme_profile(t_id)
         can_sing = is_vocal_showcase_eligible_species(species)
+
+        if wide_pan_view:
+            panel_layout_desc = (
+                f"This {grid_desc} contact sheet shows FULL-FRAME panels taken evenly across the video "
+                f"at timestamps: {ts_summary}. Each panel has a separate dark header strip ABOVE the video image "
+                f"showing its [MM:SS] timestamp — ignore ONLY that external header strip!"
+            )
+            text_watermark_rule = (
+                f"2. TEXT / WATERMARKS / CHANNEL LOGOS / BANNERS (STRICT ZERO TOLERANCE ACROSS ENTIRE FRAME): "
+                f"ANY hardcoded text, letters, numbers, captions, subtitles, title cards, website URLs/banners, "
+                f"lower-third bars, corner channel logos, watermarks, subscribe icons, timestamps, maps, diagrams, "
+                f"OR audio waveform / equalizer bars ANYWHERE inside the video image — INCLUDING ALL 4 CORNERS AND LEFT/RIGHT EDGES! "
+                f"(Our dynamic 9:16 face-tracking pans across the full frame width and zoom-out framing shows the whole frame, so corner/side logos ruin the video! "
+                f"Ignore ONLY our external dark [MM:SS] header strip ABOVE each video frame.)"
+            )
+            framing_note = (
+                f" (Because dynamic 9:16 face-tracking pans horizontally to follow the subject, a wild subject on the left, center, or right side IS VALID "
+                f"as long as its head/face is clearly visible and NOT sliced off by the source frame edges, and the entire frame has ZERO watermarks/text/humans.)"
+            )
+            clean_frame_noun = "clean full-frame"
+        else:
+            panel_layout_desc = (
+                f"This {grid_desc} contact sheet shows center-cropped 9:16 vertical panels taken evenly across the video "
+                f"at timestamps: {ts_summary}."
+            )
+            text_watermark_rule = (
+                f"2. TEXT / GRAPHICS / OVERLAYS: ANY hardcoded text, letters, numbers, captions, subtitles, title cards, "
+                f"lower-third bars, channel logos, watermarks, subscribe icons, timestamps, maps, diagrams, "
+                f"OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the 9:16 frame (ignore ONLY our own cyan top-left [MM:SS] stamp)."
+            )
+            framing_note = ""
+            clean_frame_noun = "clean 9:16"
 
         if t_id != THEME_BIRDS:
             sound_bullet = (
@@ -2056,14 +2184,13 @@ class VisionJudge:
                 f"Target subject ({t_prof.label_en}): {species['common_name']} ({species['scientific_name']}, category: {species['category']}).\n"
                 f"Source video title: {video_title}\n"
                 f"Total video duration: {video_duration:.1f} seconds.\n"
-                f"This {grid_desc} contact sheet shows center-cropped 9:16 vertical panels taken evenly across the video "
-                f"at timestamps: {ts_summary}.\n\n"
+                f"{panel_layout_desc}\n\n"
                 f"ABSOLUTE ZERO-TOLERANCE REJECTION RULES (REJECT ANY PANEL WITH EVEN A TINY TRACE OF):\n"
                 f"0. AI-GENERATED / CGI / SYNTHETIC VIDEO (STRICTLY FORBIDDEN — HIGHEST PRIORITY): REJECT THE ENTIRE VIDEO immediately if EVEN ONE panel looks AI-generated (Veo, Sora, Kling, Runway, Hailuo, Midjourney), CGI, 3D-rendered, or animated! ONLY authentic real-world camera footage is allowed!\n"
                 f"1. HUMANS: ANY human face, person, presenter, diver, tourist, vlogger, host, hat, hand, arm, body, clothing, or camera equipment.\n"
-                f"2. TEXT / GRAPHICS / OVERLAYS: ANY hardcoded text, letters, numbers, captions, subtitles, title cards, lower-third bars, channel logos, watermarks, subscribe icons, timestamps, maps, diagrams, OR audio waveform bars (ignore ONLY our cyan top-left [MM:SS] stamp).\n"
+                f"{text_watermark_rule}\n"
                 f"3. CAPTIVITY / ARTIFICIAL SETTING: {t_prof.captivity_block_prompt}\n"
-                f"4. STATIC PHOTOS / WRONG SUBJECT / DEFECTIVE: Still photo slideshows, freeze-frames, black screens, empty frames missing {species['common_name']}, wrong species/location, clipped/cropped focal subject, split-screens, or heavy blur.\n\n"
+                f"4. STATIC PHOTOS / WRONG SUBJECT / DEFECTIVE: Still photo slideshows, freeze-frames, black screens, empty frames missing {species['common_name']}, wrong species/location, clipped/cropped focal subject, split-screens, or heavy blur.{framing_note}\n\n"
                 f"CINEMATIC ACTION & DYNAMISM PRIORITY (SCORE 8.5..10.0 FOR DYNAMIC REAL MOTION / TIME-LAPSE):\n"
                 f"    * hunting_foraging: hunting, striking, trapping, feeding, foraging, predation\n"
                 f"    * flight_soaring: swimming, gliding, leaping, flying, dramatic movement across habitat\n"
@@ -2075,9 +2202,11 @@ class VisionJudge:
                 f"    * territorial_chase: chasing rivals, defense, eruptions, calving, dramatic natural force\n"
                 f"    * bathing_preening: grooming, cleaning station, shedding, basking\n"
                 f"    * unique_behavior: camouflage, bioluminescence, blooming/growing time-lapse, spore release, lava flow, aurora, or extraordinary natural traits\n\n"
+                f"STRICT TIMELINE RULES:\n"
+                f"- If a persistent corner logo, watermark, website banner, text overlay, or audio waveform appears across >= 25% of panels, set clean_percentage to 0 and usable_clips to [] (keep is_ai_generated = false for real-camera footage!).\n\n"
                 f"OUTPUT RULES (STRICT JSON ONLY):\n"
                 f"- is_ai_generated: boolean — true ONLY if ANY panel looks AI-generated, CGI, or synthetic.\n"
-                f"- clean_percentage: number 0..100 for authentic real-camera clean 9:16 footage of {species['common_name']}.\n"
+                f"- clean_percentage: number 0..100 for authentic real-camera {clean_frame_noun} footage of {species['common_name']}.\n"
                 f"- reject_reasons: array of short strings explaining rejected panels.\n"
                 f"- usable_clips: array of continuous clean timestamp spans (end_sec - start_sec >= {self.min_continuous_clip_sec:.1f}s, 0 <= start_sec < end_sec <= {video_duration:.1f}) with action_tag in [{tags_str}], visual_quality_score (1.0..10.0), behaviors array, and:\n"
                 f"{sound_out}"
@@ -2099,14 +2228,13 @@ class VisionJudge:
             f"Target wild species: {species['common_name']} ({species['scientific_name']}, category: {species['category']}).\n"
             f"Source video title: {video_title}\n"
             f"Total video duration: {video_duration:.1f} seconds.\n"
-            f"This {grid_desc} contact sheet shows center-cropped 9:16 vertical panels taken evenly across the video "
-            f"at timestamps: {ts_summary}.\n\n"
+            f"{panel_layout_desc}\n\n"
             f"ABSOLUTE ZERO-TOLERANCE REJECTION RULES (REJECT ANY PANEL WITH EVEN A TINY TRACE OF):\n"
             f"0. AI-GENERATED / CGI / SYNTHETIC VIDEO (STRICTLY FORBIDDEN — HIGHEST PRIORITY): REJECT THE ENTIRE VIDEO immediately if EVEN ONE panel looks AI-generated (Veo, Sora, Kling, Runway, Hailuo, Midjourney, etc.), CGI, 3D-rendered, or animated! Watch closely for: plastic/waxy/airbrushed/painterly feathers, bark, or foliage; overly glossy glowing HDR 'AI sheen' lighting; unnaturally smooth ripples/water reflections or bird standing ON TOP of water; deformed/extra toes/talons, melting/warping beaks or feathers, cartoonish/glowing eyes; biologically IMPOSSIBLE habitat (e.g., an Arctic ground-nesting Snowy Owl in a green mossy tree hole); or shifting inconsistent plumage/proportions across panels. ONLY authentic real-world wildlife camera footage is allowed!\n"
             f"1. HUMANS: ANY human face, partial face, presenter, wildlife photographer, host, hat, hand, finger, arm, shoulder, body, clothing, camera strap, or person in the background.\n"
-            f"2. TEXT / GRAPHICS / OVERLAYS: ANY hardcoded text, letters, numbers, captions, subtitles, title cards, lower-third bars, channel logos, watermarks, subscribe icons, timestamps, maps, diagrams, OR audio waveform / equalizer / spectrum visualizer bars ANYWHERE in the 9:16 frame (ignore ONLY our own cyan top-left [MM:SS] stamp).\n"
+            f"{text_watermark_rule}\n"
             f"3. CAPTIVITY / ARTIFICIAL / TERRESTRIAL POULTRY: Metal cages, wire mesh, aviary netting, fences, metal poles/stakes, concrete enclosures, feeding bowls/dishes, zoos, buildings, patios, domestic backyard/farm yards, OR domestic/terrestrial ground poultry (chickens, roosters, turkeys, guineafowl, ostriches, emus, farm fowl).\n"
-            f"4. STATIC PHOTOS / NON-BIRD / MISSING FACE / DEFECTIVE: STILL PHOTOGRAPHS, photo slideshows, Ken Burns pan/zoom still-image galleries, framed/bordered pictures, freeze-frames, black screens, fade-to-black, solid cards, coins/objects, empty leaves/forest with NO bird visible, wrong species, shots showing ONLY claws/talons/feet/wings/tail/back without a clearly visible bird head/face (eye & beak), bird head/face cut off by frame edges, split-screens, borders, or heavy motion blur. ONLY genuine live-action moving wildlife video footage is allowed!\n\n"
+            f"4. STATIC PHOTOS / NON-BIRD / MISSING FACE / DEFECTIVE: STILL PHOTOGRAPHS, photo slideshows, Ken Burns pan/zoom still-image galleries, framed/bordered pictures, freeze-frames, black screens, fade-to-black, solid cards, coins/objects, empty leaves/forest with NO bird visible, wrong species, shots showing ONLY claws/talons/feet/wings/tail/back without a clearly visible bird head/face (eye & beak), bird head/face cut off by frame edges, split-screens, borders, or heavy motion blur. ONLY genuine live-action moving wildlife video footage is allowed!{framing_note}\n\n"
             f"CINEMATIC WILDLIFE BEHAVIOR PRIORITY (ACTIVELY PREFER & SCORE HIGHER):\n"
             f"- Score 8.5..10.0 for vivid, captivating natural bird behaviors:\n"
             f"    * colony_flocking: gathering in a wild colony or synchronized flock\n"
@@ -2123,11 +2251,11 @@ class VisionJudge:
             f"- Score 4.5..6.5 for passive motionless perching with little action. Always prioritize dynamic behavior spans!\n\n"
             f"STRICT TIMELINE RULES:\n"
             f"- If ANY panel is AI-generated, CGI, or synthetic, set is_ai_generated to true, clean_percentage to 0, and usable_clips to [].\n"
-            f"- If a persistent watermark, text overlay, or audio waveform bar appears across >= 25% of panels, set clean_percentage to 0 and usable_clips to [].\n"
-            f"- NEVER bridge across a dirty panel! Only output [start_sec, end_sec] spans tightly between CONSECUTIVE clean panels that BOTH clearly show the target wild bird with ZERO AI/CGI, ZERO humans, and ZERO text/graphics.\n\n"
+            f"- If a persistent corner logo, watermark, website banner, text overlay, or audio waveform bar appears across >= 25% of panels, set clean_percentage to 0 and usable_clips to [] (keep is_ai_generated = false for real-camera footage!).\n"
+            f"- NEVER bridge across a dirty panel! Only output [start_sec, end_sec] spans tightly between CONSECUTIVE clean panels that BOTH clearly show the target wild bird with ZERO AI/CGI, ZERO humans, and ZERO text/watermarks/logos.\n\n"
             f"OUTPUT RULES (STRICT JSON ONLY):\n"
-            f"- is_ai_generated: boolean — true ONLY if ANY panel looks AI-generated, CGI, 3D-animated, or synthetic (Sora/Veo/Kling/Midjourney/3D). CRITICAL: Keep is_ai_generated = false for real-camera footage that merely has text overlays, human presenters, captivity, or wrong real bird species (simply exclude those dirty panels from usable_clips)!\n"
-            f"- clean_percentage: number 0..100 representing exact percentage of panels that are 100% authentic real-camera clean wild 9:16 footage of {species['common_name']}.\n"
+            f"- is_ai_generated: boolean — true ONLY if ANY panel looks AI-generated, CGI, 3D-animated, or synthetic (Sora/Veo/Kling/Midjourney/3D). CRITICAL: Keep is_ai_generated = false for real-camera footage that merely has text overlays, watermarks, human presenters, captivity, or wrong real bird species (simply exclude those dirty panels from usable_clips)!\n"
+            f"- clean_percentage: number 0..100 representing exact percentage of panels that are 100% authentic real-camera {clean_frame_noun} wild footage of {species['common_name']}.\n"
             f"- reject_reasons: array of short strings explaining every rejected panel (empty list if 100% clean).\n"
             f"- usable_clips: array of continuous clean timestamp spans where each clip MUST satisfy:\n"
             f"    * end_sec - start_sec >= {self.min_continuous_clip_sec:.1f} seconds\n"
@@ -2154,10 +2282,32 @@ class VisionJudge:
         cancel_event: Optional[asyncio.Event] = None,
         on_cooldown_wait: Optional[Callable[[float, str], None]] = None,
         cost_tracker: Optional[JobCostTracker] = None,
+        wide_pan_view: Optional[bool] = None,
     ) -> EvaluatedCandidate:
-        """Send 5x5 9:16 contact sheet to Vision Pool via QuotaGuard (Gemini Free Tier -> Aivene qwen3.7-flash)."""
-        prompt = self._build_vision_prompt(species, video_title, video_duration, sampled_timestamps)
-        image_bytes = grid_path.read_bytes()
+        """Send 5x5 contact sheet to Vision Pool via QuotaGuard (Gemini Free Tier -> Aivene qwen3.7-flash)."""
+        if wide_pan_view is None:
+            def _detect_wide() -> bool:
+                try:
+                    with Image.open(grid_path) as im:
+                        return im.width > im.height
+                except Exception:
+                    return False
+
+            wide_pan_view = await asyncio.to_thread(_detect_wide)
+
+        prompt = self._build_vision_prompt(
+            species,
+            video_title,
+            video_duration,
+            sampled_timestamps,
+            wide_pan_view=bool(wide_pan_view),
+        )
+        image_bytes = await asyncio.to_thread(
+            _encode_vision_jpeg,
+            grid_path,
+            max_size=(1280, 960) if wide_pan_view else (800, 1424),
+            quality=84 if wide_pan_view else 82,
+        )
         raw_payload, raw_response, model_used = await self._execute_vision_json(
             task_tier="bulk",
             prompt=prompt,
@@ -2412,6 +2562,7 @@ class VisionJudge:
                 if check_action_completion
                 else ""
             )
+            beh_ex = ', "behavior": "hunting_foraging"' if label_behavior else ""
             return (
                 f"You are a ZERO-TOLERANCE quality & framing gate auditing a {cols}-column x {rows}-row grid of {tile_count} {orient} video frames "
                 f"separated by wide black borders (tiles 1 to {tile_count} strictly in reading order: {row_map}) "
@@ -2427,9 +2578,9 @@ class VisionJudge:
                 f"{act_rule}{beh_rule}"
                 f"- clean = true ONLY if is_ai_or_cgi=false AND has_human=false AND has_text_or_graphic=false AND has_bird=true AND has_bird_face=true AND face_cropped=false AND frame is sharp/usable.\n"
                 f"- Do NOT reject real footage merely because the subject is small/distant, sharp/saturated, shallow depth-of-field, or slow-motion/time-lapse.\n"
-                f'- Keep JSON ultra-compact: set "reason": "" for clean=true, and <= 6 words for rejected tiles.\n\n'
-                f"Return STRICT JSON object with key 'tiles' as a JSON ARRAY containing {tile_count} objects (tile 1 through {tile_count}):\n"
-                f'{{"tiles": [{{"tile": 1, "clean": true, "is_ai_or_cgi": false, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "has_bird_face": true, "face_cropped": false, "reason": ""}}, ...]}}'
+                f"- COMPACT SPARSE JSON (saves tokens): for clean=true tiles emit ONLY tile, clean{', behavior' if label_behavior else ''}{', cut_mid_action (only if true)' if check_action_completion else ''} and OMIT all false flags & empty reason; for clean=false tiles include the failing flag(s) and a <=4-word reason.\n\n"
+                f"Return STRICT compact JSON object with key 'tiles' containing ALL {tile_count} tiles (1..{tile_count}):\n"
+                f'{{"tiles":[{{"tile":1,"clean":true{beh_ex}}},{{"tile":2,"clean":false,"has_text_or_graphic":true,"reason":"corner logo"}}]}}'
             )
 
         action_rule = (
@@ -2490,9 +2641,9 @@ class VisionJudge:
             f"- Set clean = false whenever a concrete defect is present or clearly plausible (human, text/graphic, cropped head, obvious AI artifact). "
             f"Do NOT reject real footage only because the bird is small in a wide shot, the image is sharp/saturated, has shallow depth of field, or is slow-motion. "
             f"Set is_ai_or_cgi = true ONLY when you can point to a concrete artifact (melted/extra limbs, waxy plastic feathers, impossible physics or habitat).\n"
-            f"- Keep JSON ultra-compact: set \"reason\": \"\" (empty string) for EVERY tile with clean = true, and <= 6 words for rejected tiles.\n\n"
-            f"Return STRICT JSON object with key 'tiles' as a JSON ARRAY containing {tile_count} objects (tile 1 through {tile_count}):\n"
-            f'{{"tiles": [{{"tile": 1, "clean": true, "is_ai_or_cgi": false, "has_human": false, "has_text_or_graphic": false, "has_bird": true, "has_bird_face": true, "face_cropped": false{action_example}, "reason": ""}}]}}'
+            f"- COMPACT SPARSE JSON (saves tokens): for clean=true tiles emit ONLY tile, clean{', behavior' if label_behavior else ''}{', cut_mid_action (only if true)' if check_action_completion else ''} and OMIT all false defect flags & empty reason; for clean=false tiles include ONLY the failing flag(s) and a <=4-word reason.\n\n"
+            f"Return STRICT compact JSON object with key 'tiles' containing ALL {tile_count} tiles (1..{tile_count}):\n"
+            f'{{"tiles":[{{"tile":1,"clean":true{action_example}}},{{"tile":2,"clean":false,"face_cropped":true,"reason":"head cut at edge"}}]}}'
         )
 
     @staticmethod
@@ -2552,12 +2703,21 @@ class VisionJudge:
                 )
                 continue
 
+            declared_clean = bool(item.get("clean", False))
             has_human = bool(item.get("has_human", False))
             has_text = bool(item.get("has_text_or_graphic", False))
             is_ai_or_cgi = bool(item.get("is_ai_or_cgi", False)) or bool(item.get("is_ai_generated", False))
-            has_bird = bool(item.get("has_bird", False))
-            has_bird_face = bool(item.get("has_bird_face", False)) if require_bird_face else True
             face_cropped = bool(item.get("face_cropped", False))
+            # Sparse tile support:
+            # - If clean=true omits redundant safe defaults, has_bird/has_bird_face default to True.
+            # - If clean=false explicitly sets another defect flag (face_cropped, has_human, has_text, is_ai_or_cgi)
+            #   and omits has_bird/has_bird_face per sparse schema, do NOT invent fake no_wild_bird/no_bird_face
+            #   labels (otherwise Smart Zoom-Out Rescue gets blocked on pure face_cropped shots!).
+            # - Bare {"tile": N, "clean": false} with no defect flags still fails closed (False).
+            has_explicit_other_defect = has_human or has_text or is_ai_or_cgi or face_cropped
+            default_subject_present = declared_clean or has_explicit_other_defect
+            has_bird = bool(item.get("has_bird", default_subject_present))
+            has_bird_face = bool(item.get("has_bird_face", default_subject_present)) if require_bird_face else True
             cut_mid_action = bool(item.get("cut_mid_action", False))
             raw_beh = str(item.get("behavior") or "").strip().lower().replace("-", "_").replace(" ", "_")
             if raw_beh.startswith("rest") or raw_beh in ("perching", "idle", "none", "walking", "standing"):
@@ -2567,7 +2727,6 @@ class VisionJudge:
                 behavior_label = canon[0] if canon else ""
             reason = str(item.get("reason") or "").strip()
             reason_low = reason.lower()
-            declared_clean = bool(item.get("clean", False))
             all_safety_flags_clean = (
                 (not is_ai_or_cgi)
                 and (not has_human)
@@ -2724,7 +2883,15 @@ class VisionJudge:
                 check_action_completion=check_action_completion,
                 label_behavior=label_behavior,
             )
-            image_bytes = sheet_path.read_bytes()
+            if frame_aspect == "9:16" and len(chunk_paths) > 4:
+                image_bytes = await asyncio.to_thread(
+                    _encode_vision_jpeg,
+                    sheet_path,
+                    max_size=(960, 1680),
+                    quality=84,
+                )
+            else:
+                image_bytes = sheet_path.read_bytes()
             raw_payload, raw_response, model_used = await self._execute_vision_json(
                 task_tier=task_tier,
                 prompt=prompt,
@@ -2947,27 +3114,35 @@ class VisionJudge:
             for local_i, b in enumerate(parsed_boxes):
                 boxes[offset + local_i] = b
 
-        # Self-healing retry ONLY when a shot completely missed bird_head across ALL sampled keyframes (never waste calls if 1/2 already matched)
+        # Self-healing batched retry ONLY when a shot completely missed bird_head across ALL sampled keyframes.
+        # Batch missed keyframes up to 4 per crisp 480x270 grid (instead of 1 separate API call per shot -> -70% calls!).
         if len(shot_kf_pairs) > 1:
-            for s_idx, kf0, kf1, _ in shot_kf_pairs:
+            retry_kf_indices: list[int] = []
+            seen_rkf: set[int] = set()
+            for _, kf0, kf1, _ in shot_kf_pairs:
                 if boxes[kf0].has_bird_face or boxes[kf1].has_bird_face:
                     continue
                 if boxes[kf0].head_cut_in_source or boxes[kf1].head_cut_in_source:
                     continue
+                for rkf in (kf0, kf1):
+                    if rkf not in seen_rkf:
+                        seen_rkf.add(rkf)
+                        retry_kf_indices.append(rkf)
+
+            for r_batch_num, r_off in enumerate(range(0, len(retry_kf_indices), 4), start=1):
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError("Shot framing retry cancelled")
-                retry_chunk = [all_keyframes[kf0]] if kf0 == kf1 else [all_keyframes[kf0], all_keyframes[kf1]]
+                r_idxs = retry_kf_indices[r_off : r_off + 4]
+                r_paths = [all_keyframes[i] for i in r_idxs]
                 retry_boxes = await _locate_chunk(
-                    retry_chunk,
-                    tag=f"retry_s{s_idx:03d}",
-                    max_cols=len(retry_chunk),
+                    r_paths,
+                    tag=f"retry_b{r_batch_num:02d}",
+                    max_cols=min(2, len(r_paths)),
                     tile_size=(480, 270),
                 )
-                if retry_boxes:
-                    if retry_boxes[0].has_bird_face:
-                        boxes[kf0] = retry_boxes[0]
-                    if kf1 != kf0 and len(retry_boxes) > 1 and retry_boxes[1].has_bird_face:
-                        boxes[kf1] = retry_boxes[1]
+                for local_i, rb in enumerate(retry_boxes):
+                    if local_i < len(r_idxs) and rb.has_bird_face:
+                        boxes[r_idxs[local_i]] = rb
 
         safe_cleanup(frame_dir)
 

@@ -79,8 +79,8 @@ class EncoderProfile:
 CPU_FALLBACK_ENCODER = EncoderProfile(
     codec="libx264",
     badge="CPU",
-    ffmpeg_args=("-c:v", "libx264", "-preset", "superfast", "-crf", "20", "-threads", "0"),
-    intermediate_args=("-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-threads", "0"),
+    ffmpeg_args=("-c:v", "libx264", "-preset", "superfast", "-crf", "19", "-threads", "0"),
+    intermediate_args=("-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-threads", "0"),
     output_pix_fmt="yuv420p",
 )
 
@@ -92,16 +92,16 @@ def build_encoder_candidates(vaapi_device: Optional[str] = None) -> list[Encoder
         EncoderProfile(
             codec="h264_nvenc",
             badge="NVENC",
-            ffmpeg_args=("-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"),
-            intermediate_args=("-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "17", "-b:v", "0"),
+            ffmpeg_args=("-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18", "-b:v", "0"),
+            intermediate_args=("-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "16", "-b:v", "0"),
             output_pix_fmt="yuv420p",
         ),
         # Legacy NVENC preset fallback for older NVIDIA drivers / FFmpeg 4.4 builds on Ubuntu 22.04
         EncoderProfile(
             codec="h264_nvenc",
             badge="NVENC",
-            ffmpeg_args=("-c:v", "h264_nvenc", "-preset", "medium", "-rc", "vbr", "-cq", "19", "-b:v", "0"),
-            intermediate_args=("-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "17", "-b:v", "0"),
+            ffmpeg_args=("-c:v", "h264_nvenc", "-preset", "medium", "-rc", "vbr", "-cq", "18", "-b:v", "0"),
+            intermediate_args=("-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "16", "-b:v", "0"),
             output_pix_fmt="yuv420p",
         ),
     ]
@@ -111,8 +111,8 @@ def build_encoder_candidates(vaapi_device: Optional[str] = None) -> list[Encoder
             EncoderProfile(
                 codec="h264_vaapi",
                 badge="VAAPI",
-                ffmpeg_args=("-c:v", "h264_vaapi", "-profile:v", "high", "-level", "51", "-qp", "20"),
-                intermediate_args=("-c:v", "h264_vaapi", "-profile:v", "high", "-level", "51", "-qp", "17"),
+                ffmpeg_args=("-c:v", "h264_vaapi", "-profile:v", "high", "-level", "51", "-qp", "18"),
+                intermediate_args=("-c:v", "h264_vaapi", "-profile:v", "high", "-level", "51", "-qp", "16"),
                 global_input_args=("-vaapi_device", resolved_vaapi),
                 vf_suffix=",format=nv12,hwupload",
                 output_pix_fmt=None,  # VA-API consumes hardware vaapi surface frames directly
@@ -124,8 +124,8 @@ def build_encoder_candidates(vaapi_device: Optional[str] = None) -> list[Encoder
             EncoderProfile(
                 codec="h264_qsv",
                 badge="QSV",
-                ffmpeg_args=("-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "20"),
-                intermediate_args=("-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "18"),
+                ffmpeg_args=("-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "19"),
+                intermediate_args=("-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "17"),
                 output_pix_fmt="yuv420p",
             )
         )
@@ -139,8 +139,8 @@ def build_encoder_candidates(vaapi_device: Optional[str] = None) -> list[Encoder
             EncoderProfile(
                 codec="h264_qsv",
                 badge="QSV",
-                ffmpeg_args=("-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "20"),
-                intermediate_args=("-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "18"),
+                ffmpeg_args=("-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "19"),
+                intermediate_args=("-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "17"),
                 global_input_args=qsv_hw_args,
                 vf_suffix=",format=nv12",
                 output_pix_fmt="nv12",
@@ -152,8 +152,8 @@ def build_encoder_candidates(vaapi_device: Optional[str] = None) -> list[Encoder
             EncoderProfile(
                 codec="h264_amf",
                 badge="AMF",
-                ffmpeg_args=("-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "19", "-qp_p", "20"),
-                intermediate_args=("-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "17", "-qp_p", "18"),
+                ffmpeg_args=("-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "19"),
+                intermediate_args=("-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "16", "-qp_p", "17"),
                 output_pix_fmt="yuv420p",
             ),
             CPU_FALLBACK_ENCODER,
@@ -1393,7 +1393,8 @@ def build_shot_ffmpeg_cmd(
             f"scale=90:160:flags=bilinear,boxblur=4:2,eq=brightness=-0.12:saturation=0.92,"
             f"scale={width}:{height}:flags=bilinear,setsar=1[bg];"
             f"[fgsrc]crop=w='min(iw,max(trunc(min(iw,ih*9/16)/2)*2,trunc(iw*{w_ratio:.4f}/2)*2))':h='ih':x='{fg_x_expr}':y=0,"
-            f"scale=w={width}:h={height}:force_original_aspect_ratio=decrease:flags=bicubic,setsar=1,"
+            f"scale=w={width}:h={height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"unsharp=5:5:0.35:3:3:0.0,setsar=1,"
             f"eq=contrast=1.04:saturation=1.07:gamma=1.01[fg];"
             f"[bg][fg]overlay=x='(W-w)/2':y='max(0,min(H-h,(H-h)/2-{y_lift}))'{vf_tail}[vout]"
         )
@@ -1410,7 +1411,8 @@ def build_shot_ffmpeg_cmd(
 
         vf_base = (
             f"{crop_filter},"
-            f"scale={width}:{height}:flags=bicubic,"
+            f"scale={width}:{height}:flags=lanczos,"
+            f"unsharp=5:5:0.35:3:3:0.0,"
             f"fps={fps},setsar=1,"
             f"eq=contrast=1.04:saturation=1.07:gamma=1.01"
         )
@@ -1420,7 +1422,7 @@ def build_shot_ffmpeg_cmd(
     cmd.extend(encoder.effective_intermediate_args())
     if encoder.output_pix_fmt:
         cmd.extend(["-pix_fmt", encoder.output_pix_fmt])
-    cmd.extend(["-r", str(fps), str(output_path)])
+    cmd.extend(["-r", str(fps), "-video_track_timescale", "30000", str(output_path)])
     return cmd
 
 
@@ -1444,7 +1446,7 @@ def build_final_ffmpeg_cmd(
     dur = max(2.5, float(duration_sec))
     fade_out_start = max(0.5, dur - 2.0)
     escaped_ass = _escape_ffmpeg_filter_filename(local_ass_name)
-    v_filter = f"[0:v]ass=filename='{escaped_ass}'{encoder.vf_suffix}[vout];"
+    v_filter = f"[0:v]fps={fps},setpts=PTS-STARTPTS,ass=filename='{escaped_ass}'{encoder.vf_suffix}[vout];"
 
     has_vocal_duck = float(vocal_duration_sec) >= 1.5
     v_start = max(0.0, float(vocal_start_sec))
@@ -1533,6 +1535,8 @@ def build_final_ffmpeg_cmd(
         [
             "-r",
             str(fps),
+            "-video_track_timescale",
+            "30000",
             "-c:a",
             "aac",
             "-b:a",
@@ -1547,6 +1551,64 @@ def build_final_ffmpeg_cmd(
         ]
     )
     return cmd
+
+
+def probe_rendered_video_quality(mp4_path: Path) -> dict[str, Any]:
+    """Probe rendered MP4 resolution, actual CFR fps, codec, and bitrate via ffprobe."""
+    ffprobe_bin = resolve_binary_or_name("ffprobe")
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,avg_frame_rate,r_frame_rate,codec_name,bit_rate",
+        "-of",
+        "json",
+        str(mp4_path),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            env=get_augmented_env(),
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {}
+        data = json.loads(proc.stdout)
+        streams = data.get("streams") or []
+        if not streams:
+            return {}
+        st = streams[0]
+
+        def _parse_rate(val: Any) -> float:
+            s = str(val or "").strip()
+            if "/" in s:
+                num, den = s.split("/", 1)
+                d = float(den or 0.0)
+                return round(float(num or 0.0) / d, 2) if d > 0 else 0.0
+            try:
+                return round(float(s), 2)
+            except ValueError:
+                return 0.0
+
+        avg_fps = _parse_rate(st.get("avg_frame_rate"))
+        r_fps = _parse_rate(st.get("r_frame_rate"))
+        raw_br = int(st.get("bit_rate") or 0)
+        return {
+            "width": int(st.get("width") or 0),
+            "height": int(st.get("height") or 0),
+            "avg_fps": avg_fps or r_fps,
+            "r_fps": r_fps,
+            "codec": str(st.get("codec_name") or ""),
+            "video_bitrate_kbps": round(raw_br / 1000.0, 1) if raw_br > 0 else 0.0,
+        }
+    except Exception:
+        return {}
 
 
 class VideoRenderer:
@@ -2668,6 +2730,25 @@ class VideoRenderer:
                 f"Final {self.width}p FFmpeg render failed ({self.encoder.codec}): {stderr.strip()[:260]}"
             )
 
+        out_probe = await asyncio.to_thread(probe_rendered_video_quality, mp4_path)
+        if out_probe:
+            p_fps = float(out_probe.get("avg_fps") or 0.0)
+            p_w = int(out_probe.get("width") or 0)
+            p_h = int(out_probe.get("height") or 0)
+            p_kbps = float(out_probe.get("video_bitrate_kbps") or 0.0)
+            if p_fps > 0.0 and p_fps < max(1.0, self.fps - 1.5):
+                self.db.add_log(
+                    "WARNING",
+                    "RENDER",
+                    f"Output FPS check warning: {p_w}x{p_h} @ {p_fps:.2f}fps (target {self.fps}fps, {p_kbps:.0f} kbps).",
+                )
+            else:
+                self.db.add_log(
+                    "INFO",
+                    "RENDER",
+                    f"Verified output quality: {p_w}x{p_h} @ {p_fps:.2f}fps ({p_kbps / 1000.0:.2f} Mbps, {out_probe.get('codec') or self.encoder.codec}).",
+                )
+
         # Write ready-to-copy caption.txt + complete metadata.json deliverables
         caption_copy_block, caption_file_text = format_caption_text(
             title=script.title,
@@ -2730,6 +2811,8 @@ class VideoRenderer:
             "technical": {
                 "resolution": f"{self.width}x{self.height}",
                 "fps": self.fps,
+                "fps_actual": out_probe.get("avg_fps") if out_probe else self.fps,
+                "video_bitrate_kbps": out_probe.get("video_bitrate_kbps") if out_probe else None,
                 "duration_sec": round(dur, 2),
                 "encoder_used": self.encoder.codec,
                 "encoder_badge": self.encoder.badge,
