@@ -2109,6 +2109,52 @@ class VideoRenderer:
                 i: shot_phashes[i] for i in verified_clean_indices if i in shot_phashes
             }
 
+            def _is_pure_crop_defect(reason_str: str) -> bool:
+                rl = (reason_str or "").lower()
+                return (
+                    any(k in rl for k in ("crop", "edge", "border", "zoom", "sliced"))
+                    and not any(
+                        bad_tok in rl
+                        for bad_tok in (
+                            "static",
+                            "photo",
+                            "freeze",
+                            "frozen",
+                            "ken_burns",
+                            "slideshow",
+                            "ai_or_cgi",
+                            "ai_generated",
+                            "cgi",
+                            "synthetic",
+                            "human",
+                            "text",
+                            "graphic",
+                            "logo",
+                            "watermark",
+                            "duplicate",
+                            "no_bird_face",
+                            "no_wild_bird",
+                            "cut_mid_action",
+                        )
+                    )
+                )
+
+            def _build_wide_rescue_plan(base_plan: ShotFramingPlan, target_w: float) -> ShotFramingPlan:
+                w = round(max(0.54, min(0.94, float(target_w))), 4)
+                hw = w / 2.0
+                edge_pad = 0.16 if w <= 0.68 else max(0.03, (1.0 - w) / 2.0)
+                s_lo = min(0.5, edge_pad + hw)
+                s_hi = max(0.5, (1.0 - edge_pad) - hw)
+                c0 = max(s_lo, min(s_hi, base_plan.x_center_start))
+                c1 = max(s_lo, min(s_hi, base_plan.x_center_end))
+                return ShotFramingPlan(
+                    mode="ambient_fit",
+                    crop_w_ratio=w,
+                    x_center_start=round(c0, 4),
+                    x_center_end=round(c1, 4),
+                    has_bird_face=True,
+                )
+
             dropped_vocal_idx: Optional[int] = None
             if flagged_entries:
                 self.db.add_log(
@@ -2124,90 +2170,64 @@ class VideoRenderer:
                     orig_shot = planned_shots[bad_idx]
                     replaced = False
 
-                    # Smart Zoom-Out Rescue: if a shot failed ONLY due to tight framing/cropped face
-                    # (NOT human/text/duplicate/missing face), try widening THIS exact shot to ambient_fit first!
-                    reason_low = reason.lower()
-                    only_crop_issue = (
-                        ("crop" in reason_low or "edge" in reason_low or "border" in reason_low or "zoom" in reason_low)
-                        and not any(
-                            bad_tok in reason_low
-                            for bad_tok in (
-                                "static",
-                                "photo",
-                                "freeze",
-                                "frozen",
-                                "ken_burns",
-                                "slideshow",
-                                "ai_or_cgi",
-                                "ai_generated",
-                                "cgi",
-                                "synthetic",
-                                "human",
-                                "text",
-                                "graphic",
-                                "logo",
-                                "watermark",
-                                "duplicate",
-                                "no_bird_face",
-                                "no_wild_bird",
-                            )
-                        )
-                    )
+                    # Progressive 2-Tier Smart Zoom-Out Rescue:
+                    # Tier 1: safe-zone wide ambient_fit (w<=0.68); Tier 2: near-full-frame ambient_fit (w=0.92, still audited for 0 watermarks!).
+                    only_crop_issue = _is_pure_crop_defect(reason)
                     cur_plan = framing_plans.get(bad_idx, ShotFramingPlan())
-                    if only_crop_issue and (cur_plan.mode != "ambient_fit" or cur_plan.crop_w_ratio < 0.66):
-                        wider_ratio = max(0.54, min(0.68, cur_plan.crop_w_ratio + 0.20))
-                        half_w = wider_ratio / 2.0
-                        safe_lo = min(0.5, 0.16 + half_w)
-                        safe_hi = max(0.5, 0.84 - half_w)
-                        safe_c0 = max(safe_lo, min(safe_hi, cur_plan.x_center_start))
-                        safe_c1 = max(safe_lo, min(safe_hi, cur_plan.x_center_end))
-                        wider_plan = ShotFramingPlan(
-                            mode="ambient_fit",
-                            crop_w_ratio=round(wider_ratio, 4),
-                            x_center_start=round(safe_c0, 4),
-                            x_center_end=round(safe_c1, 4),
-                            has_bird_face=True,
-                        )
-                        rescue_out = shots_dir / f"shot_{bad_idx:03d}_ambient_rescue.mp4"
-                        await _render_single_shot_file(
-                            clip=orig_shot.clip,
-                            trim_start=orig_shot.trim_start,
-                            duration=target_dur,
-                            out_path=rescue_out,
-                            label=f"Ambient-fit zoom-out rescue shot #{bad_idx + 1}",
-                            framing=wider_plan,
-                        )
-                        rescue_phashes: dict[int, list[Any]] = {}
-                        rescue_verdicts = await vision_judge.audit_rendered_shots(
-                            species=species,
-                            shot_paths=[rescue_out],
-                            shot_durations=[target_dur],
-                            job_dir=job_dir,
-                            audit_label=f"rescue_{bad_idx:03d}",
-                            out_shot_phashes=rescue_phashes,
-                            cancel_event=cancel_event,
-                            on_cooldown_wait=on_cooldown_wait,
-                            cost_tracker=cost_tracker,
-                        )
-                        r_ok, _ = rescue_verdicts.get(0, (False, "rescue_failed"))
-                        r_hashes = rescue_phashes.get(0, [])
-                        r_dup = any(
-                            is_shot_visually_duplicate(r_hashes, kh) for kh in kept_phashes.values()
-                        )
-                        if r_ok and not r_dup:
-                            rendered_shot_paths[bad_idx] = rescue_out
-                            framing_plans[bad_idx] = wider_plan
-                            if r_hashes:
-                                kept_phashes[bad_idx] = r_hashes
-                            verified_clean_indices.append(bad_idx)
-                            verified_clean_indices.sort()
-                            replaced = True
-                            self.db.add_log(
-                                "INFO",
-                                "RENDER",
-                                f"Rescued cropped shot #{bad_idx + 1} via wide ambient-fit zoom-out "
-                                f"(w={wider_ratio:.2f}) — full bird face uncropped without spending reserve.",
+                    if only_crop_issue:
+                        candidate_widths: list[float] = []
+                        if cur_plan.mode != "ambient_fit" or cur_plan.crop_w_ratio < 0.65:
+                            candidate_widths.append(max(0.56, min(0.68, cur_plan.crop_w_ratio + 0.22)))
+                        if cur_plan.crop_w_ratio < 0.88:
+                            candidate_widths.append(0.92)
+
+                        for tier_idx, wider_ratio in enumerate(candidate_widths, start=1):
+                            wider_plan = _build_wide_rescue_plan(cur_plan, wider_ratio)
+                            suf = "" if tier_idx == 1 else f"_w{int(round(wider_ratio * 100))}"
+                            rescue_out = shots_dir / f"shot_{bad_idx:03d}_ambient_rescue{suf}.mp4"
+                            await _render_single_shot_file(
+                                clip=orig_shot.clip,
+                                trim_start=orig_shot.trim_start,
+                                duration=target_dur,
+                                out_path=rescue_out,
+                                label=f"Ambient-fit zoom-out rescue shot #{bad_idx + 1} (w={wider_plan.crop_w_ratio:.2f})",
+                                framing=wider_plan,
                             )
+                            rescue_phashes: dict[int, list[Any]] = {}
+                            rescue_verdicts = await vision_judge.audit_rendered_shots(
+                                species=species,
+                                shot_paths=[rescue_out],
+                                shot_durations=[target_dur],
+                                job_dir=job_dir,
+                                audit_label=f"rescue_{bad_idx:03d}_{tier_idx}",
+                                out_shot_phashes=rescue_phashes,
+                                cancel_event=cancel_event,
+                                on_cooldown_wait=on_cooldown_wait,
+                                cost_tracker=cost_tracker,
+                            )
+                            r_ok, r_reason = rescue_verdicts.get(0, (False, "rescue_failed"))
+                            r_hashes = rescue_phashes.get(0, [])
+                            r_dup = any(
+                                is_shot_visually_duplicate(r_hashes, kh) for kh in kept_phashes.values()
+                            )
+                            if r_ok and not r_dup:
+                                rendered_shot_paths[bad_idx] = rescue_out
+                                framing_plans[bad_idx] = wider_plan
+                                if r_hashes:
+                                    kept_phashes[bad_idx] = r_hashes
+                                verified_clean_indices.append(bad_idx)
+                                verified_clean_indices.sort()
+                                replaced = True
+                                self.db.add_log(
+                                    "INFO",
+                                    "RENDER",
+                                    f"Rescued cropped shot #{bad_idx + 1} via wide ambient-fit zoom-out "
+                                    f"(w={wider_plan.crop_w_ratio:.2f}) — full bird face uncropped without spending reserve.",
+                                )
+                                break
+                            # Only escalate to Tier 2 (0.92) if Tier 1 STILL failed purely due to tight cropping
+                            if not _is_pure_crop_defect(r_reason):
+                                break
 
                     if replaced:
                         continue
@@ -2253,7 +2273,8 @@ class VideoRenderer:
                         if cnt_k >= 2 and sk_k not in avoid_scenes:
                             avoid_scenes.append(sk_k)
 
-                    for attempt in range(1, 4):
+                    max_repl_attempts = max(4, min(10, len(reserve_clips) + 1))
+                    for attempt in range(1, max_repl_attempts + 1):
                         if cancel_event is not None and cancel_event.is_set():
                             raise asyncio.CancelledError("Render cancelled during fresh reserve replacement")
 
@@ -2326,6 +2347,43 @@ class VideoRenderer:
                         )
                         repl_ok, repl_reason = repl_verdicts.get(0, (False, "unverified_reserve"))
                         cand_hashes = repl_phashes.get(0, [])
+                        # If reserve candidate failed ONLY due to tight framing/cropped head, rescue it via wide ambient_fit (w=0.90)
+                        if (
+                            not repl_ok
+                            and _is_pure_crop_defect(repl_reason)
+                            and (res_plan.mode != "ambient_fit" or res_plan.crop_w_ratio < 0.86)
+                        ):
+                            wide_res_plan = _build_wide_rescue_plan(res_plan, 0.90)
+                            repl_wide_out = shots_dir / f"shot_{bad_idx:03d}_reserve_{attempt}_wide.mp4"
+                            await _render_single_shot_file(
+                                clip=res_clip,
+                                trim_start=res_start,
+                                duration=target_dur,
+                                out_path=repl_wide_out,
+                                label=f"Reserve wide zoom-out shot #{bad_idx + 1} (try {attempt})",
+                                framing=wide_res_plan,
+                            )
+                            wide_phashes: dict[int, list[Any]] = {}
+                            wide_verdicts = await vision_judge.audit_rendered_shots(
+                                species=species,
+                                shot_paths=[repl_wide_out],
+                                shot_durations=[target_dur],
+                                job_dir=job_dir,
+                                audit_label=f"replw_{bad_idx:03d}_{attempt}",
+                                out_shot_phashes=wide_phashes,
+                                cancel_event=cancel_event,
+                                on_cooldown_wait=on_cooldown_wait,
+                                cost_tracker=cost_tracker,
+                            )
+                            w_ok, w_reason = wide_verdicts.get(0, (False, "wide_reserve_failed"))
+                            if w_ok:
+                                repl_ok = True
+                                repl_out = repl_wide_out
+                                res_plan = wide_res_plan
+                                cand_hashes = wide_phashes.get(0, [])
+                            else:
+                                repl_reason = w_reason
+
                         if not repl_ok:
                             avoid_files.append(str(res_clip.file_path))
                             avoid_scenes.append(res_scene_key)

@@ -5330,6 +5330,269 @@ def test_smart_end_of_round_footage_gate_prevents_wasteful_skips():
     assert ok_short is False
 
 
+def test_progressive_wide_ambient_fit_and_reserve_zoom_rescue(tmp_path: Path):
+    """Verify Tier-2 w=0.92 zoom-out rescue and >3 reserve tries + reserve zoom-out prevent Final Shot Gate aborts."""
+    import subprocess
+    import numpy as np
+    import soundfile as sf
+    from app import resolve_binary
+    from app.script_tts_engine import DocumentaryScript, ScriptSegment
+    from app.subtitle_engine import AlignedSegment, WordTiming, generate_ass_subtitles
+    from app.video_renderer import DownloadedClipSegment, ShotFramingPlan, VideoRenderer
+    from app.vision_judge import BirdFrameBox, compute_shot_framing_plan
+
+    # 1. Medium-close head (>90% of 0.3164 full_bleed width with margins) proactively switches to ambient_fit
+    b0 = BirdFrameBox(has_bird_face=True, head_x_min=0.20, head_x_max=0.42, head_y_min=0.20, head_y_max=0.48, body_x_min=0.18, body_x_max=0.48, body_y_min=0.20, body_y_max=0.78)
+    b1 = BirdFrameBox(has_bird_face=True, head_x_min=0.54, head_x_max=0.76, head_y_min=0.20, head_y_max=0.48, body_x_min=0.50, body_x_max=0.80, body_y_min=0.20, body_y_max=0.78)
+    plan_moving = compute_shot_framing_plan(b0, b1)
+    assert plan_moving.mode == "ambient_fit"
+
+    ffmpeg_bin = resolve_binary("ffmpeg")
+    if not ffmpeg_bin:
+        pytest.skip("ffmpeg not available")
+
+    # 2. End-to-end render_final_short:
+    #    - Shot #1 fails initial shot_gate & Tier-1 (0.68) with 'face_cropped: head cut at edge', then PASSES Tier-2 (0.92)!
+    #    - Shot #2 fails with 'text_or_graphic: corner logo', fails first 3 reserve tries, and SUCCEEDS on 4th reserve try via wide zoom-out!
+    clips: list[DownloadedClipSegment] = []
+    for idx in range(6):
+        cp = tmp_path / f"src_{idx}.mp4"
+        color = f"0x{20 + idx * 30:02x}{80 + idx * 20:02x}{140:02x}"
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-f", "lavfi", "-i", f"testsrc2=size=640x360:rate=15:duration=6", "-vf", f"drawbox=x=10:y=10:w=80:h=80:color={color}:t=fill", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(cp)],
+            check=True,
+            capture_output=True,
+        )
+        clips.append(
+            DownloadedClipSegment(
+                file_path=cp,
+                video_id=f"vid_{idx}",
+                action_tag="hook_behavior" if idx == 0 else "habitat_life",
+                visual_quality_score=9.0 - idx * 0.1,
+                local_start_sec=0.0,
+                local_end_sec=5.5,
+                source_start_sec=0.0,
+                source_end_sec=5.5,
+                scene_cluster_id=idx,
+            )
+        )
+
+    wav_path = tmp_path / "narr.wav"
+    sr = 24000
+    t = np.linspace(0.0, 6.0, sr * 6, endpoint=False, dtype=np.float32)
+    sf.write(str(wav_path), 0.08 * np.sin(2 * np.pi * 220 * t), sr, subtype="PCM_16")
+    ass_path = generate_ass_subtitles([WordTiming("Wild", 0.2, 1.0), WordTiming("bird", 1.2, 2.5)], tmp_path / "sub.ass", total_audio_duration=6.0)
+    aligned = [
+        AlignedSegment("hook_behavior", "Wild bird.", 0.0, 3.0),
+        AlignedSegment("habitat_life", "In marsh.", 3.0, 6.0),
+    ]
+    script = DocumentaryScript(
+        title="Test Rescue",
+        description="Desc #Bird",
+        hashtags=["#Bird"],
+        segments=[ScriptSegment("hook_behavior", "Wild bird."), ScriptSegment("habitat_life", "In marsh.")],
+        total_words=4,
+        script_model_used="mock",
+    )
+
+    audit_labels_seen: list[str] = []
+
+    class _FakeJudge:
+        async def analyze_shots_framing(self, *, shots, **_kw):
+            return {i: ShotFramingPlan(mode="full_bleed", has_bird_face=True) for i in range(len(shots))}
+
+        async def audit_rendered_shots(self, *, shot_paths, audit_label="shot_gate", out_shot_phashes=None, **_kw):
+            audit_labels_seen.append(audit_label)
+            if out_shot_phashes is not None:
+                import hashlib
+                import imagehash
+                for i in range(len(shot_paths)):
+                    digest16 = hashlib.sha256(f"{audit_label}:{len(audit_labels_seen)}:{i}".encode()).hexdigest()[:16]
+                    out_shot_phashes[i] = [imagehash.hex_to_hash(digest16)]
+            if audit_label == "shot_gate":
+                return {0: (False, "face_cropped: head cut at edge"), 1: (False, "text_or_graphic: corner logo")}
+            if audit_label == "rescue_000_1":
+                return {0: (False, "face_cropped: beak still touching edge")}
+            if audit_label == "rescue_000_2":
+                return {0: (True, "")}  # Tier-2 w=0.92 succeeds!
+            if audit_label in ("repl_001_1", "repl_001_2", "repl_001_3"):
+                return {0: (False, "text_or_graphic: watermark")}  # first 3 reserve tries fail!
+            if audit_label == "repl_001_4":
+                return {0: (False, "face_cropped: head cut at edge")}  # 4th reserve try fails ONLY for crop -> triggers replw_001_4!
+            if audit_label == "replw_001_4":
+                return {0: (True, "")}  # wide zoom-out on 4th reserve try succeeds!
+            return {i: (True, "") for i in range(len(shot_paths))}
+
+    db = DatabaseManager(tmp_path / "rescue.db")
+    db.initialize()
+    renderer = VideoRenderer(db=db, target_resolution=(360, 640), fps=15, encoder_preference=["libx264"])
+    out = asyncio.run(
+        renderer.render_final_short(
+            species={"id": 1, "common_name": "Lesser Yellowlegs", "scientific_name": "Tringa flavipes", "category": "wader"},
+            script=script,
+            aligned_segments=aligned,
+            downloaded_clips=clips,
+            master_wav_path=wav_path,
+            ass_path=ass_path,
+            audio_duration_sec=6.0,
+            job_dir=tmp_path / "job",
+            clean_score_avg=95.0,
+            candidates_used=4,
+            source_video_ids=["vid_0", "vid_4"],
+            vision_model_used="mock",
+            tts_engine_used="kokoro",
+            vision_judge=_FakeJudge(),
+        )
+    )
+    try:
+        assert out.mp4_path.exists()
+        assert "rescue_000_2" in audit_labels_seen
+        assert "repl_001_4" in audit_labels_seen and "replw_001_4" in audit_labels_seen
+    finally:
+        safe_cleanup(out.mp4_path.parent)
+
+
+def test_stage2_resting_perching_preserves_stage1_behaviors_and_upgraded_gate():
+    """Stage 1 behavior tags survive Stage 2 resting_perching snapshots, and upgraded gate rescues real multi-scene birds."""
+    from app.vision_judge import normalize_behavior_highlights, sanitize_vision_payload
+    from app.worker import evaluate_end_of_round_footage_gate
+
+    # 1. Probing/gliding aliases + foraging_ecology high-score Stage-1 inference
+    assert normalize_behavior_highlights("probing mudflat") == ("hunting_foraging",)
+    assert normalize_behavior_highlights("gliding over marsh") == ("flight_soaring",)
+    _, _, clips = sanitize_vision_payload(
+        {
+            "clean_percentage": 100,
+            "usable_clips": [
+                {"start_sec": 0.0, "end_sec": 20.0, "action_tag": "foraging_ecology", "visual_quality_score": 8.6, "behaviors": []}
+            ],
+        },
+        video_id="ori01",
+        video_url="https://youtube.com/watch?v=ori01",
+        video_duration=60.0,
+    )
+    assert clips[0].behavior_highlights == ("hunting_foraging",)
+
+    # 2. Piping Plover (54.1s clean, 4 scenes on 1 video, 3 behaviors / 40s active) -> PASSES!
+    ok_plover, _, _, _ = evaluate_end_of_round_footage_gate(
+        downloaded_total=54.1,
+        effective_supply=49.0,
+        diverse_supply=41.6,
+        distinct_scenes=4,
+        distinct_behaviors=3,
+        active_behavior_sec=40.0,
+        contributing_video_count=1,
+        has_clustered_metadata=True,
+        min_verified_clean_sec=50.0,
+        min_packable_required=39.0,
+        min_distinct_scenes=4,
+        min_behaviors=2,
+        min_active_behavior_sec=18.0,
+    )
+    assert ok_plover is True
+
+    # 3. Great Black-backed Gull (64.2s clean, 4 scenes across 3 videos, 1 behavior / 15s active) -> PASSES!
+    ok_gull, _, _, _ = evaluate_end_of_round_footage_gate(
+        downloaded_total=64.2,
+        effective_supply=61.5,
+        diverse_supply=49.0,
+        distinct_scenes=4,
+        distinct_behaviors=1,
+        active_behavior_sec=15.0,
+        contributing_video_count=3,
+        has_clustered_metadata=True,
+        min_verified_clean_sec=50.0,
+        min_packable_required=39.0,
+        min_distinct_scenes=4,
+        min_behaviors=2,
+        min_active_behavior_sec=18.0,
+    )
+    assert ok_gull is True
+
+    # 4. Yellow-faced Parrot (57.1s clean, 3 scenes across 2 videos, 1 behavior / 11s active) -> PASSES!
+    ok_parrot, _, _, _ = evaluate_end_of_round_footage_gate(
+        downloaded_total=57.1,
+        effective_supply=52.0,
+        diverse_supply=45.0,
+        distinct_scenes=3,
+        distinct_behaviors=1,
+        active_behavior_sec=11.0,
+        contributing_video_count=2,
+        has_clustered_metadata=True,
+        min_verified_clean_sec=50.0,
+        min_packable_required=39.0,
+        min_distinct_scenes=4,
+        min_behaviors=2,
+        min_active_behavior_sec=18.0,
+    )
+    assert ok_parrot is True
+
+
+def test_short_script_auto_expansion_and_whisper_cpu_threads(tmp_path: Path, monkeypatch):
+    """Under-written ~60w LLM draft automatically expands to target word count; Whisper sets explicit CPU threads."""
+    import app.script_tts_engine as script_mod
+    from app.aivene_client import AiveneResponse, _AiveneUsageMetadata
+    from app.script_tts_engine import ScriptTTSEngine
+    from app.subtitle_engine import SubtitleEngine
+
+    # 1. Whisper CPU thread auto-configuration
+    db = DatabaseManager(tmp_path / "exp.db")
+    db.initialize()
+    sub_eng = SubtitleEngine(db=db)
+    captured_kw = {}
+
+    class _DummyWhisper:
+        def __init__(self, name, **kw):
+            captured_kw["name"] = name
+            captured_kw.update(kw)
+
+    _, lbl = sub_eng._create_cpu_whisper_model(_DummyWhisper, "base.en")
+    assert captured_kw["cpu_threads"] >= 2 and captured_kw["num_workers"] == 1
+    assert "cpu/int8" in lbl
+
+    # 2. Under-written 58-word draft (~9-10w/beat) triggers automatic expansion to ~90w
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("AIVENE_API_KEY", "test-key")
+    qg = QuotaGuard(db=db, config_path=_copy_settings(tmp_path))
+    eng = ScriptTTSEngine(db=db, quota_guard=qg)
+    prompts_seen: list[str] = []
+
+    def _fake_short_then_full(*, prompt: str, **_kw):
+        prompts_seen.append(prompt)
+        if len(prompts_seen) == 1:
+            segs = [
+                {"beat": i, "text": f"Bonaparte gull glides swiftly across cold northern coastal waters today {i}."}
+                for i in range(1, 6)
+            ] + [{"beat": 6, "text": "Tap like and subscribe right now for more wild birds."}]
+        else:
+            assert "LENGTH CORRECTION REQUIRED" in prompt
+            segs = [
+                {"beat": i, "text": f"Bonaparte gull glides swiftly across cold northern coastal waters while snatching tiny crustaceans from swirling tidal currents with remarkable agility {i}."}
+                for i in range(1, 6)
+            ] + [{"beat": 6, "text": "Tap like if this agile gull impressed you, and subscribe for more wild birds."}]
+        out = {
+            "title": "Bonaparte's Gull Coastal Flight",
+            "thumbnail_hook": "Tiny Gull With Agile Flight",
+            "video_hook": "Smallest Coastal Gull Hunter",
+            "cta_overlay": "Like & Subscribe for Wild Birds",
+            "description": "Wild gull facts. #BonapartesGull #Birds #Wildlife #Nature #Shorts",
+            "segments": segs,
+        }
+        resp = AiveneResponse(text=json.dumps(out), model_id="qwen3.7-flash", usage_metadata=_AiveneUsageMetadata(800, 0, 200), raw_json={})
+        return out, resp, "qwen3.7-flash"
+
+    monkeypatch.setattr(script_mod, "call_aivene_json_sync", _fake_short_then_full)
+    res = asyncio.run(
+        eng.generate_script(
+            {"common_name": "Bonaparte's Gull", "scientific_name": "Chroicocephalus philadelphia", "category": "seabird"},
+            target_duration_sec=58.0,
+        )
+    )
+    assert len(prompts_seen) == 2
+    assert sum(len(s.text.split()) for s in res.segments) >= 85
+
+
+
 
 
 

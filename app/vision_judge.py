@@ -115,12 +115,18 @@ BEHAVIOR_HIGHLIGHT_ALIASES: dict[str, str] = {
     "hunt": "hunting_foraging",
     "prey": "hunting_foraging",
     "forag": "hunting_foraging",
+    "prob": "hunting_foraging",
+    "peck": "hunting_foraging",
+    "eat": "hunting_foraging",
     "catch": "hunting_foraging",
     "dive": "hunting_foraging",
     "fish": "hunting_foraging",
     "fly": "flight_soaring",
     "flight": "flight_soaring",
     "soar": "flight_soaring",
+    "glid": "flight_soaring",
+    "swoop": "flight_soaring",
+    "takeoff": "flight_soaring",
     "hover": "flight_soaring",
     "wing": "flight_soaring",
     "sing": "singing_calling",
@@ -1277,24 +1283,24 @@ def compute_shot_framing_plan(
     def _body_w(box: BirdFrameBox) -> float:
         return max(_head_w(box), (box.body_x_max - box.body_x_min) + 2.0 * body_margin_x)
 
-    # Proactively widen to ambient_fit when head approaches 94% of full_bleed width or body > 44% width
-    # so lively birds moving between keyframes never get rejected by Final Shot Gate for face_cropped.
+    # Proactively widen to ambient_fit when head approaches 90% of full_bleed width, vertical height >= 60%,
+    # or body > 42% width so close-ups switch early while medium perched/panning birds stay crisp full_bleed.
     head_tight_vert = (
-        (box_start.head_y_max - box_start.head_y_min) >= 0.64
-        or (box_end.head_y_max - box_end.head_y_min) >= 0.64
+        (box_start.head_y_max - box_start.head_y_min) >= 0.60
+        or (box_end.head_y_max - box_end.head_y_min) >= 0.60
     )
     head_only_w = max(_head_w(box_start), _head_w(box_end))
     body_span_w = max(_body_w(box_start), _body_w(box_end))
 
-    if head_only_w <= full_bleed_w * 0.94 and body_span_w <= 0.44 and not head_tight_vert:
+    if head_only_w <= full_bleed_w * 0.90 and body_span_w <= 0.42 and not head_tight_vert:
         mode = "full_bleed"
         crop_w = full_bleed_w
     else:
         mode = "ambient_fit"
-        # Cap normal ambient_fit width at 0.66 so [center - w/2, center + w/2] fits cleanly inside safe zone [0.16, 0.84]
-        max_ambient_w = 0.78 if head_only_w > 0.66 else 0.66
+        # Cap normal Pass-1 ambient_fit width at 0.66..0.68 so [center - w/2, center + w/2] fits inside safe zone [0.16, 0.84]
+        max_ambient_w = 0.68 if head_only_w <= 0.66 else 0.78
         needed_w = max(head_only_w, min(body_span_w, max_ambient_w))
-        crop_w = max(0.42, min(max_ambient_w, max(needed_w, 0.48 if head_tight_vert else needed_w)))
+        crop_w = max(0.44, min(max_ambient_w, max(needed_w, 0.50 if head_tight_vert else needed_w)))
 
     half_w = crop_w / 2.0
 
@@ -1651,8 +1657,10 @@ def sanitize_vision_payload(
             quality = max(1.0, min(10.0, quality))
 
             behaviors = normalize_behavior_highlights(
-                item.get("behaviors") or item.get("behavior_highlights")
+                item.get("behaviors") or item.get("behavior_highlights") or item.get("behavior")
             )
+            if not behaviors and action_tag == "foraging_ecology" and quality >= 8.0:
+                behaviors = ("hunting_foraging",)
             if not allow_courtship_dance:
                 behaviors = tuple(b for b in behaviors if b != "courtship_dance")
             if not allow_vocalization:
@@ -3553,16 +3561,18 @@ class VisionJudge:
 
                     allow_sp_vocal = is_vocal_showcase_eligible_species(species)
                     allow_sp_dance = is_courtship_dancing_species(species)
-                    if dense_labels:
-                        active_counts = collections.Counter(
-                            lab
-                            for lab in dense_labels
-                            if lab != "resting_perching"
-                            and (allow_sp_vocal or lab != "singing_calling")
-                            and (allow_sp_dance or lab != "courtship_dance")
-                        )
+                    active_counts = collections.Counter(
+                        lab
+                        for lab in dense_labels
+                        if lab != "resting_perching"
+                        and (allow_sp_vocal or lab != "singing_calling")
+                        and (allow_sp_dance or lab != "courtship_dance")
+                    )
+                    if active_counts:
                         seg_behaviors = tuple(lab for lab, _ in active_counts.most_common(2))
                     else:
+                        # Preserve Stage-1 active behavior tags when Dense Scrub omitted behavior or
+                        # conservatively tagged sparse 2s snapshots as resting_perching.
                         raw_behs = tuple(getattr(clip, "behavior_highlights", ()) or ())
                         seg_behaviors = tuple(
                             b

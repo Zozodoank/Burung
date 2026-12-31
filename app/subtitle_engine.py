@@ -453,11 +453,19 @@ class SubtitleEngine:
 
     def _create_cpu_whisper_model(self, whisper_model_cls: Any, model_name: str) -> tuple[Any, str]:
         cpu_threads_raw = os.getenv("WHISPER_CPU_THREADS", "").strip()
-        kwargs: dict[str, Any] = {"device": "cpu", "compute_type": "int8"}
-        if cpu_threads_raw.isdigit() and int(cpu_threads_raw) > 0:
-            kwargs["cpu_threads"] = int(cpu_threads_raw)
+        threads = (
+            int(cpu_threads_raw)
+            if (cpu_threads_raw.isdigit() and int(cpu_threads_raw) > 0)
+            else max(2, os.cpu_count() or 2)
+        )
+        kwargs: dict[str, Any] = {
+            "device": "cpu",
+            "compute_type": "int8",
+            "cpu_threads": threads,
+            "num_workers": 1,
+        }
         model = whisper_model_cls(model_name, **kwargs)
-        label = f"{model_name} (cpu/int8)"
+        label = f"{model_name} (cpu/int8, threads={threads})"
         return model, label
 
     def _load_whisper_model(self, *, force_cpu: bool = False) -> tuple[Any, str]:

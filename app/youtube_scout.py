@@ -1286,7 +1286,7 @@ class YouTubeScout:
         try:
             rc, stdout, stderr = await run_tracked_subprocess(
                 cmd,
-                timeout=45.0,
+                timeout=24.0,
                 cancel_event=cancel_event,
             )
         except TimeoutError:
@@ -1557,7 +1557,7 @@ class YouTubeScout:
                     try:
                         rc, _, _ = await run_tracked_subprocess(
                             cmd,
-                            timeout=12.0,
+                            timeout=8.5,
                             cancel_event=cancel_event,
                         )
                     except TimeoutError:
@@ -1571,8 +1571,8 @@ class YouTubeScout:
             )
             extracted = [r for r in results if r is not None]
 
-        # Fallback ONLY if direct stream seeking yielded < 60% frames (15/25); preserve direct frames if fallback fails
-        min_direct = max(12, int(count * 0.6))
+        # Fallback ONLY if direct stream seeking yielded < 12 frames (12+ frames already build a full 4x4/5x5 evaluation grid!)
+        min_direct = 12 if count >= 16 else max(8, int(count * 0.6))
         if len(extracted) < min_direct:
             self.db.add_log(
                 "INFO",
@@ -2225,7 +2225,7 @@ class YouTubeScout:
                 cmd.extend(["-movflags", "+faststart"])
             cmd.append(str(out_path))
 
-            timeout_sec = max(65.0, section_dur * 2.2)
+            timeout_sec = max(45.0, min(90.0, section_dur * 1.8))
             try:
                 rc, _, _ = await run_tracked_subprocess(
                     cmd,
@@ -2337,10 +2337,11 @@ class YouTubeScout:
         refresh_lock = asyncio.Lock()
         sem = asyncio.Semaphore(2)
         bot_gate_hit = False
+        failed_fallback_vids: set[str] = set()
 
         async def _fetch_one(idx: int, clip: UsableClip) -> Optional[DownloadedClipSegment]:
             nonlocal bot_gate_hit
-            if bot_gate_hit:
+            if bot_gate_hit or clip.video_id in failed_fallback_vids:
                 return None
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Partial HD download cancelled")
@@ -2358,7 +2359,7 @@ class YouTubeScout:
             has_audio = False
 
             async with sem:
-                if bot_gate_hit:
+                if bot_gate_hit or clip.video_id in failed_fallback_vids:
                     return None
 
                 # Fast Path: Direct FFmpeg HTTP range-seek stream-copy (0 extra yt-dlp/Deno boots!)
@@ -2409,8 +2410,10 @@ class YouTubeScout:
                                 cancel_event=cancel_event,
                             )
 
-                # Reliable Fallback: yt-dlp --download-sections capped to 1080p/1440p (never bloated 4K) & 90s timeout
+                # Reliable Fallback: yt-dlp --download-sections capped to 1080p/1440p (never bloated 4K) & tight timeout
                 if clip_file is None:
+                    if clip.video_id in failed_fallback_vids:
+                        return None
                     self.db.add_log(
                         "INFO",
                         "SCOUT",
@@ -2431,7 +2434,7 @@ class YouTubeScout:
                     ]
                     rc = -1
                     stderr = ""
-                    fast_timeout = max(90.0, section_dur * 2.5)
+                    fast_timeout = max(50.0, min(75.0, section_dur * 2.0))
                     try:
                         rc, _, stderr = await run_tracked_subprocess(
                             cmd_fast,
@@ -2439,10 +2442,11 @@ class YouTubeScout:
                             cancel_event=cancel_event,
                         )
                     except TimeoutError:
+                        failed_fallback_vids.add(clip.video_id)
                         self.db.add_log(
                             "WARNING",
                             "SCOUT",
-                            f"Partial HD fallback timed out after {int(fast_timeout)}s for {clip.video_id} ({section_arg}).",
+                            f"Partial HD fallback timed out after {int(fast_timeout)}s for {clip.video_id} ({section_arg}); skipping remaining fallback cuts for this video.",
                         )
                         return None
 
@@ -2464,6 +2468,7 @@ class YouTubeScout:
 
                     matches = sorted(dl_dir.glob(f"clip_{idx:02d}_{clip.video_id}.*"))
                     if rc != 0 or not matches:
+                        failed_fallback_vids.add(clip.video_id)
                         self.db.add_log(
                             "WARNING",
                             "SCOUT",

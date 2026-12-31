@@ -97,11 +97,20 @@ def evaluate_end_of_round_footage_gate(
         return True, "", effective_min_scenes, min_diverse_required
 
     # Smart Rescue Case A: Rich multi-scene footage (>=4-5 scenes & sufficient diverse duration)
-    # with strong dominant active behavior (e.g. King Bird-of-Paradise 62s / 6 scenes / 26s active dance).
+    # with active behavior (e.g. King Bird-of-Paradise 62s/6 scenes, Solitary Sandpiper 110s/8 scenes,
+    # Great Black-backed Gull 64s/4 scenes/15s active, Piping Plover 54s/4 scenes/40s active).
+    min_active_case_a = 10.0 if downloaded_total >= 60.0 else max(15.0, min_active_behavior_sec * 0.85)
+    single_vid_four_scenes_ok = (
+        contributing_video_count == 1
+        and distinct_scenes >= 4
+        and diverse_supply >= min_diverse_required
+        and downloaded_total >= 54.0
+        and active_behavior_sec >= 12.0
+    )
     if (
-        scenes_ok
+        (scenes_ok or single_vid_four_scenes_ok)
         and distinct_behaviors >= 1
-        and active_behavior_sec >= max(18.0, min_active_behavior_sec)
+        and active_behavior_sec >= min_active_case_a
     ):
         return (
             True,
@@ -111,15 +120,16 @@ def evaluate_end_of_round_footage_gate(
             min_diverse_required,
         )
 
-    # Smart Rescue Case B: Abundant multi-video active footage (>=75s clean, >=2 videos, >=3 scenes,
-    # >=30s active motion — e.g. Bateleur Eagle 140.8s clean / 2 videos / 96s active hunting).
+    # Smart Rescue Case B: Multi-video active footage (>=56s clean across >=2 videos & >=3 distinct scenes
+    # with active wildlife motion — e.g. Bateleur Eagle 140.8s/2 videos/96s active, Yellow-faced Parrot 57s/2 videos).
+    min_active_case_b = 10.0 if downloaded_total >= 56.0 else max(18.0, min_active_behavior_sec)
     if (
-        downloaded_total >= max(min_verified_clean_sec * 1.5, 75.0)
+        downloaded_total >= max(min_verified_clean_sec + 6.0, 56.0)
         and contributing_video_count >= 2
         and distinct_scenes >= max(3, min_distinct_scenes - 1)
         and diverse_supply >= min_diverse_required
         and distinct_behaviors >= 1
-        and active_behavior_sec >= max(30.0, min_active_behavior_sec * 1.5)
+        and active_behavior_sec >= min_active_case_b
     ):
         return (
             True,
@@ -865,7 +875,9 @@ class StudioWorker:
             1,
         )
 
+        rounds_completed = 0
         for round_num in range(1, max_footage_rounds + 1):
+            rounds_completed = round_num
             is_topup = round_num > 1
             missing_now = missing_behaviors(species, behavior_coverage, limit=4) if is_topup else []
             behavior_priority_queries = (
@@ -1000,14 +1012,15 @@ class StudioWorker:
                     f"[{name}] all search queries exhausted -> stopping top-up early instead of repeating searches.",
                 )
                 break
-            # Fast-fail dead-end species: <12s verified-clean after 2 full rounds (base + extended 45s action queries),
-            # or <28s after 3 rounds -> skip early instead of burning 12-18 minutes on a low-footage species!
-            if (round_num >= 2 and downloaded_total < 12.0) or (
-                round_num >= 3 and downloaded_total < 28.0
-            ):
+            # Fast-fail dead-end species: <12s (or <18s monotonous 1-scene) after 2 full rounds,
+            # or <32s after 3 rounds -> skip early instead of burning 12-18 minutes on a low-footage species!
+            if (
+                round_num >= 2
+                and (downloaded_total < 12.0 or (downloaded_total < 18.0 and distinct_scenes <= 1))
+            ) or (round_num >= 3 and downloaded_total < 32.0):
                 self.db.add_log(
                     "INFO", "SCOUT",
-                    f"[{name}] fast-fail: only {downloaded_total:.1f}s verified-clean after round {round_num} "
+                    f"[{name}] fast-fail: only {downloaded_total:.1f}s verified-clean ({distinct_scenes} scene(s)) after round {round_num} "
                     f"-> skipping instead of spending rounds up to {max_footage_rounds}.",
                 )
                 break
@@ -1060,7 +1073,7 @@ class StudioWorker:
                 last_stage1_reason
                 if downloaded_total <= 0.0 and not contributing_candidates
                 else (
-                    f"Rejected after {max_footage_rounds} scout/top-up round(s): accumulated {downloaded_total:.1f}s "
+                    f"Rejected after {max(1, rounds_completed)} scout/top-up round(s): accumulated {downloaded_total:.1f}s "
                     f"verified-clean ({diverse_supply:.1f}s diverse across {distinct_scenes} visual scene(s), "
                     f"{distinct_behaviors} distinct active behavior(s) / {active_behavior_sec:.0f}s active "
                     f"across {len(contributing_candidates)} video(s)); need >= {min_verified_clean_sec:.0f}s clean, "

@@ -738,6 +738,7 @@ class ScriptTTSEngine:
 
         payload, _, model_used = await _invoke_script_llm(prompt)
         segments = _parse_segments(payload)
+        did_dance_rewrite = False
 
         # Post-generation anti-hallucination guard: if LLM still slipped 'dance/dancing' for a non-dancing species
         # OR when courtship_dance is NOT in the captured visuals, auto-rewrite cleanly once so phantom dances never reach TTS!
@@ -764,6 +765,44 @@ class ScriptTTSEngine:
                     payload = rewritten_payload
                     segments = rewritten_segs
                     model_used = rw_model
+                    did_dance_rewrite = True
+            except Exception:
+                pass
+
+        # Post-generation minimum word-count guard: prevent under-written ~50-68w LLM scripts (which synthesize to <32s via Kokoro)
+        req_min_words, req_max_words, req_seg_min, req_seg_max = compute_script_word_budget(target_duration_sec)
+        draft_words = sum(len(s.text.split()) for s in segments)
+        min_acceptable_words = min(72, max(66, req_min_words - 8))
+        if (
+            not did_dance_rewrite
+            and all(len(s.text.split()) >= 6 for s in segments[:5])
+            and draft_words < min_acceptable_words
+        ):
+            self.db.add_log(
+                "WARNING",
+                "SCRIPT",
+                f"Draft script for [{species['common_name']}] too short ({draft_words}w < {min_acceptable_words}w target {req_min_words}-{req_max_words}w) -> expanding cleanly...",
+            )
+            expand_prompt = (
+                f"{prompt}\n\n"
+                f"LENGTH CORRECTION REQUIRED: Your previous draft was only {draft_words} words total — below the required "
+                f"{req_min_words} to {req_max_words} words! Expand each of the 6 beats to {req_seg_min}..{req_seg_max} rich, "
+                f"engaging words (total strictly {req_min_words}..{req_max_words} words) with concrete educational facts."
+            )
+            try:
+                exp_payload, _, exp_model = await _invoke_script_llm(
+                    expand_prompt, note_suffix="_expand_words"
+                )
+                exp_segs = _parse_segments(exp_payload)
+                exp_words = sum(len(s.text.split()) for s in exp_segs)
+                if (
+                    exp_words > draft_words
+                    and exp_words <= max(145, req_max_words + 35)
+                    and not detect_unseen_dance_leak([s.text for s in exp_segs], available_behaviors, species=species)
+                ):
+                    payload = exp_payload
+                    segments = exp_segs
+                    model_used = exp_model
             except Exception:
                 pass
 
@@ -1138,7 +1177,27 @@ class ScriptTTSEngine:
             from kokoro_onnx import Kokoro
 
             model_path, voices_path = self._ensure_kokoro_models(cancel_event=cancel_event)
-            self._kokoro_instance = Kokoro(str(model_path), str(voices_path))
+            try:
+                import onnxruntime as ort
+
+                sess_opts = ort.SessionOptions()
+                cpu_cnt = max(2, os.cpu_count() or 2)
+                sess_opts.intra_op_num_threads = cpu_cnt
+                sess_opts.inter_op_num_threads = 1
+                sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                sess_opts.enable_cpu_mem_arena = True
+                try:
+                    sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                except Exception:
+                    pass
+                providers = ["CPUExecutionProvider"]
+                session = ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=providers)
+                if not hasattr(session, "_model_path"):
+                    setattr(session, "_model_path", str(model_path))
+                self._kokoro_instance = Kokoro.from_session(session, str(voices_path))
+            except Exception:
+                self._kokoro_instance = Kokoro(str(model_path), str(voices_path))
             return self._kokoro_instance
 
     async def _synthesize_kokoro_local(
